@@ -20,7 +20,14 @@ This file pins the new contract:
    「📍 当前状态」 line names.
 2. **One window per card** — the verification window shows the
    verification lists, the execution window shows the task lists.
-3. **One progress bar per card.**
+   2026-12-30: the card grew a SECOND window's CONTEXT.  The
+   verification window also carries the execution side (the task bar,
+   the recently finished tasks), and the execution window also
+   carries the last verification round's verdict (「🔍 上一次验证」).
+   The window still decides which half is the card's SUBJECT; the
+   other half is context, and it is never dressed up as live.
+3. **Each bar appears once** — a card may carry both bars now (one
+   per half), but never a duplicate of either.
 4. **The card is short** — the lists are capped, the reasons and the
    titles are cut.
 
@@ -211,6 +218,17 @@ def _status_line(card: Dict[str, Any]) -> str:
     return ""
 
 
+def _plain(card: Dict[str, Any]) -> str:
+    """The card's text with the markdown emphasis removed.
+
+    2026-12-30: the 「🔍 上一次验证」 heading is markdown (``**``), so a
+    test that looks for the phrase itself has to drop the emphasis
+    first.  The heading's exact spelling is pinned separately — this
+    helper is for the PHRASE, not for the wording.
+    """
+    return _text(card).replace("**", "")
+
+
 # ---------------------------------------------------------------------------
 # 1. The header is one truth
 # ---------------------------------------------------------------------------
@@ -359,16 +377,28 @@ def test_the_header_and_the_status_line_name_the_same_state():
 
 
 # ---------------------------------------------------------------------------
-# 2. One window per card
+# 2. One window per card — and the other half as context (2026-12-30)
+#
+# The window decides which half is the card's SUBJECT.  The other half
+# is no longer hidden: the verification window carries the execution
+# side, the execution window carries the last round's verdict.  The
+# context half is never dressed up as live.
 # ---------------------------------------------------------------------------
 
 
-def test_execution_window_hides_the_verification_lists():
-    """A plan that is executing does not show the verification lists.
+def test_the_execution_window_shows_the_last_verification_as_history():
+    """A plan that is executing shows the LAST round — as history.
 
-    The card used to render both halves side by side — the task lists
-    AND the verification lists — which is what let the two halves
-    disagree about what the plan was doing.
+    The card used to render one half and hide the other, which is
+    what let the two halves disagree about what the plan was doing.
+    2026-12-30: the execution window carries the last round's verdict
+    as CONTEXT — the requirement is symmetrical: while a round is
+    verifying, the card must also say which tasks are done, which
+    failed and which are running; while the executor works, the card
+    must say what the last round concluded.
+
+    The history is never dressed up as live: the round is not running,
+    so nothing on the card may say that it is.
     """
     card = _build(
         _summary(
@@ -380,21 +410,161 @@ def test_execution_window_hides_the_verification_lists():
         ),
         verification=_verification_payload(
             status="running", running_vps=3, completed_vps=4, failed_vps=2,
+            skipped_vps=1,
+            reuse={"counts": {"total": 10, "reused": 3, "rerun": 7,
+                              "dispatched": 7}},
         ),
         verification_in_flight=True,
     )
 
     text = _text(card)
+    # The history is there, and it says WHICH round it is.
+    assert "🔍 **上一次验证：**" in text, text
+    assert "🔍 上一次验证" in _plain(card), _plain(card)
+    assert "📊 验证进度" in text, text
+    assert "最近完成的 VP" in text, text
+    assert "❌ 失败 VP" in text, text
+    assert "⏭ 跳过 VP" in text, text
+    # The round's own judgement rides along — it is part of "what the
+    # last round concluded" too.
+    assert "♻️ **复用判断：**" in text, text
+    # And it is NEVER presented as live.
     assert "当前验证 VP" not in text, text
-    assert "最近完成的 VP" not in text, text
-    assert "失败 VP" not in text, text
+    assert "当前并行验证" not in text, text
+    assert "正在验证" not in text, text
     assert "🔍 verification 状态" not in text, text
     # The execution half is there.
     assert "📋 任务执行状态" in text, text
 
 
-def test_verification_window_hides_the_execution_lists():
-    """A plan that is verifying does not show the task lists."""
+def test_the_execution_window_has_no_verification_block_without_a_record():
+    """No verification record → no 「🔍 上一次验证」 block at all.
+
+    The block answers "what did the last round conclude".  A plan
+    that never ran verification has no last round, and a heading with
+    nothing under it is noise.
+
+    The CONTRAST is the contract: the same plan WITH a record shows
+    the block.  (Without that half the test would hold on any card,
+    including one that never learned to show a round at all.)
+    """
+    with_record = _build(
+        _summary(
+            phase="executing",
+            verification_status="running",
+            tasks_total=10,
+            tasks_completed=6,
+            tasks_in_progress=1,
+        ),
+        verification=_verification_payload(status="running", completed_vps=4),
+    )
+    assert "🔍 上一次验证" in _plain(with_record), _plain(with_record)
+
+    without_record = _build(
+        _summary(
+            phase="executing",
+            verification_status=None,
+            tasks_total=10,
+            tasks_completed=6,
+            tasks_in_progress=1,
+        ),
+    )
+
+    text = _text(without_record)
+    assert "🔍 上一次验证" not in _plain(without_record), _plain(without_record)
+    assert "📊 验证进度" not in text, text
+    assert "📋 任务执行状态" in text, text
+
+
+def test_the_verification_window_shows_the_execution_side():
+    """A plan that is verifying ALSO shows what the execution did.
+
+    2026-12-30: while the round runs, the card must still say which
+    tasks are done, which failed, and which are running — the SAME
+    builders, the SAME wording and the SAME caps are reused: the
+    execution half is not re-spelled for this window.
+    """
+    card = _build(
+        _summary(
+            phase="verification_running",
+            verification_status="running",
+            tasks_total=10,
+            tasks_completed=6,
+            tasks_failed=1,
+            tasks_in_progress=1,
+        ),
+        execution={
+            "tasks": [
+                {
+                    "id": "T-0", "title": "已完成的任务",
+                    "status": "completed", "end_ts": "2026-12-27T01:00:00",
+                },
+                {
+                    "id": "T-1", "title": "已完成的任务 1",
+                    "status": "completed", "end_ts": "2026-12-27T02:00:00",
+                },
+                {
+                    "id": "T-2", "title": "失败的任务",
+                    "status": "failed", "failure_reason": "boom",
+                },
+                {"id": "T-3", "title": "等待中的任务", "status": "pending"},
+            ]
+        },
+        verification=_verification_payload(
+            status="running", running_vps=1, completed_vps=4, failed_vps=1,
+        ),
+        verification_in_flight=True,
+    )
+
+    text = _text(card)
+    # The execution side is there, in the card's own words.
+    assert "📋 任务执行状态" in text, text
+    assert "📜 最近完成活动" in _plain(card), _plain(card)
+    assert "❌ 失败任务详情" in text, text
+    # The recently finished tasks are named — that is the whole point.
+    rows = [
+        ln for ln in text.splitlines() if ln.startswith("- ✅ `[T-")
+    ]
+    assert rows, text
+    assert "`[T-0]`" in rows[0], rows
+    # The verification half is there too.
+    assert "📊 验证进度" in text, text
+    assert "当前验证 VP" in text, text
+
+
+def test_the_verification_window_adds_no_execution_half_without_task_rows():
+    """No task rows → no task bar.  Task rows → the bar is there.
+
+    The task bar is a COUNT bar.  A card that says "0/0 完成" about
+    work it knows nothing about is noise — and the legacy phase-less
+    ``build_verification_card`` path passes ``{"tasks": []}``, so it
+    keeps its verification-only shape.
+
+    The CONTRAST is the contract: the same window WITH task rows
+    carries the execution half.
+    """
+    with_rows = _build(
+        _summary(
+            phase="verification_running",
+            verification_status="running",
+            tasks_total=10,
+            tasks_completed=6,
+        ),
+        execution={
+            "tasks": [
+                {
+                    "id": "T-0", "title": "已完成的任务",
+                    "status": "completed", "end_ts": "2026-12-27T01:00:00",
+                },
+            ]
+        },
+        verification=_verification_payload(
+            status="running", running_vps=1, completed_vps=4, failed_vps=1,
+        ),
+        verification_in_flight=True,
+    )
+    assert "📋 任务执行状态" in _text(with_rows), _text(with_rows)
+
     card = _build(
         _summary(
             phase="verification_running",
@@ -411,7 +581,6 @@ def test_verification_window_hides_the_execution_lists():
     text = _text(card)
     assert "📋 任务执行状态" not in text, text
     assert "最近完成活动" not in text, text
-    assert "等待中的任务" not in text, text
     # The verification half is there.
     assert "📊 验证进度" in text, text
     assert "当前验证 VP" in text, text
@@ -424,8 +593,7 @@ def test_the_phase_less_verification_card_is_a_verification_card():
     called with a verification payload and nothing else.  Such a caller
     has no phase to decide the window, and the shim itself knows which
     card it was asked for.  The card it gets is the verification card —
-    the verification bar and the verification lists, and none of the
-    execution half.
+    the verification bar and the verification lists.
     """
     from notifications.cards import build_verification_card
 
@@ -437,7 +605,8 @@ def test_the_phase_less_verification_card_is_a_verification_card():
     text = _text(card)
     assert "📊 验证进度" in text, text
     assert "当前并行验证" in text, text
-    # One window — the execution half is not on this card either.
+    # The execution half is not on this card: the shim carries no task
+    # rows, and a bar with nothing behind it is noise.
     assert "📋 任务执行状态" not in text, text
     assert "最近完成活动" not in text, text
 
@@ -457,21 +626,25 @@ def test_the_reuse_line_stays_in_the_verification_window():
     assert "♻️ **复用判断：**" in _text(card), _text(card)
 
 
-def test_only_the_current_windows_progress_bar_is_on_the_card():
-    """Exactly ONE progress bar per card.
+def test_each_progress_bar_appears_once():
+    """Each bar appears ONCE — the window's own bar and the other half's.
 
     The card used to carry the task bar AND the VP bar at the same
-    time, so an operator could not tell which half of the plan the
-    card was about.
+    time, and each of them twice over in the worst shapes.  2026-12-30:
+    a card may carry BOTH bars — one per half, because the operator
+    asked to see the other half's result — but a DUPLICATE of either
+    is still a bug: the operator reads the same bar twice and counts
+    it twice.
     """
     verification_card = _build(
         _summary(phase="verification_running", verification_status="running"),
+        execution={"tasks": [{"id": "T-0", "title": "任务", "status": "completed"}]},
         verification=_verification_payload(status="running", completed_vps=4),
         verification_in_flight=True,
     )
     v_text = _text(verification_card)
     assert v_text.count("📊 验证进度") == 1, v_text
-    assert "📋 任务执行状态" not in v_text, v_text
+    assert v_text.count("📋 任务执行状态") == 1, v_text
 
     execution_card = _build(
         _summary(phase="executing", verification_status="running"),
@@ -479,7 +652,53 @@ def test_only_the_current_windows_progress_bar_is_on_the_card():
     )
     e_text = _text(execution_card)
     assert e_text.count("📋 任务执行状态") == 1, e_text
-    assert "📊 验证进度" not in e_text, e_text
+    assert e_text.count("📊 验证进度") == 1, e_text
+
+
+def test_the_failed_vp_list_is_live_only_in_the_verification_window():
+    """The two windows never contradict each other.
+
+    In the VERIFICATION window the failed-VP list is the live round's
+    evidence, and it shows only while the round is running.  In the
+    EXECUTION window the same list is the LAST round's verdict, and it
+    is never dressed up as live.  The operator reading both windows
+    must not find one saying 「验证中」 about a round that is over.
+    """
+    live = _build(
+        _summary(phase="verification_running", verification_status="running"),
+        verification=_verification_payload(
+            status="running", running_vps=1, completed_vps=2, failed_vps=2,
+        ),
+        verification_in_flight=True,
+    )
+    live_text = _text(live)
+    assert "❌ 失败 VP" in live_text, live_text
+    assert "当前验证 VP" in live_text, live_text
+
+    not_live = _build(
+        _summary(phase="verification_running", verification_status="running"),
+        verification=_verification_payload(
+            status="running", running_vps=1, completed_vps=2, failed_vps=2,
+        ),
+        verification_in_flight=False,
+    )
+    not_live_text = _text(not_live)
+    assert "❌ 失败 VP" not in not_live_text, not_live_text
+
+    history = _build(
+        _summary(phase="executing", verification_status="running"),
+        verification=_verification_payload(
+            status="running", running_vps=1, completed_vps=2, failed_vps=2,
+        ),
+        verification_in_flight=True,
+    )
+    history_text = _text(history)
+    # The verdict is there …
+    assert "❌ 失败 VP" in history_text, history_text
+    # … and nothing on the card calls it live.
+    assert "当前验证 VP" not in history_text, history_text
+    assert "当前并行验证" not in history_text, history_text
+    assert "正在验证" not in history_text, history_text
 
 
 def test_the_redundant_sections_are_gone():
@@ -515,6 +734,11 @@ def test_a_verification_that_is_not_in_flight_shows_no_live_sections():
     The plan whose phase is ``executing`` carried 21 VPs still marked
     ``running`` from an earlier round, and the card said 「🔄 当前并行
     验证 (21)」 about a plan that was executing tasks.
+
+    2026-12-30: this rule still holds in the VERIFICATION window — a
+    round that is not running shows none of its evidence there.  (The
+    EXECUTION window is a different question: there the evidence is
+    the previous round's VERDICT, and it is shown on purpose.)
     """
     card = _build(
         _summary(
@@ -824,7 +1048,14 @@ def test_the_stuck_guidance_carries_only_the_way_out():
 
 
 def test_a_failed_plan_card_stays_within_its_budget():
-    """A failed plan with a big task list stays under 1000 characters."""
+    """A failed plan with a big task list stays under 1000 characters.
+
+    2026-12-30: the card grew the 「🔍 上一次验证」 block, and the
+    budget still holds — 902 characters for this shape (the old
+    limit was 1000 and the block fits inside it).  What makes that
+    possible is the caps: three failed VPs, three recently finished
+    tasks, one pending task — not the whole list.
+    """
     card = _build(
         _summary(
             phase="failed",
@@ -859,13 +1090,21 @@ def test_a_failed_plan_card_stays_within_its_budget():
 
     body = _text(card)
     assert len(body) <= 1000, (len(body), body[:400])
+    # The caps still hold on the half the card grew.
+    assert body.count("🔴 **") == MAX_ROWS_FAILED_VPS, body
+    assert len(
+        [ln for ln in body.splitlines() if ln.startswith("- ✅ `[repair-")]
+    ) == MAX_ROWS_RECENT_ACTIVITY, body
 
 
 def test_the_busiest_live_shape_stays_within_its_budget():
     """The busiest live shape: 196 tasks and 21 running VPs.
 
-    One bar, one window, capped lists — and the card is still a glance:
-    at most 1500 characters and 20 lines.
+    2026-12-30: the verification window now carries the execution side
+    as well, and the card is still a glance — at most 1500 characters
+    and 20 lines.  This shape measures 624 characters over 15 lines:
+    the added half is three recently finished tasks and one bar, and
+    the parallel-VP list is still capped.
     """
     card = _build(
         _summary(
@@ -893,6 +1132,10 @@ def test_the_busiest_live_shape_stays_within_its_budget():
     body = _text(card)
     assert len(body) <= 1500, (len(body), body[:400])
     assert len(body.splitlines()) <= 20, body[:400]
-    # One bar, and the parallel list is capped.
-    assert body.count("📊 验证进度") + body.count("📋 任务执行状态") == 1, body
+    # One bar per half, and the parallel list is capped.
+    assert body.count("📊 验证进度") == 1, body
+    assert body.count("📋 任务执行状态") == 1, body
     assert "… 另有" in body, body
+    assert len(
+        [ln for ln in body.splitlines() if ln.startswith("- ✅ `[repair-")]
+    ) == MAX_ROWS_RECENT_ACTIVITY, body

@@ -75,6 +75,16 @@ FAILED_TASKS_HEADING = "**❌ 失败任务详情：**"
 BLOCKED_TASKS_HEADING = "**🚧 被阻塞的待执行任务：**"
 SKIPPED_TASKS_HEADING = "**⏭ 跳过的任务：**"
 
+#: The heading of the execution window's 「上一次验证」 block.
+#:
+#: 2026-12-30: the card grew a SECOND window.  A plan that is executing
+#: used to hide the verification record entirely, so nobody watching
+#: the executor could see what the last verification round concluded.
+#: This is the ONE new wording the change adds — every line inside the
+#: block is written by :func:`_verification_sections`, the same builder
+#: the verification window uses.
+LAST_VERIFICATION_HEADING = "🔍 **上一次验证：**"
+
 
 def drop_terminal_db_orphans(
     summary: Optional[Dict[str, Any]],
@@ -2250,6 +2260,7 @@ def _verification_sections(
     status: PlanStatus = None,
     *,
     verification_in_flight: Optional[bool] = None,
+    historical_evidence: bool = False,
 ) -> List[Dict[str, Any]]:
     """Render the verification sub-sections from ``/api/verification/{id}/progress``.
 
@@ -2268,6 +2279,17 @@ def _verification_sections(
     the recently finished VPs, the failed VPs) are NOT rendered: a
     plan's leftover verification payload must not be shown as if a
     round were in flight.
+
+    ``historical_evidence`` (2026-12-30) says the caller is showing a
+    round that ENDED — the execution window's 「🔍 上一次验证」 block.
+    The round's VERDICT evidence (the finished VPs, the failed ones,
+    the skipped ones) IS rendered, because that is the whole point of
+    the block: what the last round concluded, while the executor works
+    on the next thing.  Everything that presents a round as LIVE is
+    off — the VP being verified, the parallel VPs, the split VPs —
+    because the round is not running and the card may not say it is.
+    The stuck-state guidance is off as well: the caller renders it
+    once, in its own place (see :func:`build_card`).
 
     Returns ``[]`` when ``progress`` is None — never rendered for
     plans that have never run verification. The caller decides whether
@@ -2288,8 +2310,20 @@ def _verification_sections(
     # Is a verification round running RIGHT NOW?  ``None`` (not known)
     # keeps the legacy behaviour — the caller that cannot tell does not
     # get a card that hides its evidence.
+    #
+    # 2026-12-30: the historical mode is NOT a live round, whatever the
+    # caller says about liveness.  The caller is showing the record of
+    # a round that ENDED, so the live-only blocks are off — and
+    # ``has_record`` below is True, so the round's verdict evidence
+    # (the finished / failed / skipped VPs) is on the card.
+    historical = bool(historical_evidence)
     round_live = (
-        True if verification_in_flight is None else bool(verification_in_flight)
+        False
+        if historical
+        else (
+            True if verification_in_flight is None
+            else bool(verification_in_flight)
+        )
     )
     # Does the verification have EVIDENCE to show?  2026-12-28: only a
     # round that is running RIGHT NOW.  A round that has ENDED leaves
@@ -2303,7 +2337,13 @@ def _verification_sections(
     # verdict itself — the header, the progress bar and the ♻️ reuse
     # judgement.  The evidence lists are the round's business, and a
     # round that is not running has no business on a card.
-    has_record = round_live
+    #
+    # 2026-12-30: the historical mode is the EXCEPTION — there the
+    # caller has asked for that round's evidence on purpose, and says
+    # so with the 「上一次验证」 heading.  A round that is not running
+    # has no business on a LIVE card; it has every business on the
+    # card that names it as the previous round.
+    has_record = True if historical else round_live
 
     # 2026-09-11 plan v12: surface the verification round (1/N, 2/N, …)
     # at the top of the verification section so the operator knows which
@@ -2537,6 +2577,12 @@ def _verification_sections(
     # about.  The window (see :func:`_card_window`) now decides which
     # bar is on the card: the verification window carries this one, the
     # execution window carries the task bar, and never both.
+    #
+    # 2026-12-30: the card may carry BOTH bars again — one per half —
+    # because the card must show the other half's result.  What
+    # the rule still forbids is a DUPLICATE of either bar: the window's
+    # own bar comes first, and the other half's bar is the one the
+    # context half added.
     overall = _compute_overall_vp_progress(progress)
     if overall is not None and overall["total"] > 0:
         pct = overall["pct"]
@@ -2839,9 +2885,15 @@ def _verification_sections(
     # Symmetric with execution: the execution task summary bar
     # does not have a matching summary text line either.
 
-    elements.extend(
-        _stuck_state_guidance(progress, is_terminal, status)
-    )
+    # 2026-12-30: the historical mode does NOT render the guidance.
+    # The execution window renders it once, in its own place (see
+    # :func:`build_card`) — the recovery path belongs to the PLAN, and
+    # a card that says 「🔧 解锁指令」 twice is a card that says it
+    # twice.
+    if not historical:
+        elements.extend(
+            _stuck_state_guidance(progress, is_terminal, status)
+        )
 
     return elements
 
@@ -3599,6 +3651,16 @@ def build_card(
         which card they were asked for); a phase that IS known always
         decides on its own.
 
+    2026-12-30: the card grew a SECOND window's context.  The window
+    still decides which half is the card's SUBJECT, but the other
+    half is no longer hidden: the verification window carries the
+    execution side (the task bar, the recently finished tasks, the
+    failed ones) and the execution window carries the last
+    verification round's verdict under one 「🔍 上一次验证」 heading.
+    Both are rendered by the SAME builders with the SAME wording and
+    the SAME caps — the card shows the other half, not a second
+    phrasing of it.
+
     Returns a Feishu card dict (the notifier wraps it in
     ``interactive`` message type). Pure function — no I/O.
     """
@@ -3761,7 +3823,7 @@ def build_card(
         )
     ) in _VERIFICATION_TERMINAL_STATUSES
 
-    # 2026-12-27: ONE window per card.
+    # 2026-12-27: ONE window per card — the HALF the header names.
     #
     # The card used to render the execution sections AND the
     # verification sections, side by side, with a progress bar for each
@@ -3774,6 +3836,18 @@ def build_card(
     # always shows the half that matches the header.  A verification
     # card carries the VP progress bar and the verification lists; an
     # execution card carries the task progress bar and the task lists.
+    #
+    # 2026-12-30: the window still decides WHICH half is the card's
+    # subject, but the OTHER half is no longer hidden.  Each window now
+    # carries the other half's RESULT as context — the verification
+    # window carries the execution side (what ran, what was finished,
+    # what failed), the execution window carries the last round's
+    # verdict (「🔍 上一次验证」).  The requirement is symmetrical: while
+    # a round verifies, the card must also say which tasks are done,
+    # which failed and which are running; while the executor works,
+    # the card must say what the last round concluded.  The context
+    # half is added by the SAME builders, with the SAME wording and
+    # the SAME caps — a second phrasing is a second truth.
     #
     # A plan in the verification window with no verification payload at
     # all falls back to the execution window — a card that shows
@@ -3805,6 +3879,30 @@ def build_card(
                 verification_in_flight=v_live,
             )
         )
+        # 2026-12-30: the verification window ALSO carries the
+        # execution side.  The card in the verification window used to
+        # say nothing about the tasks that ran before it, so the
+        # operator could not judge the execution state from it.  The
+        # SAME builders, the SAME wording, the SAME caps and the SAME
+        # folds are reused here; nothing about the execution half is
+        # re-spelled for this window.
+        #
+        # The half is added only when there IS execution data: the
+        # task bar is a count bar, and a bar with nothing behind it
+        # (``execution_progress`` without a single task row) says
+        # "0/0" about work the card knows nothing about.  The legacy
+        # phase-less ``build_verification_card`` path passes
+        # ``{"tasks": []}`` and therefore keeps its verification-only
+        # shape.
+        if (execution_progress or {}).get("tasks"):
+            elements.extend(
+                _execution_sections(
+                    tasks_info,
+                    execution_progress,
+                    activity=_activity,
+                    tasks_view=progress_view.tasks,
+                )
+            )
     else:
         elements.extend(
             _execution_sections(
@@ -3814,6 +3912,32 @@ def build_card(
                 tasks_view=progress_view.tasks,
             )
         )
+        # 2026-12-30: the execution window ALSO carries the last
+        # verification round's verdict — the execution window's
+        # context.  A plan that is executing used to hide the
+        # verification record entirely, so nobody could tell what the
+        # last round concluded while the executor worked on the next
+        # thing.
+        #
+        # The summary is written by :func:`_verification_sections` in
+        # its HISTORICAL mode: the round's evidence (the finished /
+        # failed / skipped VPs) is shown, every LIVE-only block is
+        # off — the round is not running, so nothing may say it is —
+        # and the block is folded away under ONE new heading.
+        verif_summary = _verification_sections(
+            body_verif_progress,
+            body_is_terminal,
+            plan_status,
+            verification_in_flight=False,
+            historical_evidence=True,
+        )
+        if verif_summary:
+            panel = _collapsible_panel(
+                LAST_VERIFICATION_HEADING,
+                verif_summary,
+            )
+            if panel is not None:
+                elements.append(panel)
         # 2026-12-27: the recovery path is rendered in the execution
         # window too.  It says how to unstick a plan, and a plan whose
         # phase is ``failed`` is in the execution window — leaving the

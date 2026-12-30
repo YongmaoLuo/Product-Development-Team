@@ -474,6 +474,11 @@ def test_verification_card_section_order_is_unified_then_verification():
     2026-12-29: the whole card folds, so group 1 is the panel's
     HEADER and group 2 lives in the panel's body.  The order is
     unchanged: the unified line is read first.
+
+    2026-12-30: the verification card carries the EXECUTION side as
+    context too — the task bar, under the verification lists.  The
+    window still decides which half is the card's subject; the other
+    half is what the card must show alongside it.
     """
     progress = _progress("running")
     # A round that has counted something — the bar is what the card
@@ -506,9 +511,10 @@ def test_verification_card_section_order_is_unified_then_verification():
     assert i_verif is not None, (
         f"missing the verification banner: {divs!r}"
     )
-    # The execution half is NOT on this card, and there is no second
-    # progress bar.
-    assert "📋 任务执行状态" not in "\n".join(divs), divs
+    # 2026-12-30: the execution side IS on this card — it is the
+    # context half, rendered by the same builders.  What is still gone
+    # is the standalone 「🔍 verification 状态」 group heading.
+    assert "📋 任务执行状态" in "\n".join(divs), divs
     assert "🔍 verification 状态" not in "\n".join(divs), divs
 
 

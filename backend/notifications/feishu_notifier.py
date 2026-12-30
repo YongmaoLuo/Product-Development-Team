@@ -2229,6 +2229,44 @@ class FeishuNotifier:
                             # summarizing). See
                             # ``routes.verification._verification_round_activity``.
                             "activity": _live_verif.get("activity") or None,
+                            # 2026-12-30: the execution window's
+                            # 「🔍 上一次验证」 block reads the SAME
+                            # fields the verification window reads.
+                            # ``reuse`` drives the ♻️ 复用判断 line and
+                            # ``skipped_vps`` the ⏭ 跳过 VP list — both
+                            # of them are part of "what did the last
+                            # round conclude", and both were dropped
+                            # on the floor here, so the history the
+                            # execution window showed was a history
+                            # with its own conclusions missing.
+                            #
+                            # The fallback is ``is not None`` and not
+                            # ``or``: an EMPTY ``reuse`` / ``skipped_vps``
+                            # is a fact (this round reused nothing, it
+                            # skipped nothing), and ``or`` would
+                            # replace it with the snapshot's value.
+                            "reuse": (
+                                _live_verif.get("reuse")
+                                if _live_verif.get("reuse") is not None
+                                else verif_history.get("reuse")
+                            ),
+                            "skipped_vps": (
+                                _live_verif.get("skipped_vps")
+                                if _live_verif.get("skipped_vps") is not None
+                                else verif_history.get("skipped_vps")
+                            ),
+                            # The VPs the round's judge split.  Kept
+                            # for completeness — the historical block
+                            # does NOT render it (a split is a
+                            # statement about a running round), but
+                            # the history dict is the card's only
+                            # record of that round and a record that
+                            # drops a field is a record that lies.
+                            "vp_splits": (
+                                _live_verif.get("vp_splits")
+                                if _live_verif.get("vp_splits") is not None
+                                else verif_history.get("vp_splits")
+                            ),
                         }
                 except Exception:
                     logger.debug(
