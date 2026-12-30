@@ -3117,8 +3117,27 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 最新一条按本 gate 的配对写法记为 `111e2079 → 8916de6cb11e`，与现钉值一致；
     # 前移后的全值是
     # `8916de6cb11ef35a0b8a3a6fd1b8fec491dbb3758f0dbd1e092a6e41161ac86b`。
+    # 2026-12-30（新的一轮不因为旧一轮的日志旧而判为 stale）：本次改动落在
+    # `backend/verification_loop.py` —— watchdog 的 stale 阶梯原来把「这个计划目录里
+    # 最新的那个文件有多旧」当成本轮的静默时长，而计划目录是**这个计划跑过的每一轮**
+    # 共用的：上一轮三天前写下的日志于是是那个目录里最新的文件，本轮刚开始就被判成
+    # `verification_log_stale`，八个在飞的 VP 一起被判死。现场是 2026-12-30 12:09：
+    # 一轮跑了 82 秒的验证被写成 stale，而它读到的「最新文件」是三天前那一轮的。
+    # 本次改成量**这一轮**：只有本轮开始之后写下的文件才算这一轮的产出；本轮还没写出
+    # 任何一份时，就从本轮自己的开始时刻算（82 秒的静默，不是 63 小时的）。分诊用的
+    # 「在飞的 VP」也只从本轮日志里读，于是上一轮那条没有配对的 `vp_start` 不再被当成
+    # 在飞的活，也不再被点名杀掉。轮次的起点改由一个 helper 读，启动宽限期这道守卫与
+    # stale 阶梯从此不可能对「本轮从什么时候开始」各说各话；轮次活跃度的读者多了一个
+    # 可选的下限，进度端点与卡片都不传这个下限，行为逐字节不变。
+    # 按本 gate 的既定流程把冻结基线前移到当前工作区字节的哈希（`shasum -a 256
+    # backend/verification_loop.py` 的实测输出，也是本记录里最后一个 sha256）：
+    # 改动该文件的提交清单因此新增一条（由 48 条增至 `共 49 条` —— 那一条是
+    # `c3457d93`；它的提交号在写这段记录时已经可知，所以账本这一次跟得上），
+    # 最新一条按本 gate 的配对写法记为 `c3457d93 → 43ff3323a5f8`，与现钉值一致；
+    # 前移后的全值是
+    # `43ff3323a5f81c73caa4c17a325e17ac6916a173636cd6e431e4ec6fcc689c3b`。
     "backend/verification_loop.py": (
-        "8916de6cb11ef35a0b8a3a6fd1b8fec491dbb3758f0dbd1e092a6e41161ac86b"
+        "43ff3323a5f81c73caa4c17a325e17ac6916a173636cd6e431e4ec6fcc689c3b"
     ),
 }
 
@@ -4268,6 +4287,10 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    # 2026-12-30：最新一条是改 `backend/verification_loop.py` 的那个提交 ——
+    # 新的一轮不因为旧一轮的日志旧而判为 stale（见钉值旁那段记录）。它的提交号在写
+    # 这段记录时**已经可知**（记录写在提交之后），所以账本这一次跟得上。
+    "c3457d93",
     # 2026-12-30：最新一条是改 `backend/verification_loop.py` 的那个提交 ——
     # 停止后的轮次记录收敛（见钉值旁那段记录）。它的提交号在写这段记录时
     # **已经可知**（记录写在提交之后），所以账本这一次跟得上。

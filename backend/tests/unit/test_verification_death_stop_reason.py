@@ -152,8 +152,17 @@ def test_results_stale_records_verification_results_stale(plan_env):
 
     No round log exists here, so the log globs match nothing and the
     results file is what the ladder finds.
+
+    2026-12-30: the ladder measures THIS round — a round that has
+    written no log of its own is measured from its own start — so the
+    log group finds a round that has been silent for longer than the
+    threshold before the results file is even looked at.  The results
+    file is therefore what the ladder finds while the round itself is
+    still inside the threshold: the round's own age is the young one
+    here, the results file is the old one.
     """
     plan_dir = plan_env
+    server_mod._verification_state[PLAN]["started_at_ts"] = time.time() - 600.0
     _write_stale_results(plan_dir, age=3000.0)
 
     persist = _run_lazy_check()
