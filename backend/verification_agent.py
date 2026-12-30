@@ -25427,6 +25427,10 @@ class Orchestrator:
 
         Returns ``{"restored": bool, "port": int, "pid": int | None,
         "detail": str}``.
+
+        The one case this answers differently is the **adopted** listener
+        that does not answer (2026-12-30) — see
+        :meth:`_reclaim_adopted_listener`.
         """
         key = str(name).lower()
         try:
@@ -25457,13 +25461,22 @@ class Orchestrator:
         verdict = verdicts.get(key) or {}
         runtime = verdict.get("runtime")
         if not verdict.get("accepted"):
+            detail = str(
+                verdict.get("detail") or "the service did not come back",
+            )
+            # 2026-12-30: the adopted listener that does not answer is
+            # reclaimed, once.  Every other case keeps the answer it has
+            # always given — detail for detail.
+            reclaimed = self._reclaim_adopted_listener(
+                key, decl, int(port), runtime, detail,
+            )
+            if reclaimed is not None:
+                return reclaimed
             return {
                 "restored": False,
                 "port": int(port),
                 "pid": None,
-                "detail": str(
-                    verdict.get("detail") or "the service did not come back",
-                ),
+                "detail": detail,
             }
         return {
             "restored": True,
@@ -25471,6 +25484,343 @@ class Orchestrator:
             "pid": getattr(runtime, "pid", None),
             "detail": "",
         }
+
+    # ------------------------------------------------------------------
+    # The adopted listener that does not answer (2026-12-30)
+    # ------------------------------------------------------------------
+    #
+    # The round's preflight asked the project to start the service, and
+    # the project answered "it is already there": the manager found a
+    # live, fresh listener on the declared port and **adopted** it
+    # (``origin="adopted"``).  Adoption asks two questions — is it our
+    # program, is it fresh — and it asks neither of them the only one
+    # that matters: does the thing answer.
+    #
+    # The round then asked the listener (does the health URL answer 200?)
+    # and got nothing.  On 2026-12-30 that was a wedged uvicorn holding
+    # port 8651 since 2026-12-27: 49 threads blocked in an RLock wait
+    # and an event loop that never woke up.  It accepted TCP and never
+    # answered anything, and ``SIGTERM`` did not stop it.
+    #
+    # So the round re-ensured, adopted the **same** process again, asked
+    # it again, and was refused again — four rounds in a row, each one
+    # ending in ``service_preflight_failed``, with nothing in the system
+    # able to get out of the way.  A re-ensure that only re-ensures
+    # cannot recover from a listener that is there but does not answer:
+    # somebody has to take the port back.
+    #
+    # What this branch does — and what it does **not** do:
+    #
+    #   * it fires **once**, and only for a runtime the manager
+    #     **adopted**: a runtime the round itself started is the round's
+    #     own business, and a failed runtime is nothing to reclaim;
+    #   * it never signals a listener a **live** round owns — the ledger
+    #     says which round started which pid, and the owner registry says
+    #     which of those rounds is still running;
+    #   * it signals through the one sanctioned path
+    #     (``service_manager.kill_service``), so the request is on the
+    #     record before the signal goes out;
+    #   * it escalates SIGTERM → SIGKILL, because a wedged service can
+    #     ignore SIGTERM (the one on 2026-12-30 did); and
+    #   * it starts the service **once** more and puts the result through
+    #     the **same** gates — a fresh instance that does not answer is
+    #     not an answer either.
+
+    #: How long a SIGTERM is given before the SIGKILL escalation.
+    #:
+    #: A short one, because the case this exists for is a service that
+    #: **ignores** SIGTERM: waiting long only delays the round's answer.
+    _ADOPTED_RECLAIM_GRACE_SECONDS = 3.0
+
+    #: How long the port is given to go free after the SIGKILL.
+    _ADOPTED_RECLAIM_PORT_WAIT_SECONDS = 5.0
+
+    def _reclaim_adopted_listener(
+        self, key: str, decl: Any, port: int, runtime: Any, detail: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Take back an adopted listener that does not answer, once.
+
+        ``None`` when this is not that case — the round then keeps the
+        answer it has always given, detail for detail.  A dict otherwise:
+        the result of the reclaim and of the one restart that follows
+        it.
+
+        The gate is ``runtime.origin == "adopted"``, and it is the only
+        gate: a runtime this round **started** is the round's own, and a
+        runtime that **failed** is nothing anybody can reclaim.
+        """
+        if runtime is None:
+            return None
+        if str(getattr(runtime, "origin", "") or "") != "adopted":
+            return None
+        pid = getattr(runtime, "pid", None)
+        try:
+            pid = int(pid) if pid else 0
+        except (TypeError, ValueError):
+            pid = 0
+        if pid <= 1:
+            return None
+        owner = self._adopted_listener_owner(runtime, pid)
+        if owner:
+            # A live round is using this listener.  It is that round's
+            # service, and the round that cannot have it is not going to
+            # take it away from the round that has it.
+            logger.warning(
+                "[service_freshness] vp=__preflight__: the adopted listener "
+                "of service %r on port %s (pid %s) belongs to the live round "
+                "%s; it is not reclaimed",
+                key, port, pid, owner,
+            )
+            return None
+        return self._reclaim_and_restart(key, decl, port, runtime, pid, detail)
+
+    def _adopted_listener_owner(self, runtime: Any, pid: int) -> str:
+        """The live round that owns the adopted listener, if there is one.
+
+        ``""`` when nobody owns it.
+
+        An **adopted** runtime carries no owner token of its own: the
+        backend did not start that process, so it claims nothing (see
+        ``service_manager.record_runtimes``, which stamps the token only
+        on the services this process spawned).  The runtime's own token
+        therefore cannot answer the question, and the **ledger** is what
+        does — it names the pid, the round that started it, and that
+        round's owner token.
+
+        The ledger entry is matched by **pid**, not by service name: a
+        round that started *this* process is the round that is found,
+        and a round that started some other instance of the same service
+        does not own this one.
+
+        The registry is read the way ``_ledger_owner_is_live`` reads it:
+        a damaged registry is not a verdict, so an unreadable one says
+        "no live owner" rather than holding the reclaim off forever.
+        """
+        tokens: List[str] = []
+        token = str(getattr(runtime, "owner_token", "") or "")
+        if token:
+            tokens.append(token)
+        try:
+            from service_manager import read_ledger
+
+            ledger = read_ledger(Path(self.plan_dir))
+        except Exception:  # noqa: BLE001 - a damaged ledger is not a verdict
+            ledger = {}
+        entries = ledger.get("services") if isinstance(ledger, dict) else None
+        for entry in entries or []:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                entry_pid = int(entry.get("pid") or 0)
+            except (TypeError, ValueError):
+                continue
+            if entry_pid != pid:
+                continue
+            owner = str(entry.get("owner_token") or "")
+            if owner:
+                tokens.append(owner)
+        if not tokens:
+            return ""
+        try:
+            from service_manager import live_service_owners
+
+            live = set(live_service_owners(Path(self.plan_dir)))
+        except Exception:  # noqa: BLE001 - a damaged registry is not a verdict
+            live = set()
+        for candidate in tokens:
+            if candidate in live:
+                return candidate
+        return ""
+
+    def _reclaim_and_restart(
+        self, key: str, decl: Any, port: int, runtime: Any, pid: int,
+        detail: str,
+    ) -> Dict[str, Any]:
+        """Signal the adopted listener, then start the service once more.
+
+        The signal goes through ``service_manager.kill_service`` — the
+        one place in the backend that signals a service — so the request
+        is written to the plan's kill-event stream **before** the signal
+        goes out.  The escalation is SIGTERM → short grace → SIGKILL,
+        because a wedged service can ignore SIGTERM.
+
+        Only the **pid** is signalled.  The group is not: an adopted
+        listener only *belongs* to a group, and a group signal reaches
+        every member of it — including processes that are not ours.
+        """
+        import signal
+
+        from service_manager import kill_service
+
+        reason = (
+            f"the re-ensure of {key!r} adopted a listener on port {port} "
+            f"(pid {pid}) that does not answer its health URL; the adopted "
+            f"listener is reclaimed and the service is started again"
+        )
+        common = {
+            "caller": "verification_agent.reensure_preflight_service",
+            "round_token": self._round_service_token(),
+            "plan_dir": Path(self.plan_dir),
+            "pgid": None,
+            "pids": [pid],
+        }
+        term = kill_service(
+            runtime, reason=reason, sig=signal.SIGTERM, **common,
+        )
+        self._log_reclaimed_adopted(key, port, pid, signal.SIGTERM, term)
+        killed = list(term.get("signalled") or [])
+        refused = list(term.get("refused") or [])
+        freed = self._wait_for_port_free(
+            port, self._ADOPTED_RECLAIM_GRACE_SECONDS,
+        )
+        if not freed:
+            escalation = kill_service(
+                runtime,
+                reason=f"{reason} — SIGKILL escalation",
+                sig=signal.SIGKILL,
+                pids_first=True,
+                **common,
+            )
+            self._log_reclaimed_adopted(
+                key, port, pid, signal.SIGKILL, escalation,
+            )
+            killed.extend(list(escalation.get("signalled") or []))
+            refused.extend(list(escalation.get("refused") or []))
+            freed = self._wait_for_port_free(
+                port, self._ADOPTED_RECLAIM_PORT_WAIT_SECONDS,
+            )
+        summary = self._reclaim_summary(port, pid, killed, refused, freed)
+        try:
+            runtime_map = self._ensure_declared_services({key: decl})
+        except Exception as exc:  # noqa: BLE001 - a failed re-ensure blocks
+            return {
+                "restored": False,
+                "port": int(port),
+                "pid": None,
+                "detail": (
+                    f"{detail}; {summary}; the second re-ensure of {key!r} "
+                    f"raised: {type(exc).__name__}: {exc}"
+                ),
+            }
+        verdicts = self._adopt_reensure_runtimes("__preflight__", runtime_map)
+        verdict = verdicts.get(key) or {}
+        second = verdict.get("runtime")
+        if not verdict.get("accepted"):
+            return {
+                "restored": False,
+                "port": int(port),
+                "pid": None,
+                "detail": (
+                    f"{detail}; {summary}; the second re-ensure of {key!r} "
+                    f"did not come back: "
+                    f"{str(verdict.get('detail') or 'the service did not come back')}"
+                ),
+            }
+        return {
+            "restored": True,
+            "port": int(getattr(second, "port", port) or port),
+            "pid": getattr(second, "pid", None),
+            "detail": "",
+        }
+
+    @staticmethod
+    def _reclaim_summary(
+        port: int, pid: int, killed: List[str],
+        refused: List[Dict[str, Any]], freed: bool,
+    ) -> str:
+        """What the reclaim of the adopted listener did, in one sentence."""
+        parts = [
+            f"the adopted listener on port {port} (pid {pid}) was "
+            + ("reclaimed" if killed else "NOT reclaimed")
+        ]
+        if killed:
+            parts.append(f"signalled {', '.join(str(k) for k in killed)}")
+        if refused:
+            parts.append(
+                "refused "
+                + "; ".join(
+                    f"{r.get('pid', r.get('pgid', '?'))}: {r.get('reason', '')}"
+                    for r in refused
+                    if isinstance(r, dict)
+                )
+            )
+        if not freed:
+            parts.append(f"but port {port} is still held")
+        return " ".join(parts)
+
+    def _log_reclaimed_adopted(
+        self, key: str, port: int, pid: int, sig: int, outcome: Any,
+    ) -> None:
+        """Write the kill decision to the round's freshness event stream.
+
+        The reader has to be able to see that the round **took the port
+        back** — a round that silently replaces a wedged service leaves
+        an operator with a dead process and no record of who killed it.
+
+        The event names the **decision**, so it is written whether or not
+        the signal went out: a kill the manager **refused** (a recycled
+        pid, an unanchored one, a process tree that could not be read) is
+        exactly the case an operator needs to see, and it is a different
+        case from "the signal went out".  The ``outcome`` field says
+        which one it was.
+        """
+        signalled = list(outcome.get("signalled") or []) if isinstance(
+            outcome, dict
+        ) else []
+        refused = list(outcome.get("refused") or []) if isinstance(
+            outcome, dict
+        ) else []
+        if signalled:
+            state = "signalled"
+        elif refused:
+            state = "refused"
+        else:
+            state = "not_signalled"
+        self._safe_log_freshness_event(
+            "__preflight__", "service_reensure_reclaimed_adopted",
+            {
+                "service": key,
+                "port": int(port),
+                "pid": int(pid),
+                "signal": int(sig),
+                "signal_name": "SIGKILL" if int(sig) == 9 else "SIGTERM",
+                "caller": "verification_agent.reensure_preflight_service",
+                "outcome": state,
+                "signalled": signalled,
+                "refused": refused,
+            },
+        )
+
+    @staticmethod
+    def _wait_for_port_free(port: int, seconds: float) -> bool:
+        """Wait until nothing listens on *port* any more.
+
+        ``True`` when the port is free within *seconds*; ``False`` when
+        it is still held — **or** when the question could not be
+        answered, which is the same answer as far as the caller is
+        concerned: a reclaim that cannot confirm the port is free has
+        not reclaimed anything.
+
+        The port is polled before it is slept on, so a port that is
+        already free costs no time at all.
+        """
+        import time
+
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            try:
+                from service_freshness import probe_port
+
+                listening = bool(
+                    getattr(probe_port(int(port)), "listening", False)
+                )
+            except Exception:  # noqa: BLE001 - a probe never raises
+                listening = True
+            if not listening:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
 
     def probe_service_liveness(self, port: int) -> bool:
         """Does a TCP connection to *port* succeed?"""
