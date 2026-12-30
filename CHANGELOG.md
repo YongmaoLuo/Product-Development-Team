@@ -1152,6 +1152,37 @@ and this project adheres to
   before** — the verification points, the repair-task generation and the command
   audit are untouched, and the plan-level stop record (`stop_state`) still
   refuses **every** dispatch of that plan while a stop is in progress.
+- **The progress endpoint answers with the round's final judgement, not with
+  the executor's raw verdicts (`backend/verification_judged_results.py`,
+  `backend/verification_agent.py`, `backend/routes/verification.py`).**
+  The three terminal buckets of `GET /api/verification/{plan_id}/progress`
+  were derived from `plan_verification.verdicts` — the **Phase 2 executor's**
+  verdicts — while the operator reads the **Phase 3 judgement** built on top
+  of them: the judgement flips a FAILED into a PASSED, demotes a PASSED into
+  a PARTIAL, and calls a DEFERRED point a SKIPPED. The two drifted apart: a
+  round whose judgement said "5 failed and 3 partial" still reported 12
+  failures, and the number on the card contradicted the judgement it was
+  built on.
+  **The judgement's conclusion now has a home of its own.** It is written to
+  `plans/{plan_id}/verification_judged_results.json`
+  (`backend/verification_judged_results.py`) the moment the judgement lands,
+  because the report is **not** that home: a round blocked by base drift
+  rewrites the report as `BLOCKED` with an empty result list, and the next
+  round's start clears the top-level results — either of which used to make
+  the judgement disappear while the verdict table kept answering.
+  **The buckets follow the judgement.** PASSED is completed; FAILED, PARTIAL
+  and BLOCKED are failed (PARTIAL counts as failed — the orchestrator seeds a
+  repair task for it); SKIPPED is skipped; UNKNOWN and DEFERRED enter no
+  terminal bucket at all and stay pending. The shared rule
+  `verification_buckets.bucket_for_status` is **not** changed: PARTIAL is
+  mapped in this layer alone, so the write side keeps the meaning it had.
+  **The gate is the round.** The judgement applies only while its round is
+  the row's current round: a new round goes back to the verdict table, and a
+  round that was blocked without measuring anything does not spend a round
+  number, so the last judgement stays the last judgement.
+  **Only a real judgement is written.** A degraded report and a judgement
+  merge that came back short are not conclusions, and they write nothing.
+
 - **A re-ensure that adopted a listener that does not answer now reclaims it
   and starts the service once more (`backend/verification_agent.py`,
   `reensure_preflight_service`, `_reclaim_adopted_listener`,

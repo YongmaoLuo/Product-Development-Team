@@ -199,6 +199,10 @@ from verification_buckets import (
     blocked_reason,
     bucket_for_status,
 )
+# 2026-12-30（判定结论的持久记录）：Phase-3 判定之后，每条判定的状态要落在
+# 一处**不会被空轮覆盖**的地方 —— 报告会被 base-drift 的空轮写成 BLOCKED +
+# 空结果，也会在新一轮开工时被 snapshot+clear 清空，所以它不是判定的家。
+from verification_judged_results import write_judged_results
 # 2026-11-09（VP-049）：判定用的两个模块（子 agent / 执行器）与方法表必须
 # 来自**同一轮**解析出来的那一份 —— 也就是**被测树**里的那份，而不是这个
 # 长驻进程自己 import 到的副本。解析规则见 ``verification_harness_loader``
@@ -19441,6 +19445,19 @@ class Orchestrator:
                 # Save report using persistence manager
                 self.persistence.update_report(report_data)
 
+                # 2026-12-30：这一轮的**判定结论**另落一份 sidecar。
+                #
+                # 报告不是判定的家：它会被 base-drift 的空轮覆盖成
+                # BLOCKED + 空结果，也会在新一轮开工时被 snapshot+clear
+                # 清空 —— 判定结论因此会「凭空消失」，而进度接口仍然按
+                # Phase-2 的原始裁决回答（2026-12-30 现场：判定说
+                # FAILED 5 + PARTIAL 3，卡片说失败 12）。
+                #
+                # 写在这里（而不是报告里）是因为这里是**唯一**一处真正
+                # 判定落盘的地方：降级报告（``_persist_fallback_report``）
+                # 与判定合并被拒的轮次都走不到这一行。
+                self._persist_judged_results(report_data)
+
                 print(f"[Verification] Generated report: {report_data['overall_status']}")
                 return report_data
 
@@ -19557,6 +19574,70 @@ class Orchestrator:
                     return self._persist_fallback_report(execution_results)
 
         return self._persist_fallback_report(execution_results)
+
+    def _persist_judged_results(self, report_data: Dict[str, Any]) -> bool:
+        """把这一轮的**判定结论**落到 sidecar（best-effort）。
+
+        2026-12-30。读侧（``routes.verification._verification_progress_body``）
+        的三个终态桶从 ``plan_verification.verdicts`` 派生 —— 那是 **Phase 2
+        执行器**的原始裁决。而操作者看到的是 **Phase 3 判定**之后的结论：
+        判定层会把一条 FAILED 翻成 PASSED、把一条 PASSED 降成 PARTIAL。
+        两个来源于是漂开：判定说「FAILED 5 + PARTIAL 3」，进度接口回答
+        「失败 12」。
+
+        判定结论不能只住在报告里 —— 报告会被 base-drift 的空轮覆盖成
+        ``BLOCKED`` + 空结果，也会在新一轮开工时被 ``snapshot_round_results``
+        + ``clear_round_results`` 清空。所以它另落一份 sidecar
+        （``plans/{id}/verification_judged_results.json``）。
+
+        **只在真实判定上写**（三条闸门）：
+
+          * ``overall_status`` 不是 ``BLOCKED`` —— 一轮被拦下的报告不是
+            判定结论；
+          * 判定合并**完整**（``judgment_merge.merge_result == "complete"``；
+            单批判定没有这个字段，而那条路有它自己的完整性闸门，见
+            :meth:`_seal_single_batch_judgment`）—— 缺判定的合并不是
+            最终结论；
+          * 报告里真的有条目 —— 一份空判定不是判定。
+
+        Best-effort：写不进去只记一条日志（sidecar 写不出来不该把一整轮
+        验证带下去 —— 那一轮照样有结论，只是进度接口退回裁决表派生）。
+
+        :param report_data: 这一轮落盘的报告。
+        :return: 写成功为 ``True``。
+        """
+        if not isinstance(report_data, dict):
+            return False
+
+        overall = str(report_data.get("overall_status") or "").strip().upper()
+        if overall == "BLOCKED":
+            # 一轮被拦下的报告不是判定结论。
+            return False
+
+        merge_evidence = report_data.get("judgment_merge")
+        if isinstance(merge_evidence, dict):
+            merge_result = str(merge_evidence.get("merge_result") or "").strip()
+            if merge_result and merge_result != "complete":
+                # 判定合并不完整 —— 这一轮没有最终结论。
+                return False
+
+        entries = report_data.get("verification_results")
+        if not isinstance(entries, list) or not entries:
+            return False
+
+        round_number = int(getattr(self, "_current_round", 0) or 0)
+        if round_number <= 0:
+            # 没有轮次号的判定认不出来 —— 写下来也只是一份没人能对照
+            # 的记录。不写。
+            return False
+
+        instance = int(getattr(self, "_current_round_instance", 0) or 0)
+        return write_judged_results(
+            self.plan_dir,
+            round_number=round_number,
+            instance=instance,
+            results=entries,
+        )
 
     def _build_judgment_prompt(
         self,
