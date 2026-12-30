@@ -3429,7 +3429,7 @@ def _cleanup_dead_verification_processes(
 ) -> None:
     """Kill everything left behind by a truly-dead verification.
 
-    Three populations:
+    Four populations:
 
       1. Registered sub-agent handles (the LLM tool subprocess) —
          SIGTERM→SIGKILL via the existing ``_kill_sub_agent_process``
@@ -3440,7 +3440,14 @@ def _cleanup_dead_verification_processes(
       3. The round's own coding-tool subprocesses — the
          ``coding_query_*`` child the **orchestrator** spawned, which is
          neither a registry handle nor a ``/tmp`` orphan and therefore
-         was in neither population above.
+         was in neither population above;
+      4. (2026-12-30) The processes the plan's **ledger** records under
+         this round's token — the round's worker and the verification
+         points it dispatched.  They live in another **process**, so the
+         three populations above could not reach them: the worker's own
+         registry is the only thing that knows about the points it
+         started, and that memory dies with the worker.  The token is
+         what names them, and it names this round and no other.
 
     2026-09-14: flagging a verification dead WITHOUT
     killing its processes leaves zombies burning CPU forever (the
@@ -3492,6 +3499,96 @@ def _cleanup_dead_verification_processes(
         _server.logger.exception(
             "[verification_watchdog] orphan sweep failed plan=%s", plan_id,
         )
+    # 4. This round's own recorded processes — the worker and the
+    # sub-agents it dispatched in **its own** process.
+    #
+    # 2026-12-30 (the kill-leftovers incident): the three populations
+    # above are all in **this** process.  The round's worker is a child
+    # process, and the VP sub-agents it dispatched are registered in the
+    # worker's own registry — the server's registry cannot see them, and
+    # the in-memory round ledger does not hold them either.  So the
+    # death sequence killed the round's coding-tool children, the
+    # server's own sub-agent handles and the ``/tmp`` orphans, and the
+    # round itself kept running: in the incident the worker ran for
+    # another seventeen minutes after the round had been written off,
+    # and its sub-agents outlived even that.
+    #
+    # The ledger is what names them.  A record carries the round's token
+    # (see ``sub_agent_registry.round_token_of_this_process``), and the
+    # token is the round's own identity — the same one the lease, the
+    # zombie mark and the executor's command line carry.  So the round
+    # can be swept by the round, and only the round: another round's
+    # processes and another plan's processes name other tokens (or no
+    # token at all) and are not touched.
+    try:
+        reaped = _kill_round_ledger_processes(plan_id, round_token)
+        if reaped:
+            _server.logger.warning(
+                "[verification_watchdog] killed the dead round's own "
+                "processes plan=%s round=%s pids=%s",
+                plan_id, round_token, reaped,
+            )
+    except Exception:
+        _server.logger.exception(
+            "[verification_watchdog] the dead round's own processes could "
+            "not be swept plan=%s round=%s", plan_id, round_token,
+        )
+
+
+def _kill_round_ledger_processes(plan_id: str, round_token: str) -> List[int]:
+    """Kill the processes this round's token names in the plan's ledger.
+
+    2026-12-30 (the kill-leftovers incident).  The round's worker is a
+    child process and its verification points are grandchildren; the
+    server can only reach them through the ledger, because the
+    registry that knows about them lives in the **worker's** memory.
+
+    So the ledger is the evidence: a record carries the round's token,
+    and a token names a round.  The sweep is aimed at that token and at
+    nothing else — another round's processes and another plan's
+    processes carry other tokens (or none), and a record with no token
+    belongs to nobody's round, so a round-scoped sweep never touches it.
+
+    An unnamed round (``round_token=""``) kills nothing: a kill that
+    cannot be aimed cannot be scoped either.
+
+    The reaper itself does the killing — it checks every pid against
+    the kernel before it signals, so a recycled pid is reported rather
+    than killed — and it collects the tree: a verification point's
+    helper processes are descendants of the round's own processes, and
+    they die with them.
+
+    Never raises: a kill that fails is a process that survives, and the
+    round is being written off either way.
+
+    Returns the pids that were collected.
+    """
+    token = _round_token_of(round_token)
+    if not token:
+        return []
+    try:
+        plan_dir = _server._plan_dir(plan_id)
+    except Exception:
+        _server.logger.exception(
+            "[verification_watchdog] could not resolve the plan dir for "
+            "the round sweep plan=%s round=%s", plan_id, token,
+        )
+        return []
+    try:
+        import process_reaper
+
+        outcome = process_reaper.reap_plan(
+            plan_dir, plan_id,
+            reason=_ROUND_KILL_REASON,
+            tokens=[token],
+        )
+    except Exception:
+        _server.logger.exception(
+            "[verification_watchdog] the round sweep failed plan=%s "
+            "round=%s", plan_id, token,
+        )
+        return []
+    return [int(pid) for pid in getattr(outcome, "reaped", [])]
 
 
 #: The reason recorded for a kill aimed at a judged-dead round.
@@ -12626,6 +12723,18 @@ def _dispatch_round_in_child(
     ) or {}
     status = str(outcome.get("status") or "")
     exit_code = outcome.get("exit_code")
+    if status == "round_invalidated":
+        # 2026-12-30: the round was written off before it could start.
+        # The mark (see :mod:`zombie_rounds`) already says how this round
+        # ends, and it also refuses any ending that would replace it —
+        # so the chain's job here is to stop, not to judge.  This is the
+        # same shape as an interrupted round: the round ended without
+        # measuring anything, and a round that measured nothing gets no
+        # verdict written for it.
+        raise VerificationCancelled(
+            f"the verification round of plan {plan_id} was written off "
+            f"before it could start (round token {token})"
+        )
     if status == "interrupted":
         # 2026-11-20 (VP-013): the operator stopped the plan while the
         # round was running.  The round was interrupted — it is not a

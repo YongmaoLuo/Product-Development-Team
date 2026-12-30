@@ -429,6 +429,23 @@ EXIT_CONFIG_ERROR = 2
 #: quota exhaustion.
 EXIT_QUOTA_WAIT = 3
 
+#: The round was **written off** before it could run.
+#:
+#: 2026-12-30 (the kill-leftovers incident).  The watchdog judges a round
+#: dead by writing a durable mark into the plan directory (see
+#: :mod:`zombie_rounds`): the round may not take the plan back and it may
+#: not write an ending for it.  A worker that starts after that mark is
+#: written spends the plan's money on a round the plan has moved past —
+#: in the incident the round was judged dead at 12:09:31 and its worker
+#: started at 12:10:43 with the very token that had been invalidated, and
+#: ran for seventeen minutes.
+#:
+#: So the worker **looks before it starts**, and when the mark is there it
+#: leaves at once: no verification point runs, no fact is written, and no
+#: ending is offered.  The exit code says which of the two happened, so
+#: the parent can tell "the round crashed" from "the round was over".
+EXIT_ROUND_INVALIDATED = 4
+
 
 #: The runner that drives the round with the repository's own engine.
 ENGINE_RUNNER = "engine"
@@ -1049,6 +1066,12 @@ SERVICE_PREFLIGHT_ERROR_KIND = "service_preflight_failed"
 
 logger = logging.getLogger("verification.preflight")
 
+#: The worker's own logger.  The preflight's logger above belongs to
+#: the preflight; the worker's own story — a round that was written off
+#: before it could run, a tree it collected on the way out — is the
+#: worker's to tell.
+worker_logger = logging.getLogger("verification.worker")
+
 
 def _plan_event_logger(agent: Any):
     """The plan's own structured event log, or ``None``.
@@ -1603,9 +1626,36 @@ def round_runner(context: WorkerContext) -> Dict[str, Any]:
     execution envelope leave the child as **facts**, and the parent
     applies them against the parent's own database.
     """
+    config = context.config
+
+    # 2026-12-30 (the kill-leftovers incident): the round looks again
+    # before it dispatches its first verification point.  The check at
+    # the worker's entry catches a round that was written off before
+    # the worker started; this one catches the other half of the race —
+    # the round that was written off **while** the worker was starting
+    # up, in the seconds between the entry check and the first
+    # dispatch.  The judgement and the spawn can be a tick apart, and
+    # both orders have to come out right: judged first → nothing starts;
+    # started first → the worker leaves at once.
+    #
+    # The check comes **before** the orchestrator is even imported: a
+    # round that is over has no use for an orchestrator, and importing
+    # one would be work on behalf of a round nobody is waiting for.
+    if _round_was_written_off(config):
+        worker_logger.warning(
+            "[verification-worker] the round was written off before it "
+            "could dispatch; it leaves at once plan=%s round=%s",
+            config.plan_id, config.token,
+        )
+        return {
+            "status": "round_invalidated",
+            "stop_reason": "round_invalidated",
+            "repair_tasks": [],
+            "round": config.round,
+        }
+
     from verification.orchestrator import VerificationOrchestrator
 
-    config = context.config
     project_dir = config.project_dir or config.plan_dir
 
     coding_tool = None
@@ -1685,9 +1735,193 @@ def run_worker(config: WorkerConfig, runner: Optional[Runner] = None) -> int:
     does not read, so every verification dispatch was dropped by
     ``record_llm_call`` and the plan's ledger looked like a plan that
     spent nothing.
+
+    **The worker takes its own children with it** (2026-12-30).  The
+    verification points run as processes this worker started, and a
+    worker that leaves without them leaves them running: in the
+    incident the worker was terminated at 12:28:00 and its fourteen
+    sub-agents were still alive at 12:37, ``ppid=1``, writing into the
+    plan's scratch tree.  So the worker collects its own round's
+    processes on the way out — on a signal and on an ordinary end.
     """
     with plan_usage_context(plan_id=config.plan_id):
-        return _run_round_and_report(config, runner)
+        try:
+            return _run_round_and_report(config, runner)
+        finally:
+            _collect_this_rounds_processes(config)
+
+
+def _round_was_written_off(config: WorkerConfig) -> bool:
+    """Has this round been written off?
+
+    2026-12-30 (the kill-leftovers incident).  The watchdog judges a
+    round dead by writing a durable mark into the plan directory (see
+    :mod:`zombie_rounds`): the round may not take the plan back and it
+    may not write an ending for it.
+
+    The mark is read from the **plan's own directory** — the same file
+    the watchdog wrote — and it is keyed by this round's own token, so
+    a mark left by an earlier round of the same plan does not refuse
+    this one.
+
+    Never raises: a mark that cannot be read says "not written off".
+    A worker that cannot read the mark runs its round, which is the
+    old behaviour; a worker that could read it and ignored it would
+    spend a dead round's money.
+    """
+    token = str(getattr(config, "token", "") or "").strip()
+    if not token:
+        return False
+    try:
+        import zombie_rounds
+
+        return bool(zombie_rounds.is_invalidated(config.plan_dir, token))
+    except Exception:  # noqa: BLE001 — an unreadable mark is not a verdict
+        worker_logger.warning(
+            "[verification-worker] the zombie-round marker of plan %s "
+            "could not be read; the round runs", config.plan_id,
+            exc_info=True,
+        )
+        return False
+
+
+def _collect_this_rounds_processes(config: WorkerConfig) -> None:
+    """Take this round's own processes down with the worker.
+
+    2026-12-30 (the kill-leftovers incident).  The verification points
+    run as processes the **worker** started, and the worker is the only
+    process that knows about them: the server's registry cannot see
+    them (they were registered in the worker's own registry), and the
+    server's in-memory round ledger does not hold them either.
+
+    So the worker collects them itself, and the collection is scoped by
+    the round's token — the same token the records carry — so the
+    worker takes down **its own** round's processes and nobody else's.
+
+    The sweep is best-effort and never raises: a worker that cannot
+    collect its tree still leaves, and the ledger still says what
+    happened.
+    """
+    token = str(getattr(config, "token", "") or "").strip()
+    if not token:
+        return
+    try:
+        import process_reaper
+
+        outcome = process_reaper.reap_plan(
+            config.plan_dir, config.plan_id,
+            reason="verification_worker_stopped",
+            tokens=[token],
+        )
+    except Exception:  # noqa: BLE001 — the exit must not be blocked
+        worker_logger.warning(
+            "[verification-worker] the round's own processes could not be "
+            "collected plan=%s round=%s", config.plan_id, token,
+            exc_info=True,
+        )
+        return
+    if outcome.reaped:
+        worker_logger.warning(
+            "[verification-worker] the round's own processes were collected "
+            "plan=%s round=%s pids=%s", config.plan_id, token,
+            list(outcome.reaped),
+        )
+
+
+def _die_by_the_signal(signum: int) -> None:
+    """End this process the way the signal asked.
+
+    The default action of a signal is to end the process **by that
+    signal**, and the parent reads that: ``Popen.poll()`` answers
+    ``-15`` for a child killed by SIGTERM and ``-2`` for one killed by
+    SIGINT.  The verification worker's exit status is how the parent
+    tells "the operator stopped the round" from "the round crashed" —
+    the branch is ``exit_status < 0``
+    (``backend/routes/verification.py``, ``reap_verification_round``) —
+    so a worker that answered the signal with an ordinary exit code
+    would turn a stop into a failure.
+
+    So the handler puts the default action back and lets the signal
+    arrive again.  The process dies by the signal, exactly as it would
+    have without the handler; the difference is that the tree it
+    started has already been collected.
+
+    The fallback is the shell's own convention (``128 + signal``) for
+    the case where the signal cannot be delivered at all.
+    """
+    import signal
+
+    try:
+        signal.signal(signum, signal.SIG_DFL)
+    except Exception:  # noqa: BLE001 — the fallback covers it
+        pass
+    try:
+        os.kill(os.getpid(), signum)
+    except Exception:  # noqa: BLE001 — the fallback covers it
+        pass
+    os._exit(128 + int(signum))
+
+
+def _install_stop_handlers(config: WorkerConfig) -> None:
+    """Make the worker answer SIGTERM and SIGINT by leaving — and taking
+    its own processes with it.
+
+    2026-12-30.  The default action of SIGTERM is to end the process
+    where it stands: no ``finally`` block runs, no cleanup happens, and
+    everything the worker started stays behind.  That is precisely the
+    shape of the incident — the worker was terminated at 12:27:59 and
+    its sub-agents were still running nine minutes later.
+
+    So the worker handles the two signals that mean "stop" itself: it
+    collects its own round's processes and then dies **by the signal**,
+    the way it would have died without the handler — so the parent
+    still reads "killed by SIGTERM" and still knows the round was
+    interrupted rather than crashed.
+
+    A **second** signal is not a second sweep: the first one is still
+    collecting, and sweeping again would signal processes the first
+    sweep already collected.
+
+    Installed on the main thread only — it is the only thread the
+    operating system will deliver a signal to.  A worker that cannot
+    install them still runs; it just dies on the spot, the way it did
+    before.
+    """
+    import signal
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        worker_logger.warning(
+            "[verification-worker] the stop handlers were not installed: "
+            "signals can only be installed from the main thread (running "
+            "on %s)", threading.current_thread().name,
+        )
+        return
+
+    state = {"stopping": False}
+
+    def _handler(signum, frame):  # noqa: ANN001 — the signal's own shape
+        if state["stopping"]:
+            # The first signal is still collecting the tree.  Leave
+            # without collecting anything twice.
+            _die_by_the_signal(signum)
+        state["stopping"] = True
+        worker_logger.warning(
+            "[verification-worker] %s arrived; the round's own processes "
+            "are being collected plan=%s", signal.Signals(signum).name,
+            getattr(config, "plan_id", "?"),
+        )
+        _collect_this_rounds_processes(config)
+        _die_by_the_signal(signum)
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(signum, _handler)
+        except (ValueError, OSError, RuntimeError) as exc:
+            worker_logger.warning(
+                "[verification-worker] the %s handler was not installed: %s",
+                signal.Signals(signum).name, exc,
+            )
 
 
 def _run_round_and_report(
@@ -1696,6 +1930,21 @@ def _run_round_and_report(
     """The round itself — see :func:`run_worker`."""
     emitter = FactEmitter(config.plan_dir, config.epoch, config.seq_start)
     context = WorkerContext(config=config, emitter=emitter)
+
+    # 2026-12-30 (the kill-leftovers incident): the round looks before it
+    # starts.  A round the watchdog has already written off may not run:
+    # it would spend the plan's money on a round the plan has moved
+    # past, and it would leave its sub-agents behind when it was
+    # stopped.  Nothing is written when the mark is there — not even a
+    # "round started" fact: the round did not start, and the parent
+    # must not be told that it did.
+    if _round_was_written_off(config):
+        worker_logger.warning(
+            "[verification-worker] the round was written off before it "
+            "could run; it leaves at once plan=%s round=%s",
+            config.plan_id, config.token,
+        )
+        return EXIT_ROUND_INVALIDATED
 
     context.emit(
         FACT_ROUND_STARTED,
@@ -1757,6 +2006,19 @@ def _run_round_and_report(
         return EXIT_ROUND_ERROR
 
     outcome = dict(outcome or {})
+    if str(outcome.get("status") or "") == "round_invalidated":
+        # 2026-12-30: the round was written off while it was starting.
+        # Nothing was measured, so nothing is announced: a
+        # ``round_finished`` fact would tell the parent that a round
+        # ended, and the round never began.  The exit code carries the
+        # answer instead, and the mark that wrote the round off also
+        # refuses any ending the parent might build on top of it.
+        worker_logger.warning(
+            "[verification-worker] the round was written off while it "
+            "was starting; it leaves without a verdict plan=%s round=%s",
+            config.plan_id, config.token,
+        )
+        return EXIT_ROUND_INVALIDATED
     context.emit(
         FACT_ROUND_FINISHED,
         plan_id=config.plan_id,
@@ -1905,6 +2167,14 @@ def main(argv: Optional[list] = None) -> int:
     except WorkerConfigError as exc:
         print("verification worker: %s" % (exc,), file=sys.stderr)
         return EXIT_CONFIG_ERROR
+
+    # 2026-12-30 (the kill-leftovers incident): the worker answers the
+    # two signals that mean "stop" itself, so that it takes its own
+    # round's processes with it.  The default action of SIGTERM ends
+    # the process where it stands, and everything it started stays
+    # behind — which is what left fourteen sub-agents running for nine
+    # minutes after the worker was terminated.
+    _install_stop_handlers(config)
 
     return run_worker(config, runner)
 

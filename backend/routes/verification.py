@@ -3973,10 +3973,23 @@ def start_verification(
                 continue_instance=bool(resumed),
             )
         except Exception as exc:  # noqa: BLE001 — a refused start is a 409
-            _server.logger.exception(
-                "[verification] the round's worker could not be started "
-                "plan=%s", plan_id,
-            )
+            if isinstance(exc, RoundInvalidatedError):
+                # 2026-12-30: the round was written off before it could
+                # start.  This is not a failure to start — it is the
+                # mark saying "this round is over", and the refusal is
+                # the mark being honoured.  The reason says so, so the
+                # caller can tell a written-off round from a broken
+                # spawn without reading the log.
+                _server.logger.warning(
+                    "[verification] the round was written off before it "
+                    "could start; the start is refused plan=%s round=%s",
+                    plan_id, exc.round_token,
+                )
+            else:
+                _server.logger.exception(
+                    "[verification] the round's worker could not be started "
+                    "plan=%s", plan_id,
+                )
             try:
                 conn.close()
             except Exception:  # noqa: BLE001 — closing must not raise
@@ -3995,7 +4008,11 @@ def start_verification(
                 status_code=409,
                 content={
                     "error": "conflict",
-                    "reason": "executor_start_failed",
+                    "reason": (
+                        "round_invalidated"
+                        if isinstance(exc, RoundInvalidatedError)
+                        else "executor_start_failed"
+                    ),
                     "detail": str(exc),
                 },
             )
@@ -8299,6 +8316,34 @@ def _verification_worker_env(
     return env
 
 
+class RoundInvalidatedError(RuntimeError):
+    """The round this start belongs to has already been written off.
+
+    2026-12-30 (the kill-leftovers incident).  The watchdog judges a
+    round dead by writing a durable mark into the plan directory (see
+    :mod:`zombie_rounds`): the round may not take the plan back and it
+    may not write an ending for it.  A round that was written off and
+    then **started anyway** is the defect this exception exists for —
+    the mark says "this round is over", and a start that ignores it
+    spends the plan's money on a round the plan has moved past.  In the
+    incident the round was judged dead at 12:09:31 and its worker
+    started at 12:10:43 with the very token that had been invalidated,
+    and ran for seventeen minutes.
+
+    It is a refusal, not a crash: the caller answers 409 and the round
+    never begins.  Nothing about the plan's terminal state changes —
+    the verdict the watchdog wrote stays the verdict.
+    """
+
+    def __init__(self, plan_id: str, round_token: str) -> None:
+        super().__init__(
+            "the round %s of plan %s was written off and may not start"
+            % (round_token or "?", plan_id)
+        )
+        self.plan_id = str(plan_id)
+        self.round_token = str(round_token)
+
+
 def spawn_verification_worker(
     plan_id: str,
     plan_dir: Any,
@@ -8327,7 +8372,18 @@ def spawn_verification_worker(
     The pid is bound to it here — the process is known only after the
     spawn, and a row that says "the executor of this generation is pid
     1234" is what a recovery scan needs.
+
+    **A round that has been written off does not start.**  The check is
+    the first thing this function does, before it creates anything: a
+    round the watchdog judged dead may not come back to life just
+    because it reached the spawn a moment after the judgement.  The
+    refusal is :class:`RoundInvalidatedError`, and the caller turns it
+    into a 409 — the start is refused, and the plan's terminal state
+    (the watchdog's own verdict) is left exactly as it was.
     """
+    if _server._round_is_invalidated(plan_id, token):
+        raise RoundInvalidatedError(plan_id, token)
+
     import executor_runtime
     import verification_worker
 
@@ -9222,19 +9278,37 @@ def run_verification_round_in_child(
     # 所以这里每一步都打一个点：卡住时能立刻知道卡在哪一步，而且所有线程
     # 的栈会被 dump 到计划目录下。打点是**只读旁路**：不改任何判定，不改
     # 返回结构，写失败也不影响这一轮。
-    handle = spawn_verification_worker(
-        plan_id, plan_dir, project_dir,
-        epoch=int(epoch or 0),
-        token=token,
-        round_number=round_number,
-        max_rounds=max_rounds,
-        tool=tool_type,
-        force=force,
-        resume=resumed,
-        runner=runner or verification_worker.ROUND_RUNNER,
-        round_instance=round_instance,
-        continue_instance=continue_instance,
-    )
+    try:
+        handle = spawn_verification_worker(
+            plan_id, plan_dir, project_dir,
+            epoch=int(epoch or 0),
+            token=token,
+            round_number=round_number,
+            max_rounds=max_rounds,
+            tool=tool_type,
+            force=force,
+            resume=resumed,
+            runner=runner or verification_worker.ROUND_RUNNER,
+            round_instance=round_instance,
+            continue_instance=continue_instance,
+        )
+    except RoundInvalidatedError:
+        # 2026-12-30: the round was written off before it could start.
+        # The structured answer says so, and says that there is nothing
+        # to judge: the round never began, so it measured nothing, and
+        # the mark that wrote it off also refuses any ending that would
+        # replace the watchdog's verdict.
+        _server.logger.warning(
+            "[verification] the delegated round was written off before it "
+            "could start plan=%s round=%s", plan_id, token,
+        )
+        return {
+            "status": "round_invalidated",
+            "report": None,
+            "exit_code": None,
+            "facts_applied": 0,
+            "last_seq": 0,
+        }
     verification_round_stage.mark_stage(
         plan_dir, plan_id, "spawned",
         worker_pid=_worker_pid_of(handle),

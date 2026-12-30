@@ -480,6 +480,7 @@ def reap_plan(
     reason: str = "",
     grace_seconds: float = DEFAULT_GRACE_SECONDS,
     roles: Optional[Iterable[str]] = None,
+    tokens: Optional[Iterable[str]] = None,
     include_self: bool = False,
 ) -> ReapOutcome:
     """Reap every process the ledger says this plan still owns.
@@ -503,6 +504,23 @@ def reap_plan(
         roles: Restrict the sweep to these roles. ``None`` means every
             role; a tuple narrows it, which is how the VP services are
             reaped without taking the executor down with them.
+        tokens: Restrict the sweep to the records that carry one of
+            these round tokens.  ``None`` means every record; a
+            collection narrows it to the processes of ONE round.
+
+            The scope matters because a plan's ledger outlives its
+            rounds: the rounds of one plan share one plan directory,
+            so "the plan" is far too coarse a scope for a kill that
+            is meant to stop one round.  The token is the round's own
+            identity — the same one the workflow lease, the zombie
+            mark and the executor's command line carry — so a record
+            that names it names the round it belongs to.
+
+            A record with NO token names no round and is therefore
+            never collected by a token-scoped sweep: it belongs to
+            somebody (the backend's own sub-agents, a repair
+            executor), and "somebody else's" is exactly what a
+            round-scoped kill must not touch.
         include_self: Allow the reaper to signal **itself** — its own
             pid, and a recorded process that lives in its own process
             group. Off by default: those are the caller, and signalling
@@ -535,6 +553,17 @@ def reap_plan(
         # *whole* live set, and a filtered ``live`` would vouch for less
         # than the ledger actually says.
         records = dict(live)
+    if tokens is not None:
+        # The round scope.  A record that names no round names no round:
+        # it belongs to somebody else, and a kill aimed at a round is
+        # not a licence to touch it.
+        wanted_tokens = frozenset(
+            str(token).strip() for token in tokens if str(token).strip()
+        )
+        records = {
+            pid: record for pid, record in records.items()
+            if str(record.token or "").strip() in wanted_tokens
+        }
 
     # A sweep may only collect what nobody else is still serving.
     #
@@ -554,6 +583,28 @@ def reap_plan(
     if reason != FORCE_REAP_REASON:
         _apply_owner_guard(plan_path, records, outcome, own)
 
+    # The vouch set the group signal is checked against.
+    #
+    # It is the plan's whole live set, plus the **descendants** of the
+    # processes this sweep is going to collect — but only for a sweep
+    # that is aimed at a **round**.  A plan-level sweep keeps exactly
+    # the semantics it always had: the descendants are what makes a
+    # round's group signal reach the helper processes a sub-agent
+    # started (the ``rsync`` that was copying a tree into the scratch
+    # area), and those helpers are never on the ledger.  Without them
+    # the group signal would be refused (a member the ledger does not
+    # vouch for blocks it) and the helper would survive the sweep that
+    # was meant to stop it.
+    #
+    # A descendant is vouch'd for **by descent**: it is a child of a
+    # process this sweep owns.  That is a stronger claim than the
+    # escape scan's "same program, same working directory", and it is
+    # a claim about a live process, so it is taken while the tree is
+    # still attached — after the parent dies the child is init's.
+    vouch: Dict[int, ledger.ProcessRecord] = dict(live)
+    if tokens is not None and records:
+        vouch.update(_descendant_vouch(records, live))
+
     handled: Set[int] = set()
     killed: List[_Anchor] = []
     for record in _ordered(records.values()):
@@ -569,7 +620,7 @@ def reap_plan(
             # member of this group one the plan's ledger vouches
             # for", and a member the sweep is not going to reap is
             # still a member the ledger knows about.
-            records=live,
+            records=vouch,
         )
         if terminated is not None:
             killed.append(terminated)
@@ -643,6 +694,96 @@ def _ordered(
         return (index, float(record.create_time or 0.0), int(record.pid))
 
     return sorted(records, key=sort_key)
+
+
+# ---------------------------------------------------------------------------
+# the descendants a group signal may reach
+# ---------------------------------------------------------------------------
+
+def _descendant_vouch(
+    records: Mapping[int, ledger.ProcessRecord],
+    known: Mapping[int, ledger.ProcessRecord],
+) -> Dict[int, ledger.ProcessRecord]:
+    """The live descendants of ``records``, as records of their own.
+
+    2026-12-30 (the kill-leftovers incident).  A verification point's
+    sub-agent starts helper processes of its own — the ``cp`` and the
+    ``rsync`` that build its isolated copy of the tree — and those are
+    not on the ledger: the ledger knows the sub-agent, not the tools it
+    ran.  They die with their group, but a group signal is only allowed
+    when **every** member of the group is vouch'd for, so a helper the
+    ledger never mentioned used to block the signal that would have
+    reached it — and the helper outlived the round that started it.
+
+    A descendant is vouch'd for **by descent**.  It is a child of a
+    process this sweep owns, which is a stronger claim than the escape
+    scan's "same program, same working directory" and a claim about a
+    live process rather than a guess.  It is read while the tree is
+    still attached: once the parent dies the child is init's, and the
+    descent is gone.
+
+    **A pid the ledger has already had its word about is not vouch'd
+    for here.**  The ledger's word is the stronger statement: "we
+    recorded this pid and it is not the process we recorded" means the
+    pid was recycled, and descent cannot overturn that — a recycled pid
+    is a stranger whatever its parent says.  So a descendant the ledger
+    already refused stays refused, and the group signal it would have
+    blocked stays blocked (see
+    ``test_identity_mismatched_group_member_is_not_killed_by_the_group_signal``).
+
+    The descendants are vouch'd for, not collected.  They die with their
+    group; the ledger keeps saying what the ledger knows.
+
+    Never raises: a machine that cannot be read has no descendants to
+    vouch for, and a sweep that cannot vouch for them still collects
+    the processes it does know.
+    """
+    module = _psutil()
+    if module is None:
+        return {}
+    vouched: Dict[int, ledger.ProcessRecord] = {}
+    for record in records.values():
+        try:
+            parent = module.Process(record.pid)
+            children = parent.children(recursive=True)
+        except Exception:  # noqa: BLE001 — the parent may be gone
+            continue
+        for child in children:
+            try:
+                pid = int(child.pid)
+            except Exception:  # noqa: BLE001 — the child may be gone
+                continue
+            if pid in vouched:
+                continue
+            if pid in known:
+                # The ledger has already spoken about this pid.  Its
+                # word stands.
+                continue
+            identity = process_identity.probe(pid)
+            if identity is None:
+                continue
+            try:
+                vouched[pid] = ledger.ProcessRecord(
+                    plan_id=record.plan_id,
+                    # The role of a helper is not one the ledger knows
+                    # as a process of its own; "tool" is the closest
+                    # word the ledger has for it.
+                    role="tool",
+                    pid=pid,
+                    pgid=int(identity.pgid or pid),
+                    create_time=float(identity.create_time or 0.0),
+                    cmdline=tuple(identity.cmdline),
+                    cwd=str(identity.cwd or ""),
+                    # The parent it descends from: the owner is what
+                    # says whose tree this is.
+                    owner_pid=int(record.pid),
+                    owner_role=record.owner_role,
+                    epoch=int(record.epoch),
+                    token=str(record.token or ""),
+                )
+            except (TypeError, ValueError):  # pragma: no cover — defensive
+                continue
+    return vouched
 
 
 # ---------------------------------------------------------------------------
