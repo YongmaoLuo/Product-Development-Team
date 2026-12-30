@@ -194,45 +194,151 @@ def test_describe_exit_maps_positive_code() -> None:
     }
 
 
-def test_derive_active_task_id_reads_last_task_line() -> None:
-    """The newest line that names a task wins; the others are skipped."""
+#: The moment the 2026-12-27 executor run started.  Taken from the
+#: crash report that run wrote, so the shapes below are the ones the
+#: incident actually had.
+STARTED_AT = "2026-12-27T10:52:49.551340+00:00"
+
+
+def _event(event: str, task_id: str, ts: str) -> str:
+    """One execution-log line, the way the logger writes it."""
+    return json.dumps({"ts": ts, "event": event, "task_id": task_id})
+
+
+def test_the_incident_shape_attributes_no_task() -> None:
+    """A previous run's task lines are not this run's task.
+
+    The 2026-12-27 incident, exactly: the tail held the previous
+    process's ``task_started`` and ``task_completed`` for
+    ``repair-152-2``, both stamped before this process started, and
+    nothing after.  The report named that task anyway, and the
+    terminal-state audit blamed a task that had finished twenty
+    minutes earlier -- so the plan sat in ``hitl_pending`` for three
+    days.
+
+    The answer here is ``None``: no task of this process was running,
+    because this process never started one.
+    """
     events = [
-        json.dumps({"event": "task_started", "task_id": "3-1"}),
-        json.dumps({"event": "task_progress", "task_id": "3-2"}),
-        json.dumps({"event": "task_progress", "task_id": "3-3"}),
+        _event("task_started", "repair-152-2", "2026-12-27T10:33:46.900000"),
+        _event("task_completed", "repair-152-2", "2026-12-27T10:33:47.044347"),
+        json.dumps({
+            "ts": "2026-12-27T10:52:06.961714",
+            "level": "INFO",
+            "event": "coding_query_progress",
+            "message": "[CODING_QUERY_PROGRESS]",
+        }),
     ]
 
-    assert derive_active_task_id(events) == "3-3"
+    assert derive_active_task_id(events, started_at=STARTED_AT) is None
 
-    # A line that is not JSON, and a JSON line that names no task, are
-    # skipped rather than ending the search.
-    assert derive_active_task_id(["not json at all", json.dumps({"event": "x"})]) is None
 
-    # The search runs backwards, so the lines it has to step over are
-    # the ones behind the answer: a blank line, a line that is not JSON,
-    # a JSON line that is not an object, and a task id that is empty.
-    assert derive_active_task_id(
-        [
-            json.dumps({"task_id": "4-2"}),
-            json.dumps({"task_id": None}),
-            json.dumps([1, 2]),
-            "   ",
-            "not json at all",
-        ]
-    ) == "4-2"
-    assert derive_active_task_id(
-        [json.dumps({"task_id": "4-1"}), json.dumps({"task_id": "   "})]
-    ) == "4-1"
+def test_a_task_this_process_started_is_the_active_task() -> None:
+    """A start with no completion is the task that was running."""
+    events = [
+        _event("task_started", "repair-152-3", "2026-12-27T10:53:01.100000"),
+        _event("task_progress", "repair-152-3", "2026-12-27T10:53:09.200000"),
+    ]
 
-    # A task id that is not a string is still a task.
-    assert derive_active_task_id([json.dumps({"task_id": 7})]) == "7"
+    assert (
+        derive_active_task_id(events, started_at=STARTED_AT) == "repair-152-3"
+    )
 
-    # Nothing to read is not an answer.
-    assert derive_active_task_id([]) is None
-    assert derive_active_task_id(None) is None
 
-    # A line that is not a line of text at all is not a task record.
-    assert derive_active_task_id([{"task_id": "6-1"}]) is None
+def test_a_task_this_process_finished_is_not_the_active_task() -> None:
+    """A start followed by a completion is a task that is over."""
+    events = [
+        _event("task_started", "repair-152-3", "2026-12-27T10:53:01.100000"),
+        _event("task_completed", "repair-152-3", "2026-12-27T10:54:11.200000"),
+    ]
+
+    assert derive_active_task_id(events, started_at=STARTED_AT) is None
+
+
+def test_a_failed_task_is_not_the_active_task() -> None:
+    """A failure ends a task the same way a completion does."""
+    events = [
+        _event("task_started", "repair-152-3", "2026-12-27T10:53:01.100000"),
+        _event("task_failed", "repair-152-3", "2026-12-27T10:54:11.200000"),
+    ]
+
+    assert derive_active_task_id(events, started_at=STARTED_AT) is None
+
+
+def test_only_a_start_names_the_active_task() -> None:
+    """A progress line is not a start.
+
+    The old contract read the newest line that *named* a task; this one
+    reads the newest line that *started* one.
+    """
+    events = [
+        _event("task_started", "repair-152-3", "2026-12-27T10:53:01.100000"),
+        _event("task_progress", "repair-152-4", "2026-12-27T10:53:09.200000"),
+    ]
+
+    assert (
+        derive_active_task_id(events, started_at=STARTED_AT) == "repair-152-3"
+    )
+
+
+def test_without_a_started_at_no_task_is_attributed() -> None:
+    """No moment to measure from means no task.
+
+    Without ``started_at`` the log cannot say which of its lines belong
+    to this process, so no line can be attributed to it.  "I cannot
+    prove this" is the answer; a guess is not.
+    """
+    events = [
+        _event("task_started", "repair-152-3", "2026-12-27T10:53:01.100000"),
+    ]
+
+    assert derive_active_task_id(events) is None
+    assert derive_active_task_id(events, started_at=None) is None
+    assert derive_active_task_id(events, started_at="not a timestamp") is None
+
+
+def test_lines_without_a_readable_stamp_are_skipped() -> None:
+    """A line nobody can place in time is not evidence about this run."""
+    events = [
+        json.dumps({"event": "task_started", "task_id": "3-1"}),
+        _event("task_started", "3-2", "not a timestamp"),
+        _event("task_started", "3-3", "2026-12-27T10:53:01.100000"),
+    ]
+
+    assert derive_active_task_id(events, started_at=STARTED_AT) == "3-3"
+
+
+def test_lines_that_are_not_task_records_are_skipped() -> None:
+    """A line that is not JSON, or names no task, is stepped over."""
+    events = [
+        "not json at all",
+        "   ",
+        json.dumps([1, 2]),
+        json.dumps({"event": "x"}),
+        json.dumps({"ts": "2026-12-27T10:53:01.100000", "event": "x"}),
+    ]
+
+    assert derive_active_task_id(events, started_at=STARTED_AT) is None
+
+
+def test_a_task_id_that_is_not_a_string_is_still_a_task() -> None:
+    """A task id is a task, whatever type the logger wrote."""
+    events = [
+        json.dumps({
+            "ts": "2026-12-27T10:53:01.100000",
+            "event": "task_started",
+            "task_id": 7,
+        }),
+    ]
+
+    assert derive_active_task_id(events, started_at=STARTED_AT) == "7"
+
+
+def test_nothing_to_read_is_not_an_answer() -> None:
+    """No lines, no answer."""
+    assert derive_active_task_id([], started_at=STARTED_AT) is None
+    assert derive_active_task_id(None, started_at=STARTED_AT) is None
+    assert derive_active_task_id([{"task_id": "6-1"}], started_at=STARTED_AT) is None
 
 
 def test_report_keys_are_whitelisted(tmp_path: Path) -> None:
@@ -266,6 +372,47 @@ def test_report_keys_are_whitelisted(tmp_path: Path) -> None:
     )
     # An events field that is not a list of lines is not events.
     assert build_crash_report(last_events=None)["last_events"] == []
+
+
+def test_the_attribution_reads_further_back_than_the_report_tail(
+    tmp_path: Path,
+) -> None:
+    """The report's own tail is twenty lines; the attribution reads further.
+
+    A real task may have started more than twenty events before the
+    crash.  A tail that no longer reaches the ``task_started`` line
+    cannot name the task at all, so the attribution reads a wider
+    window of the log -- while the report keeps its twenty-line
+    contract, because a report is read by a person under pressure.
+    """
+    lines = [
+        _event("task_started", "repair-152-3", "2026-12-27T10:53:01.100000")
+    ]
+    lines += [
+        json.dumps({
+            "ts": f"2026-12-27T10:53:{second:02d}.000000",
+            "event": "coding_query_progress",
+            "message": "still working",
+        })
+        for second in range(2, 42)
+    ]
+    (tmp_path / "execution.log").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8"
+    )
+
+    report = build_crash_report(
+        plan_dir=tmp_path,
+        started_at=STARTED_AT,
+        source="parent",
+        plan_id="p1",
+    )
+
+    assert report["active_task_id"] == "repair-152-3", (
+        "the attribution only read the twenty-line tail, which no longer "
+        "reaches the task_started line"
+    )
+    # The report's own tail keeps its twenty-line contract.
+    assert len(report["last_events"]) == 20
 
 
 def test_write_creates_logs_dir_and_roundtrips(tmp_path: Path, monkeypatch) -> None:

@@ -52,9 +52,11 @@ caller that has no plan directory gets ``None`` rather than a guess.
 ``execution.log`` as it sits on disk: not parsed, not normalised, not
 re-serialised.  A forensics document that paraphrases its own evidence
 is not evidence.  The one thing that is read out of those lines is
-which task was running, and even that is a *guess* from the last line
-that names a task -- which is why it is a separate field
-(``active_task_id``) rather than a rewrite of the events.
+which task was running -- and only a task *this process* started, and
+had not finished (see :func:`derive_active_task_id`).  That is why it
+is a separate field (``active_task_id``) rather than a rewrite of the
+events, and why the answer is ``None`` whenever the log cannot prove
+it: a task named by a guess is a task the audit will blame.
 
 **Writing can be switched off, and switching it off writes nothing.**
 :data:`FORENSICS_ENV` is the switch.  Its absence means "on"; the
@@ -82,7 +84,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from execution_log_tail import MAX_TAIL_BYTES, read_tail_lines
+from execution_log_tail import MAX_TAIL_BYTES, MAX_TAIL_LINES, read_tail_lines
+from execution_log_tail import _parse_timestamp as _parse_utc_timestamp
 from utils.atomic_io import atomic_write_json
 
 #: The environment variable that switches crash reporting off.  Its
@@ -118,6 +121,25 @@ REPORT_KEYS = (
 
 #: How many events the tail of the execution log contributes by default.
 DEFAULT_EVENT_LIMIT = 20
+
+#: How many lines the *attribution* of the active task reads.
+#:
+#: The report's own ``last_events`` keeps its twenty-line contract: a
+#: crash report is read under pressure, and twenty lines is what a
+#: person can hold. The attribution needs a wider window, because a
+#: real task may have started more than twenty events before the crash
+#: — and a tail that no longer reaches the ``task_started`` line cannot
+#: name the task at all. Bounded by the same byte cap as every other
+#: tail read, so the wider window costs no more than the log's last
+#: quarter-megabyte.
+DERIVE_EVENT_LIMIT = MAX_TAIL_LINES
+
+#: The events that end a task. A task that reached one of these is not
+#: running any more, so it cannot be the active one.
+_TERMINAL_TASK_EVENTS = frozenset({"task_completed", "task_failed"})
+
+#: The event that starts one.
+_TASK_STARTED_EVENT = "task_started"
 
 #: The prefix of a crash report's file name.  The name sorts
 #: chronologically because the timestamp that follows it is fixed-width.
@@ -257,25 +279,58 @@ def describe_exit(returncode: int) -> Dict[str, Any]:
     }
 
 
-def derive_active_task_id(last_events: Sequence[str]) -> Optional[str]:
-    """Return the task the last events name, if any of them name one.
+def derive_active_task_id(
+    last_events: Sequence[str], *, started_at: Optional[str] = None
+) -> Optional[str]:
+    """Return the task this process started and had not finished.
 
-    The search runs backwards: the newest line that names a task is the
-    one that was running when the run stopped.  A line that is not JSON,
-    or that names no task, is skipped -- the run's log holds both kinds
-    of line, and "the last line" is not the same thing as "the last
-    line about a task".
+    The answer is one task id, or ``None``. The question it answers is
+    narrow on purpose: **a task this executor process really started,
+    and that has not finished yet.** Anything looser is a guess, and a
+    guess here is expensive — the terminal-state audit blames the named
+    task for the crash, and a plan that was blamed for a task it had
+    already finished three days earlier sits in ``hitl_pending`` until
+    somebody reads it.
 
-    This is a reading of the log, not a certainty: the answer is a
-    guess made from the newest evidence, and it is reported as its own
-    field rather than by rewriting the events.
+    The 2026-12-27 incident is what the narrowness is for. The crash
+    report said ``active_task_id='repair-152-2'``; that task had been
+    started *and completed* by an **earlier** process, twenty minutes
+    before this one started. The tail of the shared ``execution.log``
+    had no time bound, so the newest line naming a task was read as
+    "the task that was running when this process died".
+
+    So the rules are:
+
+    * **Only this process's lines are considered.** A line counts only
+      if its ``ts`` can be read and is not before ``started_at``. The
+      log's stamps are naive UTC and the report's are offset-bearing;
+      both are read as the instants they name.
+    * **No ``started_at``, no answer.** Without a moment to measure
+      from, no line can be attributed to this process, so there is no
+      active task. "I cannot prove this" is the answer; guessing is
+      not.
+    * **Only a ``task_started`` names the active task.** Any other
+      event is progress, not the start of something.
+    * **A terminal event for the same task clears it.** A
+      ``task_completed`` or ``task_failed`` for the active task means
+      that task is over, and the answer is ``None`` again.
+
+    A line that is not JSON, that names no task, or whose stamp cannot
+    be read is skipped rather than ending the walk.
     """
     try:
         lines = list(last_events or [])
     except TypeError:
         return None
 
-    for line in reversed(lines):
+    start_moment = _parse_utc_timestamp(started_at)
+    if start_moment is None:
+        # No moment to measure from. The log holds lines from earlier
+        # runs, and nothing in it says which lines are ours.
+        return None
+
+    active: Optional[str] = None
+    for line in lines:
         if not isinstance(line, str):
             continue
         text = line.strip()
@@ -287,15 +342,43 @@ def derive_active_task_id(last_events: Sequence[str]) -> Optional[str]:
             continue
         if not isinstance(parsed, dict):
             continue
-        task_id = parsed.get("task_id")
-        if task_id is None:
+
+        moment = _parse_utc_timestamp(parsed.get("ts"))
+        if moment is None or moment < start_moment:
+            # Written before this process started, or written with a
+            # stamp nobody can read. Neither is evidence about this
+            # process.
             continue
-        if isinstance(task_id, str):
-            if not task_id.strip():
-                continue
-            return task_id
-        return str(task_id)
-    return None
+
+        raw_id = parsed.get("task_id")
+        if raw_id is None:
+            continue
+        task_id = raw_id if isinstance(raw_id, str) else str(raw_id)
+        if not task_id.strip():
+            continue
+
+        event = parsed.get("event")
+        if event == _TASK_STARTED_EVENT:
+            active = task_id
+        elif event in _TERMINAL_TASK_EVENTS and task_id == active:
+            active = None
+
+    return active
+
+
+def _attribution_events(plan_dir: Any, last_events: List[str]) -> List[str]:
+    """The lines the attribution of the active task reads.
+
+    The report's own ``last_events`` is a twenty-line tail and stays
+    that way. The attribution reads a wider window, because the task
+    this process was running may have started more than twenty events
+    before the crash — so when the plan directory is known, the wider
+    window is read from the log. Without one there is nothing wider to
+    read, and the lines the caller handed over are what there is.
+    """
+    if plan_dir is None:
+        return last_events
+    return tail_execution_events(plan_dir, limit=DERIVE_EVENT_LIMIT)
 
 
 def build_crash_report(**fields: Any) -> Dict[str, Any]:
@@ -312,7 +395,9 @@ def build_crash_report(**fields: Any) -> Dict[str, Any]:
     * ``last_events`` -- the tail of the plan's ``execution.log``, read
       from ``plan_dir`` (which is an input to this function, not a key
       of its report);
-    * ``active_task_id`` -- the task the newest of those events names;
+    * ``active_task_id`` -- the task **this process** started and had
+      not finished, read from a wider window of the log than the one
+      the report carries (see :func:`derive_active_task_id`);
     * ``death_class`` -- the kind of death, read from the plan's
       stop-intent ledger (:mod:`stop_intent`) against the pid, the
       signal, the exit code and the traceback this report already
@@ -340,7 +425,10 @@ def build_crash_report(**fields: Any) -> Dict[str, Any]:
     report["last_events"] = last_events
 
     if "active_task_id" not in fields:
-        report["active_task_id"] = derive_active_task_id(last_events)
+        report["active_task_id"] = derive_active_task_id(
+            _attribution_events(plan_dir, last_events),
+            started_at=report.get("started_at"),
+        )
 
     if "death_class" not in fields and plan_dir is not None:
         report["death_class"] = _derive_death_class(plan_dir, report)
