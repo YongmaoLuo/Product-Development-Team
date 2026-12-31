@@ -9477,8 +9477,15 @@ def _plan_covers_by_vp(plan_dir: Path) -> Dict[str, List[str]]:
 def _failed_vp_coverage(
     plan_dir: Path,
     project_dir: Optional[Path] = None,
-) -> Dict[str, Tuple[str, ...]]:
-    """每个失败验证点负责的那一片 —— ``{vp_id: 路径}``。
+) -> Tuple[Dict[str, Tuple[str, ...]], Set[str]]:
+    """每个失败验证点负责的那一片 —— ``(范围, 范围不可知的失败点)``。
+
+    返回**两样东西**，因为「这条失败点负责哪一片」有两种答法：
+
+    * **范围** —— ``{vp_id: 路径}``：声明的 ``covers_paths`` ∪ 报告里
+      引用到的路径（按树里的真实存在性裁决）；
+    * **范围不可知的失败点** —— ``{vp_id}``：既没有声明的范围，又从
+      证据里提不出任何仓库文件。
 
     两个来源，取**并集**（与执行器那一份同一口径，见
     :meth:`verification_executor.VerificationExecutor._verdict_scope_paths`）：
@@ -9499,8 +9506,13 @@ def _failed_vp_coverage(
     法把顶层与 ``rounds[-1].results`` **并起来**读，还把「需求偏离」算成
     失败 —— 与修复路径看到的失败集合是同一个集合。
 
-    读不到就是读不到：没有计划文件就没有声明的范围，报告里没有路径就
-    没有引用到的路径 —— 两者都空 → 这条失败点**没有可知的范围**。
+    **范围不可知的那条不许被静默丢掉**（2026-12-31 review 打回）：丢掉它，
+    「与**所有**失败点都无交集」就变成了「与**知道范围的那几条**无交集」——
+    报告里有一条「范围不可知」+ 一条「有范围且与改动无交集」时，那条不可知
+    的失败点整个消失，判据答「打偏了」，于是验证轮被跳过、链可能被送去问人。
+    可它**根本不可知**：答不出「改到的这条路径是不是它负责的」，就不该说
+    「它没被改到」。所以它单独被记下来，由调用方按「答不出来 → 照常验证」
+    处理。
     """
     from verification.verification_report_reader import (
         extract_failed_vps_from_report,
@@ -9515,9 +9527,10 @@ def _failed_vp_coverage(
             report_path, plan_path,
         )
     except Exception:  # noqa: BLE001 — 读不出来 = 没有可知的失败点
-        return {}
+        return {}, set()
 
     coverage: Dict[str, Tuple[str, ...]] = {}
+    scope_unknown: Set[str] = set()
     for entry in failed_entries:
         if not isinstance(entry, dict):
             continue
@@ -9533,7 +9546,10 @@ def _failed_vp_coverage(
         merged = list(dict.fromkeys(paths))
         if merged:
             coverage[vp_id] = tuple(merged)
-    return coverage
+        else:
+            # 这条失败点**没有可知的范围** —— 记下来，不许悄悄丢掉。
+            scope_unknown.add(vp_id)
+    return coverage, scope_unknown
 
 
 def _repair_batch_misses_failed_vps(
@@ -9559,13 +9575,32 @@ def _repair_batch_misses_failed_vps(
     **答不出来的一律当作有交集**（正常走验证轮）：读不到上一轮的 HEAD、读
     不到现在的 HEAD、读不到变更集、上一份报告读不出来 —— 都不是"没改到"，
     是"不知道改了什么"。安全的一侧是照常验证。
+
+    **还有一种"答不出来"：某个失败点的范围不可知**（既没声明范围，又从
+    证据里提不出任何仓库文件）。那种点**不能被算成"没被改到"** —— 问不出
+    「改到的这条路径是不是它负责的」，就不该说「它没被改到」。所以只要
+    **有任意一条**失败点的范围不可知，这里就返回 ``None``（照常验证），
+    而不是拿「知道范围的那几条」去比 —— 那会把「不可知」悄悄变成
+    「没被碰过」，于是验证轮被跳过、链被送去问人，而依据是一个没人能验的
+    前提（2026-12-31 review 打回）。
     """
     if project_dir is None:
         return None
     report = _read_plan_report(plan_dir)
     if not report:
         return None
-    coverage = _failed_vp_coverage(plan_dir, project_dir=project_dir)
+    coverage, scope_unknown = _failed_vp_coverage(
+        plan_dir, project_dir=project_dir,
+    )
+    if scope_unknown:
+        # 有失败点的范围**不可知** → 答不出"打偏了没有" → 照常验证。
+        _server.logger.info(
+            "[repair-scope] the scope of the failing point(s) %s is not "
+            "knowable — the repair batch is not judged as having missed "
+            "them; the verification round runs as usual",
+            ", ".join(sorted(scope_unknown)),
+        )
+        return None
     if not coverage:
         # 没有失败点 → 没有"打偏"可言。
         return None
@@ -9648,14 +9683,20 @@ def _regenerate_and_dispatch_repair(
 
     **「同一个失败重复了几轮」的计数不许动。** 那个计数回答的是「这个失败
     **连续几轮**出现过」，而这里没有新的一轮 —— 同一份报告被**再判一次**，
-    那一轮仍然只发生过一次。不把它按住，这一轮重判就会把计数往上推一格：
-    于是「同一失败连续 3 轮」这条停链线会比真实的轮次**早一轮**咬到
-    （阈值 :data:`verification_orchestrator._MAX_CONSECUTIVE_SAME_FAILURE_ROUNDS`
-    是 3），而这条链上一轮验证都没跑过 —— 停在一个**没测过**的轮次上。
+    那一轮仍然只发生过一次。
 
-    按住的是**那两个计数**（``_previous_failed_keys`` / ``_same_failure_counts``）。
-    其余的（每个 VP 的失败反馈历史、指纹对）**照旧更新** —— 生成器要看得见
-    上一批修复做了什么，那正是它要的。
+    **按住的方式是「不让它动」，不是「动完再改回去」。**
+    ``check_cycle_conditions`` 在**自己内部**先把计数推一格，紧接着就问
+    「有没有哪个失败点到顶了」（``_stuck_failure_keys``，阈值 3）—— 到顶就
+    跑一次分诊、写终止判词、返回空的 ``repair_tasks``。所以「调用返回之后
+    再把计数改回去」**来不及**：到顶的那一刻已经过去了，链在**第一次**这种
+    重判上就被分诊/停链/HITL 掉了，而用户要的是「第一次回修复生成，连续
+    第二次才问人」。
+
+    于是这里把 ``advance_failure_counters=False`` 递给那个入口：计数与它
+    读的那道门闸**一起**不动（门闸读的就是这份计数，计数不动，门闸自然也
+    不响）。其余的（每个 VP 的失败反馈历史、指纹对）**照旧更新** ——
+    生成器要看得见上一批修复做了什么，那正是它要的。
 
     返回 True = 新的修复任务已经生成并交给执行器；False = 没有任务可生成
     （调用方据此收链并问人）。
@@ -9671,21 +9712,11 @@ def _regenerate_and_dispatch_repair(
         orch = _server.VerificationOrchestrator(
             plan_dir, project_dir, coding_tool=coding_tool,
         )
-        # 计数先**拷贝**下来（读的是编排器**自己**的那份，来源是盘上的跟踪
-        # 文件）。拷贝而不是引用：被调用方既可能整个换掉那份字典，也可能原地
-        # 改它 —— 存引用的话，原地改的那一种会把「原值」一起带走，按住就
-        # 按不住。
-        kept_keys = set(
-            getattr(orch, "_previous_failed_keys", None) or (),
-        )
-        kept_counts = dict(
-            getattr(orch, "_same_failure_counts", None) or {},
-        )
         result = orch.check_cycle_conditions(
-            report, round_number=_last_verification_round_number(plan_id),
-        )
-        _restore_same_failure_counters(
-            orch, kept_keys, kept_counts, plan_id,
+            report,
+            round_number=_last_verification_round_number(plan_id),
+            # 同轮重判 —— 计数与那道门闸都不许动（理由见上面）。
+            advance_failure_counters=False,
         )
     except Exception:  # noqa: BLE001 — 生成不出来不是一轮的失败
         _server.logger.exception(
@@ -9710,34 +9741,6 @@ def _regenerate_and_dispatch_repair(
         plan_id, project_dir, tool=tool, on_complete=on_complete,
     )
     return True
-
-
-def _restore_same_failure_counters(
-    orch: Any,
-    kept_keys: Any,
-    kept_counts: Any,
-    plan_id: str,
-) -> None:
-    """把「同一个失败重复了几轮」的计数放回原样（best-effort）。
-
-    放不回去不是一轮的失败：计数偏大一格只会让停链线早一轮咬到，而
-    ``check_cycle_conditions`` 已经把修复任务落下库了 —— 那部分不撤销。
-
-    写回用编排器**自己的**那份写入口（:meth:`_save_loop_tracking`），所以
-    跟踪文件里其余的键（失败反馈、指纹对）保留这一轮更新的结果。
-    """
-    if not kept_keys and not kept_counts:
-        # 没有可恢复的计数（编排器没有那两个属性）—— 没什么要恢复的。
-        return
-    try:
-        orch._previous_failed_keys = set(kept_keys)
-        orch._same_failure_counts = dict(kept_counts)
-        orch._save_loop_tracking()
-    except Exception:  # noqa: BLE001 — a counter is not a round's failure
-        _server.logger.warning(
-            "[repair-scope] the same-failure counter could not be restored "
-            "plan=%s", plan_id, exc_info=True,
-        )
 
 
 def _ask_human_about_repair_misses_failed_vps(

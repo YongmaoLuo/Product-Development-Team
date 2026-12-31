@@ -91,6 +91,9 @@ class _World:
         self.loggers: List[Any] = []
         #: every orchestrator the callback built
         self.orchestrators: List[Any] = []
+        #: how many rounds the failing point has already failed in
+        #: (the orchestrator's same-cause counter starts here)
+        self.same_failure_count = 1
         #: the repair tasks the (fake) generator hands back
         self.repair_tasks: List[Dict[str, Any]] = [
             {"id": "repair-1", "failed_vp_id": "VP-001"},
@@ -129,6 +132,39 @@ def _write_plan_and_report(plan_dir: Path) -> None:
             ],
         }, ensure_ascii=False),
         encoding="utf-8",
+    )
+
+
+def _add_a_failure_with_an_unknown_scope(plan_dir: Path) -> None:
+    """Add a second failed point whose scope is **not knowable**.
+
+    It declares no ``covers_paths`` and its evidence names no repository
+    file — so the judge cannot say "this batch touched it" and cannot
+    say "this batch did not touch it" either.
+    """
+    plan_path = plan_dir / "verification_plan.json"
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    plan["verification_points"].append({
+        "id": "VP-002",
+        "title": "验证点 VP-002",
+        "covers_paths": [],
+    })
+    plan_path.write_text(
+        json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8",
+    )
+
+    report_path = plan_dir / "verification_report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    report["verification_results"].append({
+        "id": "VP-002",
+        "status": "FAILED",
+        # No path-looking string that exists in the tree — the scope of
+        # this point is genuinely unknown.
+        "actual_result": "the acceptance criterion was not met",
+        "evidence": "",
+    })
+    report_path.write_text(
+        json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8",
     )
 
 
@@ -203,27 +239,78 @@ def world(monkeypatch: Any, tmp_path: Path, isolated_data_root, make_plan):
     )
 
     class _Orchestrator:
+        """A stand-in for the orchestrator's **round bookkeeping**.
+
+        It mirrors the real order of operations, because that order is
+        the whole point of this file's Finding 1:
+
+        1. the same-failure counter for the report's failures moves
+           **unless** the caller says this judgement is not a round;
+        2. **immediately** afterwards the real orchestrator asks
+           ``_stuck_failure_keys()`` — the cap is 3 rounds — and a key
+           that reached it ends the chain in a triage, a terminal
+           verdict and an **empty** ``repair_tasks``.
+
+        A stand-in that skipped step 2 could not measure the defect:
+        with count already at 2, a counter that moved once more would
+        reach the cap, and the chain would be stopped on the **first**
+        miss instead of the second.
+        """
+
+        #: The real orchestrator's cap (``_MAX_CONSECUTIVE_SAME_FAILURE_ROUNDS``).
+        _CAP = 3
+
         def __init__(self, *_a: Any, **_kw: Any) -> None:
             # The same-failure counters the real orchestrator keeps in its
             # loop-tracking file.  ``check_cycle_conditions`` bumps them;
             # re-judging the **same** round must not.
             self._previous_failed_keys = {("VP-001", "broken")}
-            self._same_failure_counts = {"VP-001|broken": 1}
+            self._same_failure_counts = {
+                "VP-001|broken": w.same_failure_count,
+            }
             self.saved_payloads: List[Any] = []
+            #: every stuck gate that fired
+            self.stuck: List[Any] = []
+            #: the flag the caller passed, per call
+            self.advance_flags: List[bool] = []
             w.orchestrators.append(self)
 
         def check_cycle_conditions(
-            self, _report: Any, round_number: Optional[int] = None,
+            self,
+            _report: Any,
+            round_number: Optional[int] = None,
+            *,
+            advance_failure_counters: bool = True,
         ) -> Dict[str, Any]:
             w.cycles.append({"round_number": round_number})
-            # The real one bumps the counter for the failures of the report
-            # it is given.
-            self._same_failure_counts["VP-001|broken"] += 1
+            self.advance_flags.append(advance_failure_counters)
+            if advance_failure_counters:
+                # The real one bumps the counter for the failures of the
+                # report it is given.
+                self._same_failure_counts["VP-001|broken"] += 1
+            stuck = self._stuck_failure_keys()
+            if stuck:
+                self.stuck.append(stuck)
+                # The real one stops the chain here: a triage, a terminal
+                # verdict and **no** repair tasks.
+                return {
+                    "status": "failed",
+                    "repair_tasks": [],
+                    "stop_reason": "same_failure_repeated_after_max_attempts",
+                }
             return {
                 "status": "failed",
                 "repair_tasks": list(w.repair_tasks),
                 "stop_reason": None,
             }
+
+        def _stuck_failure_keys(self) -> List[Any]:
+            return sorted(
+                key for key in self._previous_failed_keys
+                if self._same_failure_counts.get(
+                    f"{key[0]}|{key[1]}", 0,
+                ) >= self._CAP
+            )
 
         def _save_loop_tracking(self) -> None:
             self.saved_payloads.append({
@@ -506,6 +593,11 @@ def test_going_back_to_repair_generation_does_not_count_a_second_round(
     round that produced those failures happened once.  Letting the
     re-judgement bump the counter would make the chain stop one round
     earlier than the truth says, on a round that never ran.
+
+    The loop therefore asks the entry point **not** to advance the
+    counter (``advance_failure_counters=False``) rather than restoring
+    it afterwards: the cap is read *inside* that call, so a restore
+    after the call is too late (2026-12-31 review Finding 1).
     """
     _commit(world.project_dir, OUTSIDE, "other = 11\n")
 
@@ -513,19 +605,93 @@ def test_going_back_to_repair_generation_does_not_count_a_second_round(
 
     assert world.orchestrators, "the loop must have built an orchestrator"
     orch = world.orchestrators[-1]
+    assert orch.advance_flags == [False], (
+        "the loop must tell the entry point that this judgement is not a "
+        f"new round: {orch.advance_flags!r}"
+    )
     assert orch._same_failure_counts["VP-001|broken"] == 1, (
         "the same-failure counter moved although no round ran: "
         f"{orch._same_failure_counts!r}"
     )
-    assert orch.saved_payloads, (
-        "the restored counters must be written back — the next round reads "
-        "them from the tracking file, not from memory"
+    assert not orch.stuck, (
+        f"the stuck gate fired although no round ran: {orch.stuck!r}"
     )
-    assert orch.saved_payloads[-1]["same_failure_counts"] == {
-        "VP-001|broken": 1,
-    }, (
-        "the tracking file must carry the restored counter: "
-        f"{orch.saved_payloads[-1]!r}"
+
+
+def test_the_first_miss_does_not_stop_a_point_that_failed_twice_already(
+    world: _World,
+) -> None:
+    """A point that already failed twice still gets its first repair batch.
+
+    This is the review's Finding 1, exactly: the same-cause cap is
+    three rounds.  A point that failed in two rounds sits at count 2 —
+    one below the cap.  The **first** repair batch that misses its
+    scope sends the loop back to repair generation, and that
+    re-judgement of the *same* report must not count as a third round:
+    if it did, the cap would fire on the first miss, the chain would
+    run a triage, write a terminal verdict and return no repair tasks —
+    and the operator would be asked about a plan that has had exactly
+    **one** repair attempt.
+
+    The contract this change implements: the first miss goes back to repair
+    generation, the **second** consecutive miss asks a human.
+    """
+    # The point failed in two rounds already: one below the cap.
+    world.same_failure_count = 2
+
+    _commit(world.project_dir, OUTSIDE, "other = 12\n")
+
+    _callback(world)(0)
+
+    assert world.orchestrators, "the loop must have built an orchestrator"
+    orch = world.orchestrators[-1]
+    assert orch._same_failure_counts["VP-001|broken"] == 2, (
+        "the counter moved although no round ran: "
+        f"{orch._same_failure_counts!r}"
+    )
+    assert not orch.stuck, (
+        "the first miss must not reach the same-cause cap — the point has "
+        f"had one repair attempt, not three: {orch.stuck!r}"
+    )
+    assert world.executor_dispatches, (
+        "the first miss must go back to repair generation"
+    )
+    assert not _decisions(world.plan_id), (
+        "the first miss must not ask a human — the second one does"
+    )
+    assert not [
+        t for t in world.terminals
+        if t.get("stop_reason") == vl.REPAIR_MISSES_FAILED_VPS_STOP_REASON
+    ], (
+        "the first miss must not stop the chain: "
+        f"{world.terminals!r}"
+    )
+
+
+def test_the_second_miss_asks_a_human_even_when_the_point_failed_twice(
+    world: _World,
+) -> None:
+    """Two misses in a row → a human, whatever the counter said before.
+
+    The cap of three rounds is the orchestrator's own; the repair-scope
+    rule is the loop's: one miss goes back to repair generation, two in
+    a row ask a person.  The two must not cancel each other out.
+    """
+    world.same_failure_count = 2
+
+    _commit(world.project_dir, OUTSIDE, "other = 13\n")
+    _callback(world)(0)
+
+    _commit(world.project_dir, OUTSIDE, "other = 14\n")
+    _callback(world)(0)
+
+    questions = _decisions(world.plan_id)
+    assert questions, (
+        "the second miss must ask a human — nobody answered the question "
+        "the loop would otherwise keep asking"
+    )
+    assert world.dispatched == [], (
+        "no verification round must be dispatched once the loop has asked"
     )
 
 
@@ -574,3 +740,40 @@ def test_an_unanswerable_change_set_verifies_normally(world: _World) -> None:
         "is to verify"
     )
     assert not _decisions(world.plan_id)
+
+
+def test_a_failing_point_with_an_unknown_scope_verifies_normally(
+    world: _World,
+) -> None:
+    """One point's scope is knowable, the other's is not → verify.
+
+    The rule is "the batch missed **all** the failing points".  A point
+    whose scope cannot be known cannot be counted as missed — the
+    judge cannot say the batch left it alone.  So the answer is "cannot
+    tell", and the safe side is to run the verification round.
+
+    Dropping the unknowable point (2026-12-31 review Finding 2) turned
+    "cannot tell" into "missed" on the strength of the *other* point
+    alone: the round was skipped and the chain could be sent to a human
+    on a premise nobody can check.
+    """
+    _add_a_failure_with_an_unknown_scope(world.plan_dir)
+    _commit(world.project_dir, OUTSIDE, "other = 15\n")
+
+    _callback(world)(0)
+
+    assert world.dispatched, (
+        "a failing point whose scope is not knowable must not be counted "
+        "as missed — the verification round must run"
+    )
+    assert not _decisions(world.plan_id), (
+        "nobody should be asked — the batch was not judged to have missed "
+        "the failing points"
+    )
+    assert not [
+        t for t in world.terminals
+        if t.get("stop_reason") == vl.REPAIR_MISSES_FAILED_VPS_STOP_REASON
+    ], (
+        "the chain must not stop on an unknowable premise: "
+        f"{world.terminals!r}"
+    )
