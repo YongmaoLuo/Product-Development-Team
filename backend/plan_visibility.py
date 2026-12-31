@@ -440,13 +440,22 @@ class PlanFacts:
         side is running.
     ``verification_running``
         Whether the plan's verification round is running **right now**:
-        ``True`` when the round is in flight and its heartbeat is fresh,
-        ``False`` when the round is **over** (it reached a verdict, or
-        its thread died behind it), and ``None`` when nobody knows — no
-        verification row, or a status that is neither of the two.  The
-        three answers are three answers, and ``None`` is the third one:
-        a plan whose round nobody can read is grouped the way it was
-        before this fact existed.
+        ``True`` when the round is in flight — the round's own status
+        says so, and that status is the authority; ``False`` when the
+        round is **over** (it reached a verdict); and ``None`` when
+        nobody knows — no verification row, or a status that is neither
+        of the two.  The three answers are three answers, and ``None``
+        is the third one: a plan whose round nobody can read is grouped
+        the way it was before this fact existed.
+
+        The round's **age** is not an input.  The row's stamp is written
+        when a verdict lands, not on every tick of a working round, so a
+        long round leaves an old stamp behind while it is very much
+        alive; judging the card by that stamp turned a working plan red
+        in the middle of its round.  The stamp's freshness is still
+        asked — by the capacity ledger, which has to be able to give a
+        slot back — but that question is asked somewhere else, and a
+        card is a picture of the work rather than of the resources.
     ``completed_at``
         When the plan finished, in epoch seconds.  ``None`` means
         nobody knows: a plan whose completion time cannot be read is

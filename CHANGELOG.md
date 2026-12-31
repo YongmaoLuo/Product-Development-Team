@@ -389,6 +389,33 @@ and this project adheres to
 
 ### Fixed
 
+- **A verification round that is still working is no longer drawn as a plan
+  that needs the operator
+  (`backend/plan_scheduler/facts.py`, `backend/plan_visibility.py`).**
+  The scheduler page draws a card per plan, and the group the card is drawn in
+  is its colour: running (blue), queued (yellow), attention (red), finished
+  (green). A plan in the verification stage whose round was over went to the
+  attention group — and the round was judged "over" by `plan_verification`'s
+  `updated_at` being older than fifteen minutes.
+  **That column is not a heartbeat.** It is written when a verdict lands and
+  when the round's progress state changes, and nothing refreshes it while the
+  round works. A round that took twenty minutes to answer one verification
+  point therefore left an old row behind while it was very much alive, and the
+  card turned red in the middle of the work (2026-12-31: a round that had been
+  running for eighteen minutes was drawn as a plan that needed a decision).
+  **The card now follows the status, and nothing else.** The round's own
+  `verification_status` is the authority: `running` is running, a terminal
+  status is over, anything else says nothing. A round that really died is
+  declared dead by the watchdog, which writes the terminal status — so the
+  card hears about a dead round from the status, the same way it hears about a
+  round that finished.
+  **The freshness rule is not gone; it moved.** The capacity ledger asks a
+  different question — "does this plan still hold a slot?" — and a slot that
+  nobody can release is worse than a slot given back one tick early, so
+  `_verification_is_running` keeps the rule and keeps it to itself. The
+  scheduler's rule for grouping a card did not change: a round that is over
+  still needs the operator, and the card still says so.
+
 - **A generated command must carry the port it is tunable on, and a check over
   a large collection must be splittable
   (`backend/verification_agent.py`, `backend/verification_subagent.py`,
