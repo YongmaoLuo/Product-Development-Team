@@ -389,6 +389,64 @@ and this project adheres to
 
 ### Fixed
 
+- **A conclusion this round already reached is dropped when the tree moved
+  under it, so a fix actually gets verified
+  (`backend/verification_executor.py`, `backend/verification_round_scope.py`).**
+  On 2026-12-30 a production plan repaired `backend/verification_checkpoint.py`
+  — the file VP-015, VP-025 and VP-077 are responsible for — and the round
+  still reused the **old** `FAILED` verdicts verbatim
+  (`reuse_preflight_judged`: `already_concluded=132` / `dispatched=0`). The
+  three points were never run again, so the repair was never verified.
+  **Why.** "This round already answered it" was answered by two facts only:
+  the verdict sits in this round's instance bucket, and its definition
+  fingerprint still matches. Neither of them says whether the **tree** moved —
+  so a verdict about an older tree kept posing as this round's answer.
+  **The fix.** Every conclusion now carries the **HEAD of the tree it was
+  judged on** (`head_sha`) and the **files its evidence names**
+  (`touched_paths`), stamped by the write side
+  (`record_verdict` / `_record_result`) and persisted with the verdict.
+  The scope of a conclusion is its declared `covers_paths` **plus** the
+  repository files its evidence names — read side extracts the
+  path-looking strings and checks them against the real tree
+  (`verification_round_scope.evidence_paths`).
+  A conclusion is **invalid** when the change set between its tree and the
+  tree as it stands now touches that scope. An invalid conclusion is not
+  "this round already answered it": it is re-run, and the preflight says so
+  with the new reason word `scope_invalidated`. The four mouths that answer
+  "has this round answered it already" — `_current_round_entries`,
+  `_current_round_conclusions`, `_dispatch_skip_ids` and `_reuse_decision` —
+  share one judgement, so the predicted dispatch set and the real one stay
+  the same set.
+  **A conclusion that is still in scope keeps standing, even a `FAILED`
+  one**: the repair did not touch the code that point is about, so running
+  it again buys no new information. **Cannot tell is not "nothing
+  changed"**: no HEAD, no change set, or a conclusion with no `head_sha`
+  (old data) all mean *invalid* — re-running is the safe side.
+
+- **A repair batch that changed nothing the failing points are responsible
+  for no longer burns a whole verification round
+  (`backend/verification_loop.py`).**
+  The loop ran the next verification round even when the batch had not
+  touched a single file the failing verification points are about — so the
+  round measured the very same failures again, at full price.
+  **The check.** The change set between the previous verification round's
+  HEAD and the tree as it stands now is compared with the scope of every
+  `FAILED` point in the previous report (its declared `covers_paths` plus
+  the files its report entry names). When the two do not meet, the
+  verification round is **not** started: the loop writes an alert (a
+  `logger.error` line and a `repair_misses_failed_vps` round event) and
+  goes **back to repair generation** — the existing entry
+  (`VerificationOrchestrator.check_cycle_conditions`), which regenerates the
+  tasks for the same failed points and this time sees what the previous
+  batch did.
+  **Twice in a row is a human's call.** The consecutive count rides on the
+  plan's `executor_state`, so it survives a round boundary and a restart.
+  On the second miss the loop asks (`hitl.service.create_decision` — the
+  one writer of `plan_decisions`) and stops with the reason
+  `repair_misses_failed_vps`; it does not generate a third batch on its
+  own. A change set that cannot be computed is treated as "no news" — the
+  round runs, because "cannot tell" is not "nothing changed".
+
 - **A generated command must carry the port it is tunable on, and a check over
   a large collection must be splittable
   (`backend/verification_agent.py`, `backend/verification_subagent.py`,
@@ -422,6 +480,7 @@ and this project adheres to
   a fourth rule — shard the collection, run the shards concurrently, aggregate
   the exit codes. A serial sweep that needs 15+ minutes is a design that was
   never split, not a long command.
+||||||| parent of 3d787595 (fix(verification): a conclusion whose code moved under it is invalidated)
 
 - **The verdict history lives in its own table now, so an append no longer
   rewrites the whole thing under the write lock

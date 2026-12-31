@@ -9916,7 +9916,7 @@ class VerificationOrchestrator:
         stays in the repair set — declining is always safe.
         """
         from vp_split import ACTION_SPLIT, VpSplitJudge, VpSplitter
-        from verification_round_scope import instance_of_round
+        from verification_round_scope import current_head_sha, instance_of_round
 
         judge = VpSplitJudge(self.coding_tool, self.plan_dir)
         candidates: List[Dict[str, Any]] = []
@@ -9991,6 +9991,9 @@ class VerificationOrchestrator:
                 # 口径与执行器问「本轮实例」的那一份**同一处**。
                 round_no=round_number,
                 instance=instance_of_round(self.plan_dir, round_number),
+                # 2026-12-31：拆分发生的那棵树。没有它，这条结论「不可判定」
+                # —— 恢复同一轮时它被当作范围失效，父 VP 会被重跑一遍。
+                head_sha=current_head_sha(self.project_dir) or "",
             )
             print(
                 f"[Repair] round {round_number}: split {vp_id} into "

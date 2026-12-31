@@ -162,6 +162,7 @@ from verification_round_scope import (
     covers_missing_reason,
     current_head_sha,
     effective_covers_paths,
+    evidence_paths,
     is_shared_surface,
     legacy_round_instances,
     load_round_instances,
@@ -170,6 +171,8 @@ from verification_round_scope import (
     may_reuse,
     merge_change_sets,
     previous_scoped_instance,
+    scope_change_set,
+    scope_intersects_changes,
 )
 # 血统：候选实例的 commit 与当前 HEAD 没有共同祖先 = **错误状态**，不是
 # "不知道"。它不中断整个轮次（复用判定失败 = 不复用），但必须留下证据。
@@ -537,6 +540,27 @@ VERDICT_INSTANCE_FIELD = "instance"
 #: :meth:`VerificationExecutor._stamp_recorded_at`。
 VERDICT_RECORDED_AT_FIELD = "recorded_at"
 
+#: 裁决里带**判定时的树 HEAD**的字段名（值是 commit sha 字符串）。
+#:
+#: 2026-12-31：一条结论是对**某一棵树**的复核结论 —— 树变了，那条结论说的
+#: 就不再是现在这条代码。没有它，「本轮已经判过」只能靠"实例桶里有 + 定义
+#: 指纹对得上"回答，而那两条都答不出"树变没变"：修好了也不重跑（2026-12-30
+#: 的现场：repair-150 改了 ``backend/verification_checkpoint.py``，那正是
+#: VP-015/025/077 的范围，而 round 1 的旧 FAILED 被原样复用，修复后一次都
+#: 没重跑）。
+#:
+#: **旧数据没有这个字段**：读侧按「不可判定」处理（fail closed → 失效重跑）。
+VERDICT_HEAD_SHA_FIELD = "head_sha"
+
+#: 裁决里带**它引用到的仓库文件**的字段名（值是路径列表）。
+#:
+#: 一条结论负责哪一片 = 它声明的 ``covers_paths`` ∪ **证据里引用到的路径**。
+#: 证据是自由文本，读侧能从里面提取出**看起来像仓库相对路径**的片段
+#: （:func:`verification_round_scope.evidence_paths`，按树里的真实存在性裁决）。
+#: 这个字段是那份提取结果的**结构化落盘** —— 写侧提一次，读侧就不用再从
+#: 自由文本里猜一遍。
+VERDICT_TOUCHED_PATHS_FIELD = "touched_paths"
+
 #: 裁决里标记"这条结论是从上一轮**复用**来的"字段名，值是**来源轮次号**。
 #:
 #: 复用是例外（默认每轮真跑），例外必须留痕：账本与报告据此把"本轮真跑"与
@@ -616,6 +640,22 @@ REUSE_REASON_NOT_PASSED_THIS_ROUND = "not_passed_this_round"
 #: 理由词表是跨模块的契约 —— 父侧按它落库，卡片按它渲染，所以这个「还没跑」
 #: 必须有**自己的词**，不能借用「已经答过」那一个。
 REUSE_REASON_DEFERRED_THIS_ROUND = "deferred_this_round"
+
+#: 本轮**已有结论**，但那条结论的**范围已经失效** —— 树变了，而且改到的正是
+#: 它负责的那一片，于是它说的不再是现在这条代码（``decision`` = ``rerun``）。
+#:
+#: 2026-12-31：这是「旧 FAILED 被原样复用、修好了也不重跑」那个现场的
+#: 判据词。之前这一条根本没人问：「本轮自己已经得出的结论」只按"实例桶里
+#: 有没有 + 定义指纹对不对得上"回答，而那两条都答不出"树变没变" ——
+#: 于是修好了也重跑不起来（repair-150 改了
+#: ``backend/verification_checkpoint.py``，那正是 VP-015/025/077 的范围，
+#: round 1 的旧 FAILED 被原样复用，修复后一次都没重跑）。
+#:
+#: 这个词**只说结论本身**（「范围失效了」），与
+#: :data:`REUSE_REASON_NOT_PASSED_THIS_ROUND` 那一族一样 —— 会不会再跑由
+#: 派发侧那份口径说（:meth:`VerificationExecutor._dispatch_skip_ids`）。
+#: 但**它必须真的被派发**：失效的结论不许再冒充「本轮已判」。
+REUSE_REASON_SCOPE_INVALIDATED = "scope_invalidated"
 
 #: 没有上一轮（第一轮，或轮次未知）。
 REUSE_REASON_NO_PREVIOUS_ROUND = "no_previous_round"
@@ -2008,6 +2048,14 @@ class VerificationExecutor(BaseExecutor):
         # （同一轮被重启打断时，两者的轮次号是同一个）。每次写入都重盖：
         # 重记一条结论 = 一条**新**结论。
         verdict = self._stamp_recorded_at(verdict)
+        # 2026-12-31: 盖上「它是在**哪棵树上**判出来的」—— 没有它，本轮
+        # 已有的结论就答不出「树变没变」，于是**修好了也不重跑**（2026-12-30
+        # 的现场：repair-150 改了 ``backend/verification_checkpoint.py``，
+        # 那正是 VP-015/025/077 的范围，而旧 FAILED 被原样复用）。
+        verdict = self._stamp_head_sha(verdict)
+        # 2026-12-31: 盖上「它引用到哪些仓库文件」—— 覆盖范围是声明的
+        # ``covers_paths`` ∪ 证据里引用到的路径，这一项是后者的结构化落盘。
+        verdict = self._stamp_touched_paths(verdict)
         # 2026-11-05（轮次作用域）：盖上「这份结论负责哪一片」
         # （``covers_paths``）—— 不盖的话，重启后从 DB 水合回来的结论答不出
         # 「它负责哪一片」，跨轮复用永远不成立（判据 2 直接答不上来）。
@@ -2076,6 +2124,16 @@ class VerificationExecutor(BaseExecutor):
                     # 全量重跑。
                     COVERS_PATHS_FIELD: list(
                         verdict.get(COVERS_PATHS_FIELD) or [],
+                    ),
+                    # 2026-12-31: 判定时的树 HEAD 同理 —— 不落库的话，水合
+                    # 回来的结论答不出「树变没变」，于是**修好了也不重跑**。
+                    VERDICT_HEAD_SHA_FIELD: verdict.get(
+                        VERDICT_HEAD_SHA_FIELD, "",
+                    ),
+                    # 2026-12-31: 它引用到的仓库文件同理 —— 不落库的话，读侧
+                    # 只能从自由文本的证据里再猜一遍路径。
+                    VERDICT_TOUCHED_PATHS_FIELD: list(
+                        verdict.get(VERDICT_TOUCHED_PATHS_FIELD) or [],
                     ),
                 },
             )
@@ -3124,6 +3182,13 @@ class VerificationExecutor(BaseExecutor):
         # 结论都**没有**判定时间，卡片上那 5 个失败 VP 就永远显示不出
         # 「16:48 判」—— 分不出陈旧结论与本轮结论。
         result = self._stamp_recorded_at(result)
+        # 2026-12-31: 判定时的树 HEAD 与「引用到的仓库文件」—— 与
+        # :meth:`record_verdict` **同一份规则、同一个入口**。这是**生产
+        # 路径**（``BaseExecutor.run`` → ``_record_result``），所以必须在这里
+        # 也盖上：只盖 ``record_verdict`` 的话，真跑出来的每一条结论都答不
+        # 出「树变没变」，于是**修好了也不重跑**。
+        result = self._stamp_head_sha(result)
+        result = self._stamp_touched_paths(result)
         # 2026-11-05（轮次作用域）：范围戳 —— 生产路径写出来的结论也必须带
         # 「它负责哪一片」，否则下一轮的复用判据 2 永远答不上来。
         result = self._stamp_covers_paths(item_id, result)
@@ -3230,6 +3295,14 @@ class VerificationExecutor(BaseExecutor):
                     # 答不出「它负责哪一片」。
                     COVERS_PATHS_FIELD: list(
                         result.get(COVERS_PATHS_FIELD) or [],
+                    ),
+                    # 2026-12-31: 判定时的树 HEAD 与「引用到的仓库文件」
+                    # （理由同 ``record_verdict``）。
+                    VERDICT_HEAD_SHA_FIELD: result.get(
+                        VERDICT_HEAD_SHA_FIELD, "",
+                    ),
+                    VERDICT_TOUCHED_PATHS_FIELD: list(
+                        result.get(VERDICT_TOUCHED_PATHS_FIELD) or [],
                     ),
                 },
             )
@@ -4165,6 +4238,47 @@ class VerificationExecutor(BaseExecutor):
         stamped[VERDICT_RECORDED_AT_FIELD] = utcnow_iso()
         return stamped
 
+    def _stamp_head_sha(self, verdict: Dict[str, Any]) -> Dict[str, Any]:
+        """给一条裁决盖上「它是在**哪棵树上**判出来的」（返回副本）。
+
+        2026-12-31：没有这一项，「本轮已经判过」就答不出"树变没变"——
+        于是**修好了也不重跑**（2026-12-30 的现场：repair-150 改了
+        ``backend/verification_checkpoint.py``，那正是 VP-015/025/077 的
+        范围，而 round 1 的旧 FAILED 被原样复用，修复后一次都没重跑）。
+
+        盖的是**判定时**的 HEAD：问不出来（不是仓库 / 没装 git / 没给项目
+        根）时落**空串** —— 空串 = 「不可判定」，读侧按安全的一侧处理
+        （失效 → 重跑）。**不猜**：猜一个 sha 出来的结论比没有结论更坏。
+
+        与 :meth:`_stamp_recorded_at` 一样**每次写入都重盖**：重记一条结论
+        意味着「这是一条**新**结论」，它是在**现在**这棵树上判出来的。
+        """
+        stamped = dict(verdict)
+        head = ""
+        if self.project_dir is not None:
+            head = current_head_sha(self.project_dir) or ""
+        stamped[VERDICT_HEAD_SHA_FIELD] = head
+        return stamped
+
+    def _stamp_touched_paths(self, verdict: Dict[str, Any]) -> Dict[str, Any]:
+        """给一条裁决盖上「它**引用到**哪些仓库文件」（返回副本）。
+
+        一条结论负责哪一片 = 声明的 ``covers_paths`` ∪ **证据里引用到的
+        路径**。证据是自由文本，读侧能从里面提取（按树里的真实存在性裁决
+        —— 见 :func:`verification_round_scope.evidence_paths`），这个字段是
+        那份提取结果的**结构化落盘**：写侧提一次，读侧不必再猜一遍。
+
+        没有项目根 → 提不出可信的路径（无法核对存在性）→ 落空列表。
+        """
+        stamped = dict(verdict)
+        paths = evidence_paths(
+            verdict.get("evidence"),
+            verdict.get("reasons"),
+            project_root=self.project_dir,
+        )
+        stamped[VERDICT_TOUCHED_PATHS_FIELD] = list(paths)
+        return stamped
+
     def _store_verdict(self, vp_id: str, verdict: Dict[str, Any]) -> None:
         """把一条裁决放进裁决表 + 轮次作用域表。
 
@@ -4345,6 +4459,9 @@ class VerificationExecutor(BaseExecutor):
         * **轮次号不许与本轮矛盾**（:meth:`_verdict_contradicts_current_round`）。
         * **出处不许过期**（:func:`verification_verdict_provenance.is_stale`）
           —— 命令变了，那条结论说的就是**另一件事**，它得重跑。
+        * **范围不许失效**（:meth:`_scope_invalidated_ids`）—— 树变了，而且
+          改到的正是它负责的那一片：那条结论说的已经不是现在这条代码，它
+          得重跑（2026-12-31）。
 
         「本轮」在派发侧、预判侧与复用判断侧必须是**同一份**：两边各答一个
         「本轮已经答过吗」，预判的派发集与真的派发集就又对不上（2026-12-26
@@ -4354,6 +4471,7 @@ class VerificationExecutor(BaseExecutor):
             return {}
         current = self._verdict_round_no()
         commands = self._current_commands_by_vp()
+        invalidated = self._scope_invalidated_ids()
         return {
             vp_id: entry
             for vp_id, entry in self._current_round_bucket().items()
@@ -4362,6 +4480,7 @@ class VerificationExecutor(BaseExecutor):
                 and not verdict_provenance.is_stale(
                     entry, commands.get(vp_id),
                 )
+                and vp_id not in invalidated
             )
         }
 
@@ -4388,6 +4507,11 @@ class VerificationExecutor(BaseExecutor):
         ``FAILED`` / ``UNKNOWN`` / ``BLOCKED`` / ``SKIPPED`` /
         ``INCONCLUSIVE``。``DEFERRED`` **不算** —— 它说的是「这一轮还没跑」
         （:meth:`_mark_layer_deferred`），那条验证点照旧要被派发。
+
+        2026-12-31：**范围失效**的那些不在这里 —— 它们已经不在「本轮」的
+        桶里了（:meth:`_current_round_entries` 把它们筛掉了），所以这里也
+        不会把它们当成「本轮已经答过」。这条与 :meth:`_reuse_decision`、
+        :meth:`_dispatch_skip_ids` 是**同一份**判断：四处答案必须一致。
         """
         if self._current_instance() <= 0:
             # 「本轮」分不出来 —— 不许拿一条身份不明的结论替本轮说话。
@@ -4401,6 +4525,172 @@ class VerificationExecutor(BaseExecutor):
                 and self._definition_still_matches(vp_id, entry, definitions)
             )
         }
+
+    # ------------------------------------------------------------------
+    # 范围失效（2026-12-31）
+    # ------------------------------------------------------------------
+    #
+    # 「本轮自己已经得出的结论」此前只按**两条**回答：实例桶里有没有它、
+    # 定义指纹对不对得上。那两条都答不出**树变没变** —— 于是**修好了也
+    # 不重跑**：2026-12-30 的现场，repair-150 改了
+    # ``backend/verification_checkpoint.py``（那正是 VP-015/025/077 的
+    # ``covers_paths``），而 round 1 实例 22 里的旧 FAILED 被**原样复用**
+    # （``reuse_preflight_judged``: already_concluded=132 / dispatched=0），
+    # 修复之后那三条一次都没重跑。
+    #
+    # 判据是**范围**：「这条结论负责的那一片」与「树变了之后改到的东西」
+    # 有没有交集。交集为空 → 那条结论说的仍然是现在这条代码 → **继续复用**
+    # （**哪怕它是 FAILED** —— 修的不是它负责的那一片，重跑它买不到任何
+    # 新信息）。交集非空 → 它说的已经不是现在这条代码了 → **失效** → 重跑。
+    #
+    # **答不出来的一律算失效**（fail closed）：读不到现在的 HEAD、读不到
+    # 变更集、``head_sha`` 是空的（旧数据）、范围是空的 —— 都不是"没变"，
+    # 是"不知道变了什么"。安全的一侧是重跑。
+
+    def _verdict_scope_paths(
+        self,
+        vp_id: str,
+        verdict: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[str, ...]:
+        """这条结论负责的那一片：声明的范围 ∪ **证据里引用到的路径**。
+
+        两个来源，取**并集**：
+
+        * **声明的** —— :meth:`_covers_paths_for_vp`（裁决身上那份、本轮计划
+          里那份、盘上计划里那份）；
+        * **证据里引用到的** —— 证据是自由文本，读侧从里面提取**看起来像仓库
+          相对路径**的片段（按树里的真实存在性裁决，见
+          :func:`verification_round_scope.evidence_paths`）。写侧已经把提取
+          结果结构化落盘成 ``touched_paths``，这里优先用它；没有（旧数据）
+          就现场提一遍。
+
+        并集是**保守**的方向：范围越大，越容易与变更集相交，越容易失效 ——
+        失效的方向是重跑，重跑买不到信息但买不到假结论。
+        """
+        paths: List[str] = list(self._covers_paths_for_vp(vp_id, verdict))
+        if isinstance(verdict, dict):
+            touched = _prefix_list(verdict.get(VERDICT_TOUCHED_PATHS_FIELD))
+            if not touched:
+                touched = list(evidence_paths(
+                    verdict.get("evidence"),
+                    verdict.get("reasons"),
+                    project_root=self.project_dir,
+                ))
+            paths.extend(touched)
+        return effective_covers_paths(paths)
+
+    def _scope_invalidation_reason(
+        self,
+        vp_id: str,
+        entry: Dict[str, Any],
+        current_head: str,
+    ) -> Optional[str]:
+        """这条结论**失效**了吗？失效 → 原因；没失效 → ``None``。
+
+        原因词（读日志与报告的人靠它分辨「为什么失效」）：
+
+        * ``head_sha_unknown`` —— 这条结论**没带**判定时的树（旧数据）→
+          不可判定 → 失效；
+        * ``current_head_unknown`` —— 读不到现在的 HEAD（不是仓库 / 没装 git /
+          没给项目根）→ 不可判定 → 失效；
+        * ``scope_unknown`` —— 这条结论**没有范围**（既没声明，也没从证据里
+          提到任何仓库文件）→ 答不出"改到的这条路径是不是它负责的" → 失效
+          （与判定内核「没有范围的 VP 每轮重跑」同一份口径）；
+        * ``unrelated_history`` —— 它测的那棵树与现在这棵树**没有共同祖先**
+          → 不是"不知道"，是**错误状态** → 失效；
+        * ``change_set_unknown`` —— 变更集读不出来 → 不可判定 → 失效；
+        * ``scope_changed`` —— 变更集与它的范围**相交** → 失效。
+        """
+        verdict_head = str(entry.get(VERDICT_HEAD_SHA_FIELD) or "").strip()
+        if not verdict_head:
+            return "head_sha_unknown"
+        if not current_head:
+            return "current_head_unknown"
+        if verdict_head == current_head:
+            # 同一棵树 —— 什么都没变，那条结论还有效。
+            return None
+        scope = self._verdict_scope_paths(vp_id, entry)
+        if not scope:
+            return "scope_unknown"
+        try:
+            changed = scope_change_set(
+                self.project_dir, verdict_head, current_head,
+            )
+        except UnrelatedHistoryError:
+            # 另一条血统：不是"不知道"，是**错误状态** → fail closed。
+            return "unrelated_history"
+        if changed is None:
+            # "不知道变了什么" —— 不是"什么都没变"。
+            return "change_set_unknown"
+        if not changed:
+            # 两棵不同的树，但文件内容一个都没变 —— 那条结论还有效。
+            return None
+        if scope_intersects_changes(scope, changed):
+            return "scope_changed"
+        # 改的地方与它负责的那一片**毫无交集** → 不失效（**哪怕它是
+        # FAILED** —— 修的不是它负责的那一片）。
+        return None
+
+    def _scope_invalidated_ids(self) -> Dict[str, str]:
+        """本轮桶里那些**范围已失效**的结论 —— ``{vp_id: 原因}``。
+
+        判据见 :meth:`_scope_invalidation_reason`。结果**按实例、轮次、当
+        前 HEAD 与桶的内容缓存**：一次判定要问 git，贵的不能问两遍。
+
+        缓存键里带着**桶的内容**（每条结论各自的 ``head_sha``），不只带着
+        HEAD：一条结论是在轮次**中途**落库的（worker 边跑边写），落库之后
+        树没动、HEAD 没变 —— 只按 (实例, 轮次, HEAD) 判缓存，那条**刚落下
+        来**的结论就看不见了：它被判成"没失效"（其实它带的是**别的**那棵
+        树的 sha），于是它冒充了「本轮已判」。带着桶的内容，桶一变缓存就
+        作废，答案重算。
+        """
+        instance = self._current_instance()
+        current = self._verdict_round_no()
+        head = ""
+        if self.project_dir is not None:
+            head = current_head_sha(self.project_dir) or ""
+        bucket = self._current_round_bucket()
+        fingerprint = tuple(sorted(
+            (
+                str(vp_id),
+                str(entry.get(VERDICT_HEAD_SHA_FIELD) or "")
+                if isinstance(entry, dict) else "",
+            )
+            for vp_id, entry in bucket.items()
+        ))
+        cached = getattr(self, "_scope_invalidation_cache", None)
+        if (
+            isinstance(cached, tuple)
+            and len(cached) == 5
+            and cached[0] == instance
+            and cached[1] == current
+            and cached[2] == head
+            and cached[3] == fingerprint
+        ):
+            return dict(cached[4])
+        invalidated: Dict[str, str] = {}
+        for vp_id, entry in bucket.items():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get(REUSED_FROM_ROUND_FIELD):
+                # **复用**搬过来的结论不算数：它已经由 :func:`may_reuse`
+                # 判过了（变更集 ∩ 范围 = ∅），而那一条判据问的正是同一件
+                # 事 —— 从它测的那棵树到现在改了什么。两处都判一次，其中
+                # 一处用更宽的范围（声明的 ∪ 证据引用到的），另一处用更旧
+                # 的数据（旧结论没有 ``head_sha``），于是**复用的结论会先
+                # 被这里作废、再被那里复用** —— 两处口径打架，谁都不认。
+                #
+                # 本条判据只管**本轮自己得出的**结论（与
+                # :meth:`_reuse_decision` 的「本轮已有结论」那一条同一个
+                # 口径：它同样把复用项排除在外）。
+                continue
+            reason = self._scope_invalidation_reason(vp_id, entry, head)
+            if reason is not None:
+                invalidated[str(vp_id)] = reason
+        self._scope_invalidation_cache = (
+            instance, current, head, fingerprint, dict(invalidated),
+        )
+        return dict(invalidated)
 
     def _dispatch_concluded_ids(self, view: Mapping[str, Any]) -> Set[str]:
         """本轮**已经有结论**、因而不派发的那些（**预判侧**用这一份）。
@@ -4494,12 +4784,21 @@ class VerificationExecutor(BaseExecutor):
           下一轮不必再跑。
 
         「本轮」分不出来时（实例未知）只剩第二部分。
+
+        2026-12-31：**范围失效**的那些也不许被跳过（:meth:
+        `_scope_invalidated_ids`）—— 树变了、改到了它负责的那一片，于是那条
+        结论说的已经不是现在这条代码，它**必须重跑**。基类那份「终态成功」
+        的规则认不出这件事（它只认"做成过"），所以这里要**减掉**失效的
+        那些：不做这一步，一条 PASSED 的失效结论照样被跳过，于是
+        「修好了也不重跑」（2026-12-30 的现场）换个形状又回来一次。
         """
         if items is None:
             items = self._build_items_from_plan()
+        invalidated = self._scope_invalidated_ids()
         skip = {
             item_id for item_id in super()._resumable_completed_ids(items)
             if self._is_current_round_verdict(item_id)
+            and item_id not in invalidated
         }
         conclusions = self._current_round_conclusions()
         if conclusions:
@@ -5447,6 +5746,20 @@ class VerificationExecutor(BaseExecutor):
         # 「本轮」要**说得出来**：轮次未知时（``current == 0``）本轮桶里
         # 装的是没有轮次戳的旧结论，说不出它属于哪一轮，所以那一桶不算数
         # —— 轮次未知时的答案一个字都不改。
+        #
+        # 2026-12-31：**范围失效**的那一条**先**说话。树变了、改到了它负责
+        # 的那一片 —— 它说的已经不是现在这条代码，于是它**不是**「本轮已经
+        # 答过」，它是「本轮答过的是**另一件事**」。它必须**重跑**。
+        #
+        # 这一条**先于**下面那个「本轮已有结论」的分支：那条分支问的是
+        # 「本轮桶里有没有它」，而失效的结论**还在桶里**（它确实判过，只是
+        # 判的是旧树）—— 不先把它挑出来，它就会被说成「已经答过、不用再
+        # 跑」，于是**修好了也不重跑**（2026-12-30 的现场：repair-150 改了
+        # ``backend/verification_checkpoint.py``，那正是 VP-015/025/077 的
+        # 范围，而旧 FAILED 被原样复用，修复后一次都没重跑）。
+        invalidated = self._scope_invalidated_ids()
+        if vp_id in invalidated:
+            return "rerun", REUSE_REASON_SCOPE_INVALIDATED, None
         current_entry = current_bucket.get(vp_id) if current > 0 else None
         if (
             isinstance(current_entry, dict)
@@ -5651,6 +5964,13 @@ class VerificationExecutor(BaseExecutor):
                 VERDICT_RECORDED_AT_FIELD, "",
             ),
             COVERS_PATHS_FIELD: list(verdict.get(COVERS_PATHS_FIELD) or []),
+            # 2026-12-31: 判定时的树 HEAD 与「引用到的仓库文件」**沿用来源
+            # 结论的那一份**，不重盖 —— 复用的语义是「这一轮没跑，拿上一段
+            # 的结论来」，它测的是**那一段**的树。
+            VERDICT_HEAD_SHA_FIELD: verdict.get(VERDICT_HEAD_SHA_FIELD, ""),
+            VERDICT_TOUCHED_PATHS_FIELD: list(
+                verdict.get(VERDICT_TOUCHED_PATHS_FIELD) or [],
+            ),
             REUSED_FROM_ROUND_FIELD: verdict.get(REUSED_FROM_ROUND_FIELD, 0),
         }
         try:
