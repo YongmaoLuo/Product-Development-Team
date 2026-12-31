@@ -1808,7 +1808,7 @@ class TasksGenerator:
             # files the commands left behind.
             logger = get_logger(plan_id=self.plan_dir.name)
             if logger is not None:
-                logger.info(
+                logger.warning(
                     "tasks_command_probe",
                     f"probed {report.get('probed', 0)} command(s); "
                     f"{len(report.get('warnings') or [])} warning(s), "

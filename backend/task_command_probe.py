@@ -57,23 +57,58 @@ The signatures, and why each one is one
    exit code 127 that comes with it).  The binary is not installed.
 4. ``executable_not_found`` — ``<path>: No such file or directory``
    where ``<path>`` names an *interpreter or a binary* rather than a
-   script the plan has yet to write.  A missing ``.py``/``.sh`` file is
-   an artifact, not an environment.
+   script the plan has yet to write, a data file the plan has yet to
+   produce, or a file the command only hands to another program.  A
+   missing ``.py``/``.sh`` file is an artifact, not an environment.
 5. ``not_executable`` — ``Permission denied``, ``Operation not
    permitted``, ``cannot execute``, ``Exec format error``.  The file is
    there and cannot be run.
 6. ``exit_127`` — the shell's exit code for "I could not run that",
    when the output did not name the missing binary.
 
+How a signature is recognised
+-----------------------------
+A signature is a **runtime error line**, not a phrase that happens to
+appear somewhere in the output.  The output of a failing test is full
+of the words the environment's errors use — an assertion that expects
+a ``Permission denied``, a fixture that prints a shell's complaint —
+and a probe that matched those words would refuse a plan whose
+feature is simply not written yet.  So every signature is anchored:
+
+* ``ModuleNotFoundError: No module named 'x'`` must be the **line**
+  the interpreter wrote it on (a traceback's last line, or pytest's
+  ``E   ModuleNotFoundError: …``);
+* ``command not found`` must come on a **shell's** line — ``bash: foo:
+  command not found``, ``/bin/sh: 1: foo: not found``;
+* ``Permission denied`` and its kin must come in the operating
+  system's shape — a program complaining about a path, ``sh: 1:
+  ./x.sh: Permission denied``;
+* and when the output carries the marks of a **test run** (pytest's
+  ``FAILED``, its summary, an ``AssertionError``), no phrase in it is
+  read as an environment signature at all: the runner started, so the
+  environment the command needed is there.
+
 What is deliberately NOT reported
 --------------------------------
 * **A plain non-zero exit.**  The unimplemented-feature case.  This is
   the common case at generation time and it is never a failure.
+* **A command that succeeded.**  It ran, so whatever its output says
+  it says nothing about the environment.  (A command that hides a
+  failure behind a pipeline — ``pytest … | tee log`` — exits 0 while a
+  part of it failed; that is recorded as a warning, never as a
+  failure.)
 * **A timeout.**  The probe's budget ran out; the command's verdict is
   unknown.  Recorded as a warning.
 * **A missing script the plan has not written yet.**  ``bash: harness/
   run_round.sh: No such file or directory`` is the plan's own future,
   not the environment's.
+* **A missing data file the plan has not produced.**  ``cat:
+  data/missing.csv: No such file or directory`` is the plan's own
+  future too: the artifact is simply not built yet.
+* **A path the command only hands to another program.**  ``bash
+  scripts/run`` names a script for bash to run; the shell was asked to
+  run *bash*, and bash is there.  A missing path is the environment's
+  only when the shell was asked to execute **that path**.
 * **A missing module this plan will create.**  See signature 1.
 * **A missing binary a command activates.**  ``source .venv/bin/
   activate && pytest`` — the venv may be created later (the workspace
@@ -140,6 +175,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import time
 from pathlib import Path, PurePosixPath
@@ -190,33 +226,87 @@ _FALSEY = {"0", "false", "no", "off", "none"}
 # ---------------------------------------------------------------------------
 
 #: ``No module named 'x'`` — the interpreter could not find a module.
-_MISSING_MODULE_RE = re.compile(
-    r"No module named ['\"]?(?P<module>[A-Za-z_][A-Za-z0-9_.]*)['\"]?"
+#:
+#: Anchored to the **line** the interpreter wrote it on: the last line
+#: of a traceback (``ModuleNotFoundError: No module named 'x'``) or
+#: pytest's rendering of the same line (``E   ModuleNotFoundError:
+#: …``).  A bare substring would also match an assertion that merely
+#: *mentions* the phrase — and an assertion is the task, not the
+#: environment.
+_MISSING_MODULE_LINE_RE = re.compile(
+    r"^(?:E\s+)?(?:ModuleNotFoundError|ImportError):"
+    r" No module named ['\"]?(?P<module>[A-Za-z_][A-Za-z0-9_.]*)['\"]?"
 )
 
 #: ``cannot import name 'y' from 'x'`` — the base module is there, the
-#: name is not.
-_CANNOT_IMPORT_RE = re.compile(
-    r"cannot import name ['\"]?(?P<name>[A-Za-z_][A-Za-z0-9_.]*)['\"]?"
+#: name is not.  Anchored the same way as the missing module above.
+_CANNOT_IMPORT_LINE_RE = re.compile(
+    r"^(?:E\s+)?ImportError: cannot import name ['\"]?"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_.]*)['\"]?"
     r" from ['\"]?(?P<module>[A-Za-z_][A-Za-z0-9_.]*)['\"]?",
     re.IGNORECASE,
 )
 
-#: The shell's way of saying the binary is not installed.
-_COMMAND_NOT_FOUND_RE = re.compile(r"command not found", re.IGNORECASE)
+#: A program's own error prefix: ``sh:``, ``bash:``, ``/bin/sh:`` …
+_SHELL_PREFIX_RE = re.compile(r"^(?P<prog>[^:\s]+):")
 
-#: ``dash``'s way of saying the same thing (``sh: 1: foo: not found``).
-_SHELL_NOT_FOUND_RE = re.compile(
-    r"(?:^|[\s:;])(?P<binary>[A-Za-z0-9_][A-Za-z0-9_./+-]*): not found\b"
+#: The names a shell answers to.  A line that starts with one of these
+#: is the **shell** talking; a line that starts with anything else
+#: (``cat:``, ``E   ``, ``AssertionError:``) is somebody else.
+_SHELL_NAMES = {
+    "sh", "bash", "dash", "zsh", "ksh", "ksh93", "mksh", "ash", "busybox",
+    "csh", "tcsh", "shell",
+}
+
+#: The shell's way of saying the binary is not installed.  Both
+#: spellings are recognised: bash's (``bash: foo: command not found``)
+#: and dash's (``/bin/sh: 1: foo: not found``).
+_COMMAND_NOT_FOUND_RES = (
+    re.compile(r"command not found", re.IGNORECASE),
+    re.compile(r": not found\b"),
 )
 
-#: The file is there and cannot be run.
-_NOT_EXECUTABLE_RES = (
-    re.compile(r"Permission denied", re.IGNORECASE),
-    re.compile(r"Operation not permitted", re.IGNORECASE),
-    re.compile(r"cannot execute(?: binary file)?", re.IGNORECASE),
-    re.compile(r"Exec format error", re.IGNORECASE),
-    re.compile(r"is not executable", re.IGNORECASE),
+#: The binary the shell named in its complaint.
+_SHELL_NOT_FOUND_RES = (
+    re.compile(
+        r"(?:^|[\s:;])(?P<binary>[A-Za-z0-9_][A-Za-z0-9_./+-]*): not found\b"
+    ),
+    re.compile(
+        r"(?:^|[\s:;])(?P<binary>[A-Za-z0-9_][A-Za-z0-9_./+-]*):"
+        r" command not found\b",
+        re.IGNORECASE,
+    ),
+)
+
+#: The file is there and cannot be run.  The shape is a program's own
+#: complaint — ``sh: 1: ./x.sh: Permission denied`` — with the phrase
+#: behind the colon, not a bare phrase anywhere in the output.
+_OS_ERROR_RE = re.compile(
+    r"^(?P<prog>[A-Za-z0-9_./+-]+):\s+.*\b(?P<phrase>"
+    r"Permission denied|Operation not permitted"
+    r"|cannot execute(?: binary file)?|Exec format error|is not executable"
+    r")\b",
+    re.IGNORECASE,
+)
+
+#: A line that is **test output**, not a runtime error: pytest's own
+#: markers (``E   ``, ``>   ``), its summary (``FAILED ``) and
+#: Python's exception lines (``AssertionError: …``).  A phrase that
+#: only ever appears in such a line is the test's own text — the
+#: unimplemented feature, which must not be killed.
+_TEST_OUTPUT_RE = re.compile(
+    r"^\s*(?:[EFWI]\s+|>\s*|\.{3}\s|assert\b|"
+    r"[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception)\b|"
+    r"FAILED\b|ERROR\b|PASSED\b|SKIPPED\b)"
+)
+
+#: The marks a failing test run leaves in its output.
+_PYTEST_MARKER_RE = re.compile(
+    r"(?m)^(?:=+\s*)?(?:FAILURES|ERRORS)\s*=+$"
+    r"|^\s*short test summary info"
+    r"|^(?:FAILED|ERROR|PASSED|SKIPPED)\s+\S"
+    r"|^\s*E\s+\S"
+    r"|^(?:AssertionError|ModuleNotFoundError|ImportError)\b"
 )
 
 #: ``<path>: No such file or directory``.
@@ -247,9 +337,10 @@ _ACTIVATION_MARKERS = (
 # The precondition guard
 # ---------------------------------------------------------------------------
 
-#: ``test -s <path>`` and its bracket form.  Only these are relaxed.
+#: ``test -s/-f/-e/-d <path>`` and the bracket form.  Only these are
+#: relaxed.
 _GUARD_RE = re.compile(
-    r"^\s*(?:test|\[)\s+-(?P<flag>[sfe])\s+(?P<path>[^\s\];|]+)"
+    r"^\s*(?:test|\[)\s+-(?P<flag>[sfed])\s+(?P<path>[^\s\];|]+)"
     r"\s*(?:\])?\s*$"
 )
 
@@ -438,29 +529,43 @@ _SCRIPT_EXTENSIONS = {
     ".ts", ".rb", ".pl", ".php", ".ps1", ".bat", ".cmd", ".lua", ".r", ".jl",
 }
 
+#: The extensions that make a missing file **data**: something the
+#: plan's own commands read or write (``cat data/missing.csv``,
+#: ``cat out/report.json``).  A missing one is the plan's future, not
+#: the environment's present — the file is simply not built yet.
+_DATA_EXTENSIONS = {
+    ".csv", ".tsv", ".json", ".jsonl", ".ndjson", ".yaml", ".yml", ".toml",
+    ".ini", ".cfg", ".conf", ".env", ".txt", ".md", ".rst", ".log", ".xml",
+    ".html", ".htm", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp",
+    ".pdf", ".npz", ".npy", ".pkl", ".pickle", ".parquet", ".db", ".sqlite",
+    ".lock", ".bin", ".dat", ".zip", ".tar", ".gz",
+}
 
-def _looks_like_a_binary(path: str) -> bool:
-    """Is ``path`` an interpreter or a binary rather than a script?
 
-    A script has a known script extension (``run.sh``, ``model.py``): a
-    missing one is the plan's future.  An interpreter or a tool does
-    not (``python3``, ``python3.11``, ``/opt/venv/bin/pytest``): a
-    missing one is the environment's present.
-    """
-    if not path:
-        return False
+def _is_data_or_artifact(path: str) -> bool:
+    """Is this path a data file or an artifact rather than a program?"""
     name = PurePosixPath(path).name
     if not name:
         return False
-    return PurePosixPath(name).suffix.lower() not in _SCRIPT_EXTENSIONS
+    return PurePosixPath(name).suffix.lower() in _DATA_EXTENSIONS
 
 
-def _split_top_level(script: str, separator: str = "&&") -> List[str]:
-    """Split ``script`` on ``separator``, ignoring quoted spans.
+def _is_script(path: str) -> bool:
+    """Is this path a script rather than a program?"""
+    name = PurePosixPath(path).name
+    if not name:
+        return False
+    return PurePosixPath(name).suffix.lower() in _SCRIPT_EXTENSIONS
+
+
+def _split_at_top_level(script: str, separators: Sequence[str]) -> List[str]:
+    """Split ``script`` on any of ``separators``, ignoring quoted spans.
 
     Quote-awareness is load-bearing: a ``&&`` inside a string literal
-    is data, and splitting there would cut a command in half.
+    is data, and splitting there would cut a command in half.  The
+    longest separator wins, so ``||`` is not cut at its first ``|``.
     """
+    ordered = sorted(set(separators), key=len, reverse=True)
     parts: List[str] = []
     buffer: List[str] = []
     quote: Optional[str] = None
@@ -489,15 +594,124 @@ def _split_top_level(script: str, separator: str = "&&") -> List[str]:
             buffer.append(char)
             index += 1
             continue
-        if script.startswith(separator, index):
-            parts.append("".join(buffer))
-            buffer = []
-            index += len(separator)
+        for separator in ordered:
+            if script.startswith(separator, index):
+                parts.append("".join(buffer))
+                buffer = []
+                index += len(separator)
+                break
+        else:
+            buffer.append(char)
+            index += 1
             continue
-        buffer.append(char)
-        index += 1
     parts.append("".join(buffer))
     return parts
+
+
+def _split_top_level(script: str, separator: str = "&&") -> List[str]:
+    """Split ``script`` on ``separator``, ignoring quoted spans.
+
+    Quote-awareness is load-bearing: a ``&&`` inside a string literal
+    is data, and splitting there would cut a command in half.
+    """
+    return _split_at_top_level(script, (separator,))
+
+
+def _split_segments(script: str) -> List[str]:
+    """The command segments of ``script``.
+
+    A segment is one command of a chain: the command itself, and each
+    command after ``&&``, ``||``, ``;``, ``|`` or a newline.
+    """
+    return _split_at_top_level(script, ("&&", "||", ";", "|", "\n"))
+
+
+#: Words that introduce the real command rather than being it.
+_COMMAND_WRAPPERS = {
+    "sudo", "doas", "env", "time", "nice", "nohup", "command", "exec",
+}
+
+#: ``NAME=value`` — an environment assignment, not the command.
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _head_token(segment: str) -> str:
+    """The first word of a command segment — the program it runs."""
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        tokens = segment.split()
+    for token in tokens:
+        if not token:
+            continue
+        if _ASSIGNMENT_RE.match(token):
+            continue
+        if token.lower() in _COMMAND_WRAPPERS:
+            continue
+        if token.startswith("-"):
+            continue
+        return token
+    return ""
+
+
+def _command_heads(command: str) -> Set[str]:
+    """The tokens the shell was asked to execute.
+
+    A token is in **command position** when it heads a command segment:
+    the first word of the command, of a segment after ``&&``, ``||``,
+    ``;`` or ``|``, and the first word after a wrapper (``sudo``,
+    ``env``, ``time``).  Every other word is an *argument* — a file the
+    command reads, a script it is handed — and a missing argument is
+    the plan's business, not the environment's.
+    """
+    script = (command or "").strip()
+    match = _SHELL_WRAPPER_RE.match(script)
+    if match:
+        script = match.group("script")
+    heads: Set[str] = set()
+    for segment in _split_segments(script):
+        head = _head_token(segment)
+        if head:
+            heads.add(head)
+    return heads
+
+
+def _is_environment_executable(
+    path: str,
+    command: str,
+    planned: Set[str],
+) -> bool:
+    """Could this missing path be a program the environment should have?
+
+    A missing path is the **environment's** only when all of these
+    hold:
+
+    1. it is not a data file or artifact (``.csv``, ``.json``, …) —
+       something the plan's own commands read or write;
+    2. it is not a script (``.py``, ``.sh``, …) — a missing script is
+       the plan's future;
+    3. it is not a path this plan will create (``files_to_modify``);
+    4. it is in **command position** — the shell was asked to execute
+       it, not to hand it to another program (``cat data/x.csv`` and
+       ``bash scripts/run`` name a file, not a program);
+    5. it is an **absolute** path or a bare name — a relative path with
+       a directory of its own (``./scripts/run``) is a file of the
+       repository's, and the repository is the plan's.
+    """
+    if not path:
+        return False
+    if _is_data_or_artifact(path) or _is_script(path):
+        return False
+    name = PurePosixPath(path).name
+    stem = PurePosixPath(name).stem
+    if name in planned or (stem and stem in planned):
+        return False
+    heads = _command_heads(command)
+    if heads and path not in heads:
+        return False
+    if not path.startswith("/") and "/" in path:
+        return False
+    return True
 
 
 def _relax_guards(script: str, cwd: Path) -> Optional[str]:
@@ -548,6 +762,159 @@ def _relaxed_command(command: str, cwd: Path) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
+def _is_test_output_line(line: str) -> bool:
+    """Is this line the test's own text rather than a runtime error?"""
+    return bool(_TEST_OUTPUT_RE.match(line))
+
+
+def _is_shell_error_line(line: str) -> bool:
+    """Is this line a shell's own complaint?
+
+    A shell prefixes its errors with its name (``sh:``, ``bash:``,
+    ``/bin/sh:``).  A program prefixes its own (``cat:``), a test
+    framework prefixes its (``E   ``), and Python prefixes its
+    (``AssertionError:``) — only the first group is the shell.
+    """
+    match = _SHELL_PREFIX_RE.match(line.strip())
+    if not match:
+        return False
+    prog = PurePosixPath(match.group("prog")).name.lower()
+    return prog in _SHELL_NAMES
+
+
+def _has_pytest_markers(text: str) -> bool:
+    """Does this output carry the marks of a test run?
+
+    A test run that failed is the *task*, not the environment: the
+    runner itself started, so the environment the command needed is
+    there.  Whatever such an output says — an assertion message, a
+    captured subprocess's complaint — is the test's own text, and a
+    phrase in it must not be read as an environment signature.
+    """
+    return bool(_PYTEST_MARKER_RE.search(text or ""))
+
+
+def _text_signature(
+    text: str,
+    *,
+    command: str,
+    planned: Set[str],
+    roots: Sequence[Path],
+) -> Tuple[Optional[Dict[str, str]], bool]:
+    """The environment signature this text carries.
+
+    Returns ``(signature, explains_exit)``:
+
+    * ``signature`` is the finding, or ``None``;
+    * ``explains_exit`` is ``True`` when the output **named** the thing
+      the shell could not find and that thing belongs to the plan — a
+      script it has not written, a data file it has not produced.  An
+      exit code the output already explains is the plan's business, not
+      the environment's.
+    """
+    lines = (text or "").splitlines()
+    pytest_output = _has_pytest_markers(text)
+
+    # 1. A module the interpreter could not find.  The line is the
+    #    interpreter's own, not a phrase the test happens to print.
+    for line in lines:
+        match = _MISSING_MODULE_LINE_RE.match(line)
+        if match:
+            module = match.group("module")
+            if _is_third_party(module, planned, roots):
+                return ({
+                    "signature": "module_not_found",
+                    "detail": f"No module named '{module}'",
+                    "module": module,
+                }, False)
+            # The plan owns it: an unimplemented task, not an environment.
+
+    # 2. A name the environment's module does not carry.
+    for line in lines:
+        match = _CANNOT_IMPORT_LINE_RE.match(line)
+        if match:
+            module = match.group("module")
+            if _is_third_party(module, planned, roots):
+                return ({
+                    "signature": "import_name_missing",
+                    "detail": (
+                        f"cannot import name '{match.group('name')}' from "
+                        f"'{module}'"
+                    ),
+                    "module": module,
+                }, False)
+
+    # 3. A binary that is not installed.  The shell's own complaint,
+    #    on a line that is not a test's own text.
+    if not pytest_output:
+        for line in lines:
+            if not _is_shell_error_line(line) or _is_test_output_line(line):
+                continue
+            if not any(
+                pattern.search(line) for pattern in _COMMAND_NOT_FOUND_RES
+            ):
+                continue
+            binary = ""
+            for pattern in _SHELL_NOT_FOUND_RES:
+                named = pattern.search(line)
+                if named:
+                    binary = named.group("binary")
+                    break
+            if binary and not _is_environment_executable(
+                binary, command, planned,
+            ):
+                # The shell named something of the plan's own: its future,
+                # not the environment's present.
+                return (None, True)
+            return ({
+                "signature": "command_not_found",
+                "detail": (
+                    f"the shell cannot find '{binary}'"
+                    if binary else "the shell reports 'command not found'"
+                ),
+                "binary": binary,
+            }, False)
+
+    # 4. A file that is there and cannot be run.  The shape is the
+    #    operating system's: a program complaining about a path.
+    if not pytest_output:
+        for line in lines:
+            if _is_test_output_line(line):
+                continue
+            match = _OS_ERROR_RE.match(line)
+            if match:
+                return ({
+                    "signature": "not_executable",
+                    "detail": match.group("phrase"),
+                }, False)
+
+    # 5. An interpreter or binary that is not there.  A data file, a
+    #    script or a path the plan owns is not the environment's.
+    if not _PYTHON_CANNOT_OPEN_RE.search(text):
+        named_a_path = False
+        for match in _NO_SUCH_FILE_RE.finditer(text):
+            path = match.group("path")
+            named_a_path = True
+            if "/" not in path:
+                # A bare name is the shell's "not found", which case 3
+                # already answered.
+                continue
+            if not _is_environment_executable(path, command, planned):
+                continue
+            return ({
+                "signature": "executable_not_found",
+                "detail": f"{path}: No such file or directory",
+                "path": path,
+            }, False)
+        if named_a_path:
+            # The shell named what it could not find, and what it named
+            # belongs to the plan: the non-zero exit is the plan's own
+            # business, not the environment's.
+            return (None, True)
+
+    return (None, False)
+
+
 def _classify(
     output: str,
     exit_code: Optional[int],
@@ -561,76 +928,26 @@ def _classify(
     ``None`` means "this failure says nothing about the environment" —
     which is the answer for an unimplemented task, and the answer the
     gate needs in order not to kill a valid plan.
+
+    A command that **succeeded** carries no signature at all: it ran,
+    so whatever its output says, it says nothing about the environment.
     """
-    text = output or ""
+    if exit_code == 0:
+        # The command ran.  A successful command's output is its own
+        # business — a test that prints "Permission denied" is a test,
+        # not an environment defect.
+        return None
 
-    # 1. A module the interpreter could not find.
-    match = _MISSING_MODULE_RE.search(text)
-    if match:
-        module = match.group("module")
-        if _is_third_party(module, planned, roots):
-            return {
-                "signature": "module_not_found",
-                "detail": f"No module named '{module}'",
-                "module": module,
-            }
-        # The plan owns it: an unimplemented task, not an environment.
+    signature, explains_exit = _text_signature(
+        output, command=command, planned=planned, roots=roots,
+    )
+    if signature is not None:
+        return signature
+    if explains_exit:
+        return None
 
-    # 2. A name the environment's module does not carry.
-    match = _CANNOT_IMPORT_RE.search(text)
-    if match:
-        module = match.group("module")
-        if _is_third_party(module, planned, roots):
-            return {
-                "signature": "import_name_missing",
-                "detail": (
-                    f"cannot import name '{match.group('name')}' from "
-                    f"'{module}'"
-                ),
-                "module": module,
-            }
-
-    # 3. A binary that is not installed.
-    if _COMMAND_NOT_FOUND_RE.search(text):
-        binary = ""
-        sh_match = _SHELL_NOT_FOUND_RE.search(text)
-        if sh_match:
-            binary = sh_match.group("binary")
-        return {
-            "signature": "command_not_found",
-            "detail": (
-                f"the shell cannot find '{binary}'"
-                if binary else "the shell reports 'command not found'"
-            ),
-            "binary": binary,
-        }
-
-    # 4. A file that is there and cannot be run.
-    for pattern in _NOT_EXECUTABLE_RES:
-        if pattern.search(text):
-            return {
-                "signature": "not_executable",
-                "detail": pattern.pattern,
-            }
-
-    # 5. An interpreter or binary that is not there.  A script that is
-    #    not there is the plan's future, so it is not reported.
-    if not _PYTHON_CANNOT_OPEN_RE.search(text):
-        for match in _NO_SUCH_FILE_RE.finditer(text):
-            path = match.group("path")
-            if not _looks_like_a_binary(path):
-                continue
-            if "/" not in path:
-                # A bare name is the shell's "not found", which case 3
-                # already answered.
-                continue
-            return {
-                "signature": "executable_not_found",
-                "detail": f"{path}: No such file or directory",
-                "path": path,
-            }
-
-    # 6. The shell's exit code for "I could not run that".
+    # The shell's exit code for "I could not run that", when the output
+    # did not name the missing binary.
     if exit_code == 127:
         return {
             "signature": "exit_127",
@@ -910,6 +1227,35 @@ def probe_task_commands(
     return report
 
 
+def _note_a_signature_in_a_success(
+    report: Dict[str, Any],
+    command: str,
+    output: str,
+    *,
+    planned: Set[str],
+    roots: Sequence[Path],
+) -> None:
+    """Record a signature in a **successful** command's output.
+
+    A command that exits 0 ran, so its output is not an environment
+    failure — but a pipeline (``pytest … | tee log``) hides a failed
+    part behind a successful exit.  The finding is recorded as a
+    warning and is never held against the plan.
+    """
+    signature, _explains_exit = _text_signature(
+        output, command=command, planned=planned, roots=roots,
+    )
+    if signature is None:
+        return
+    report["warnings"].append({
+        "command": command,
+        "detail": (
+            f"{signature['signature']}: {signature.get('detail', '')} — the "
+            f"command exited 0, so this is not held against the plan"
+        ),
+    })
+
+
 def _probe_one(
     command: str,
     cwd: Path,
@@ -974,6 +1320,11 @@ def _probe_one(
 
     report["probed"] += 1
     output = f"{completed.stdout or ''}\n{completed.stderr or ''}"
+    if completed.returncode == 0:
+        # A command that succeeded cannot be an environment failure.
+        _note_a_signature_in_a_success(
+            report, command, output, planned=planned, roots=roots,
+        )
     verdict = _classify(
         output,
         completed.returncode,
@@ -1054,6 +1405,11 @@ def _probe_one(
 
                 report["probed"] += 1
                 second_output = f"{second.stdout or ''}\n{second.stderr or ''}"
+                if second.returncode == 0:
+                    _note_a_signature_in_a_success(
+                        report, command, second_output,
+                        planned=planned, roots=roots,
+                    )
                 second_verdict = _classify(
                     second_output,
                     second.returncode,

@@ -49,6 +49,7 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 import task_command_probe  # noqa: E402
+import tasks_generator  # noqa: E402
 from task_command_probe import probe_task_commands  # noqa: E402
 from tasks_generator import TasksGenerationError, TasksGenerator  # noqa: E402
 
@@ -627,3 +628,290 @@ def test_the_import_door_probes_in_the_requests_checkout(workspace, plan_dir):
     payload = excinfo.value.error_payload
     assert payload["failures"], payload
     assert payload["failures"][0]["cwd"] == str(workspace.resolve()), payload
+
+
+# ---------------------------------------------------------------------------
+# The failures the probe must not invent
+# ---------------------------------------------------------------------------
+#
+# A report refuses the plan.  So every wrong report costs a plan that
+# was perfectly fine, and three kinds of wrong report cost the most:
+#
+#   * a command that **ran** — its exit code says so, and whatever it
+#     printed is its own business;
+#   * a file the plan has **not produced yet** — a data file it will
+#     write, a script it will write — reported as a missing binary;
+#   * a test that fails because **the feature is not written yet**, and
+#     whose failure text quotes the very words the environment's errors
+#     use ("Permission denied", "command not found").
+#
+# The last one is the case the whole design is about: the unimplemented
+# feature must never be read as a broken environment.
+
+
+def test_a_command_that_succeeded_is_not_reported(workspace, tmp_path):
+    """A command that ran cannot be an environment failure.
+
+    The exit code says the command ran, so whatever its output says it
+    says nothing about the environment.  A command that prints
+    "Permission denied" as data is a command that worked.
+    """
+    report = probe_task_commands(
+        _tasks(workspace, "python3 -c \"print('Permission denied')\""),
+        plan_dir=tmp_path / "plan",
+    )
+
+    assert report["failures"] == [], report
+
+
+def test_a_successful_command_that_prints_a_module_error_is_not_reported(
+    workspace, tmp_path,
+):
+    """Even the module signature is not a verdict on a successful run."""
+    report = probe_task_commands(
+        _tasks(
+            workspace,
+            """python3 -c 'print("ModuleNotFoundError: No module named requests")'""",
+        ),
+        plan_dir=tmp_path / "plan",
+    )
+
+    assert report["failures"] == [], report
+
+
+def test_a_successful_command_that_prints_a_shell_complaint_is_not_reported(
+    workspace, tmp_path,
+):
+    """Even the shell's "command not found" is not a verdict on a success."""
+    report = probe_task_commands(
+        _tasks(workspace, "echo 'bash: foo: command not found'"),
+        plan_dir=tmp_path / "plan",
+    )
+
+    assert report["failures"] == [], report
+
+
+def test_a_data_file_the_plan_has_not_produced_is_not_reported(
+    workspace, tmp_path,
+):
+    """A missing data file is the plan's future, not a missing binary.
+
+    ``cat data/missing.csv`` fails because the artifact is not built
+    yet.  Reporting that as a missing *executable* refuses a plan for
+    the file it is about to produce.
+    """
+    report = probe_task_commands(
+        _tasks(workspace, "cat data/missing.csv"),
+        plan_dir=tmp_path / "plan",
+    )
+
+    assert report["failures"] == [], report
+
+
+def test_an_output_file_the_plan_has_not_produced_is_not_reported(
+    workspace, tmp_path,
+):
+    """The same holds for an artifact of the plan's own output."""
+    report = probe_task_commands(
+        _tasks(workspace, "cat out/report.json"),
+        plan_dir=tmp_path / "plan",
+    )
+
+    assert report["failures"] == [], report
+
+
+def test_a_script_the_plan_has_not_written_is_not_reported(workspace, tmp_path):
+    """A script the shell is handed is the plan's future too.
+
+    ``bash scripts/run`` names a file for *bash* to run; the shell was
+    asked to run bash, and bash is there.  The file is the plan's.
+    """
+    report = probe_task_commands(
+        _tasks(workspace, "bash scripts/run"),
+        plan_dir=tmp_path / "plan",
+    )
+
+    assert report["failures"] == [], report
+
+
+def test_a_binary_in_command_position_is_still_reported(workspace, tmp_path):
+    """The rule above must not swallow the binary that is really missing.
+
+    A path the shell was asked to *execute* — and that no data or
+    script extension excuses — is the environment's: the program is
+    not installed.
+    """
+    report = probe_task_commands(
+        _tasks(workspace, "/opt/pdt_missing_tool_xyz --flag"),
+        plan_dir=tmp_path / "plan",
+    )
+
+    assert len(report["failures"]) == 1, report
+    failure = report["failures"][0]
+    # The shell's spelling differs: dash says "not found", bash says
+    # "No such file or directory".  What matters is that the missing
+    # binary is still reported and still named.
+    assert failure["matched_signature"] in {
+        "executable_not_found", "command_not_found",
+    }, failure
+    assert "/opt/pdt_missing_tool_xyz" in failure["detail"], failure
+
+
+def test_an_assertion_that_mentions_a_signature_is_not_reported(
+    workspace, tmp_path, monkeypatch,
+):
+    """A failing test that *quotes* an environment error is not one.
+
+    This is the unimplemented feature: the test asserts that the
+    feature answers with "Permission denied", the feature is not
+    written yet, the assertion fails — and the failure text carries the
+    very words the environment's errors use.  Reading that as an
+    environment defect would refuse every plan whose task is an
+    error path.
+    """
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    monkeypatch.delenv("PYTEST_PLUGINS", raising=False)
+    (workspace / "test_auth.py").write_text(
+        "def test_forbidden():\n"
+        '    assert False, "expected Permission denied"\n',
+        encoding="utf-8",
+    )
+
+    report = probe_task_commands(
+        _tasks(workspace, f"{sys.executable} -m pytest -q test_auth.py"),
+        plan_dir=tmp_path / "plan",
+    )
+
+    assert report["failures"] == [], report
+
+
+def test_a_real_permission_error_is_still_reported(workspace, tmp_path):
+    """The anchored shape must not lose the genuine article.
+
+    A file that is there and cannot be run is the environment's: the
+    operating system's own complaint, on a shell's line.
+    """
+    script = workspace / "not_executable.sh"
+    script.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+    script.chmod(0o644)
+
+    report = probe_task_commands(
+        _tasks(workspace, "./not_executable.sh"),
+        plan_dir=tmp_path / "plan",
+    )
+
+    assert len(report["failures"]) == 1, report
+    failure = report["failures"][0]
+    assert failure["matched_signature"] == "not_executable", failure
+    assert "Permission denied" in failure["detail"], failure
+
+
+def test_a_missing_module_inside_a_test_is_still_reported(
+    workspace, tmp_path, monkeypatch,
+):
+    """A test that cannot even import is the environment's after all.
+
+    The interpreter wrote the line itself, so the signature stands —
+    the plan's test needs a package the environment does not carry.
+    """
+    monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
+    monkeypatch.delenv("PYTEST_PLUGINS", raising=False)
+    (workspace / "test_broken.py").write_text(
+        "def test_missing_module():\n"
+        "    import definitely_no_such_module_xyz\n",
+        encoding="utf-8",
+    )
+
+    report = probe_task_commands(
+        _tasks(workspace, f"{sys.executable} -m pytest -q test_broken.py"),
+        plan_dir=tmp_path / "plan",
+    )
+
+    assert len(report["failures"]) == 1, report
+    failure = report["failures"][0]
+    assert failure["matched_signature"] == "module_not_found", failure
+    assert "definitely_no_such_module_xyz" in failure["detail"], failure
+
+
+# ---------------------------------------------------------------------------
+# The guard that promises a directory
+# ---------------------------------------------------------------------------
+
+
+def test_a_directory_guard_is_relaxed(workspace, tmp_path):
+    """``test -d`` is relaxed like the other guards.
+
+    The module's own docstring promises ``test -s/-f/-e/-d``; the
+    guard pattern allowed only the first three, so a defect behind a
+    directory guard was never seen.
+    """
+    report = probe_task_commands(
+        _tasks(
+            workspace,
+            'test -d out/dir && '
+            'python3 -c "import definitely_no_such_module_xyz"',
+        ),
+        plan_dir=tmp_path / "plan",
+    )
+
+    assert len(report["failures"]) == 1, report
+    failure = report["failures"][0]
+    assert failure["matched_signature"] == "module_not_found", failure
+
+
+# ---------------------------------------------------------------------------
+# The report on the success path
+# ---------------------------------------------------------------------------
+
+
+def test_the_success_path_reports_the_probe_at_warning_level(
+    workspace, plan_dir, monkeypatch,
+):
+    """What the probe did is said at warning level, not at info.
+
+    When the probe refuses a list, the paths its commands created
+    travel in the payload.  When it refuses nothing, they travel in the
+    log — and a log line nobody reads as a warning is not a warning,
+    so the level is what makes the report visible.
+    """
+    calls = []
+
+    class _Recorder:
+        def __getattr__(self, level):
+            def _record(event, message, **kwargs):
+                calls.append((level, event, kwargs))
+            return _record
+
+    monkeypatch.setattr(
+        tasks_generator, "get_logger", lambda plan_id=None: _Recorder()
+    )
+
+    response = {
+        "requirement": "probe requirement",
+        "tasks": [
+            {
+                "id": "T-1",
+                "title": "probe task",
+                "description": "probe",
+                "status": "pending",
+                "project_dir": str(workspace),
+                "files_to_modify": ["core/widget.py"],
+                "test_command": "echo T-1",
+            }
+        ],
+    }
+    gen = TasksGenerator(coding_tool=_StubCodingTool(response), plan_dir=plan_dir)
+
+    result = gen.generate()
+
+    assert result["tasks"][0]["id"] == "T-1"
+    levels = {
+        level for level, event, _kwargs in calls
+        if event == "tasks_command_probe"
+    }
+    assert levels == {"warning"}, calls
+    kwargs = next(
+        kwargs for _level, event, kwargs in calls
+        if event == "tasks_command_probe"
+    )
+    assert "side_effects" in kwargs.get("data", {}), kwargs
