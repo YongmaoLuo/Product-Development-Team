@@ -3111,6 +3111,29 @@ def allocate_free_port() -> Optional[int]:
     return port
 
 
+def _port_literal_pattern(port: int) -> str:
+    """The shape of a port written as a standalone number.
+
+    Whole-number matching only (``(?<!\\d)3000(?!\\d)``), so ``8080`` is
+    never matched inside ``180801`` or ``80801``.  One definition, so
+    that the rewrite and the question "does this text spell the port?"
+    cannot drift apart.
+    """
+    return rf"(?<!\d){int(port)}(?!\d)"
+
+
+def _carries_the_port_literal(text: Any, port: int) -> bool:
+    """Whether *text* spells *port* as a standalone number.
+
+    The question the rewrite answers for itself: a text that does not
+    spell the port is unchanged by the rewrite, so a command that does
+    not spell it cannot be moved to another port.
+    """
+    if not isinstance(text, str) or not text:
+        return False
+    return re.search(_port_literal_pattern(port), text) is not None
+
+
 def rewrite_port(text: Any, old_port: int, new_port: int) -> Any:
     """Replace every standalone ``old_port`` literal in ``text``.
 
@@ -3121,7 +3144,7 @@ def rewrite_port(text: Any, old_port: int, new_port: int) -> Any:
     if not isinstance(text, str) or not text:
         return text
     return re.sub(
-        rf"(?<!\d){int(old_port)}(?!\d)", str(int(new_port)), text,
+        _port_literal_pattern(old_port), str(int(new_port)), text,
     )
 
 
@@ -3145,6 +3168,71 @@ def render_declaration(
         ready_timeout_seconds=decl.ready_timeout_seconds,
         log_path=decl.log_path,
         reap_on_exit=decl.reap_on_exit,
+    )
+
+
+def relocation_moves_the_command(decl: ServiceDeclaration, port: int) -> bool:
+    """Whether moving *decl* to *port* actually changes the command that runs.
+
+    The rewrite is **literal** (:func:`rewrite_port`): it replaces the
+    declared port where the command spells it.  A command that does not
+    spell the port is unchanged by the rewrite, and the copy that starts
+    binds the **declared** port again -- which is held, so it dies with
+    EADDRINUSE within seconds.
+
+    That is the 2026-12-30 incident: the declaration said ``npm run dev``,
+    the port lived in the npm
+    script (``next dev -p 3000``), and so three relocations in a row
+    started a copy that could only ever bind the declared port.  The
+    question this function answers is the one the relocation has to ask
+    **before** it spawns anything.
+
+    ``True`` means the command that will run is a different one, so a
+    copy of it can bind the new port.
+    """
+    return render_declaration(decl, port).start_cmd != decl.start_cmd
+
+
+def _relocation_impossible_detail(
+    decl: ServiceDeclaration, foreign_cmdline: str,
+) -> str:
+    """Why a relocation cannot happen, and what would make it possible."""
+    return (
+        f"port {decl.port} is held by a process that does not look like "
+        f"service {decl.name!r} ({foreign_cmdline}), and relocating is not "
+        f"possible: the declared start command carries no port literal, so "
+        f"moving the port cannot change the command that runs -- "
+        f"{decl.start_cmd!r} would still bind port {decl.port} and die with "
+        f"EADDRINUSE. Give the declaration a port literal (for example "
+        f"`npx next dev -p {decl.port}`) so that a relocation can move the "
+        f"service."
+    )
+
+
+def _warn_about_a_missing_port_literal(decl: ServiceDeclaration) -> None:
+    """Say that a declaration cannot be relocated -- without blocking it.
+
+    A declaration whose command does not spell its port (``npm run dev``,
+    with the port living in the npm script) is perfectly serviceable: it
+    comes up on the port it was asked for.  It is only the **relocation**
+    that cannot move it, and relocation is the fallback for a port
+    somebody else holds.
+
+    So this is a warning and not an error: the round goes on, and the
+    round that does hit a held port is told why the relocation could not
+    work (see :func:`_relocation_impossible_detail`).
+    """
+    if _carries_the_port_literal(decl.start_cmd, decl.port):
+        # The command spells the port, so it can be moved.  Nothing to say.
+        return
+    _warn_once(
+        f"no-port-literal:{decl.name}",
+        "[service_manager] service %r declares port %s but its start "
+        "command %r carries no port literal: if the declared port is held "
+        "by somebody else, this service cannot be relocated (a copy would "
+        "bind the declared port again). Give the command a port literal "
+        "(for example `npx next dev -p %s`).",
+        decl.name, decl.port, decl.start_cmd, decl.port,
     )
 
 
@@ -4049,6 +4137,10 @@ def _relocate_service(
     """
     last_detail = ""
     candidates: List[int] = []
+    #: Set when the relocation is **impossible** -- not "it failed", but
+    #: "it cannot work": the rewrite leaves the command alone, so every
+    #: attempt would start a copy that binds the declared port again.
+    blocked = ""
     for attempt in range(1, _RELOCATION_ATTEMPTS + 1):
         port = allocate_free_port()
         if port is None or port == decl.port:
@@ -4056,6 +4148,23 @@ def _relocate_service(
             continue
 
         relocated = render_declaration(decl, port)
+        if not relocation_moves_the_command(decl, port):
+            # 2026-12-30: the rewrite
+            # changed nothing, so the copy that would start is the copy
+            # that binds the **declared** port -- which is held.  Three
+            # attempts of that are three processes that die with
+            # EADDRINUSE, and the error says nothing about the real
+            # cause.  So nothing is spawned at all, and the reason says
+            # what to change.
+            blocked = _relocation_impossible_detail(decl, foreign_cmdline)
+            logger.warning(
+                "[service_manager] cannot relocate service %r off port %s: "
+                "its start command carries no port literal (%r); a "
+                "relocation would start a copy that binds the declared "
+                "port again",
+                decl.name, decl.port, decl.start_cmd,
+            )
+            break
         # The round that is starting services right now (2026-10-25,
         # repair-r1-25).  The new port stands in for the declared one,
         # so the context says which port the address came from.
@@ -4116,12 +4225,18 @@ def _relocate_service(
     )
     failed.origin = "failed"
     tried = ", ".join(str(p) for p in candidates) or "none"
-    failed.detail = (
-        f"port {decl.port} is held by a process that does not look like "
-        f"service {decl.name!r} ({foreign_cmdline}), and relocating failed "
-        f"after {_RELOCATION_ATTEMPTS} attempt(s) on port(s) {tried}: "
-        f"{last_detail}"
-    )
+    if blocked:
+        # The relocation was not merely unsuccessful -- it could not work.
+        # The ports it would have tried are named as they are: none of
+        # them, because nothing was started on any of them.
+        failed.detail = blocked
+    else:
+        failed.detail = (
+            f"port {decl.port} is held by a process that does not look like "
+            f"service {decl.name!r} ({foreign_cmdline}), and relocating failed "
+            f"after {_RELOCATION_ATTEMPTS} attempt(s) on port(s) {tried}: "
+            f"{last_detail}"
+        )
     # 2026-10-25 (repair-r1-29): the failure is **explicit**.  The port
     # this runtime names is the declared one, and the declared one is
     # somebody else's — so it is not an address, and no downstream may
@@ -6128,6 +6243,305 @@ def _holder_evidence(
 
 
 # ---------------------------------------------------------------------------
+# This round's own instance, under a name the declaration does not spell
+# (2026-12-30)
+# ---------------------------------------------------------------------------
+#
+# The 2026-12-30 incident.  The
+# round started ``npm run dev`` on port 3000; Next renamed the process it
+# runs to ``next-server``, so the command-line match could not see it, and
+# the holder of the declared port was a **stranger** as far as every
+# identity rule was concerned.  The round therefore relocated -- three
+# times, against a command that could not move -- while the port it was
+# trying to free was held by the copy it had started itself.
+#
+# The ledger already knows the answer: it recorded the pid and the process
+# group of the process this round started.  A process that is a **member of
+# that group** is a descendant of ours, whatever it calls itself.  That is
+# the same proof the reaper uses for a port holder (rule 5), and it is
+# positive: it does not rely on the command line at all.
+#
+# What this section does **not** do is relax the safety rules.  A holder
+# that cannot be placed in this plan's ledger stays a stranger: it is
+# neither signalled nor adopted, and the round gets out of its way.
+
+
+def _process_descends_from(pid: int, ancestor: int) -> bool:
+    """Whether *pid* is a descendant of *ancestor*.
+
+    The process **group** is the usual proof that a holder is ours (a
+    child inherits the group its parent created).  It is not the only
+    one: a tool that makes itself a group leader of its own breaks the
+    group chain, and then the parent chain is what is left.
+
+    The table is read once and the walk is bounded, so a cycle in the
+    process table cannot spin here.  ``False`` when the table cannot be
+    read: an unknown tree is not a proof of anything.
+    """
+    if pid <= 1 or ancestor <= 1 or pid == ancestor:
+        return False
+    table = _process_groups_table()
+    if not table:
+        return False
+    seen: Set[int] = set()
+    current = pid
+    for _ in range(16):
+        if current in seen:
+            return False
+        seen.add(current)
+        entry = table.get(current)
+        if entry is None:
+            return False
+        parent = int(entry[0])
+        if parent <= 1:
+            return False
+        if parent == ancestor:
+            return True
+        current = parent
+    return False
+
+
+def _own_holder_evidence(
+    decl: ServiceDeclaration,
+    project_dir: Path,
+    probe: PortProbe,
+    *,
+    plan_dir: Optional[Path],
+    plan_id: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Evidence that the holder of the declared port is **this round's own**
+    instance — even when its command line does not say so.
+
+    ``None`` means the holder is not this round's own instance, and the
+    caller treats it as the stranger it always was.
+
+    Four things have to line up, and each of them is a fact somebody else
+    wrote down:
+
+    * the **plan's own ledger** names a service of this declaration, with
+      the pid and the process group the round recorded when it started it;
+    * the holder on the port is that pid, a member of that group, or a
+      descendant of that pid (:func:`_process_descends_from`) — a
+      ``next-server`` is the second of those;
+    * the **round** that recorded it is the round that is starting
+      services right now (:func:`current_service_owner`), so this is
+      *our* instance and not another round's service in use;
+    * the process is still the process we started — the recorded start
+      time agrees with the live one, so a recycled pid is never mistaken
+      for our own.
+
+    Never raises: a book that cannot be read costs the records it holds,
+    not the caller's round.
+    """
+    if plan_dir is None:
+        # Without the plan's own books there is nothing of ours to find.
+        return None
+    plan_dir = Path(plan_dir)
+    current = current_service_owner(plan_dir)
+    if not current:
+        # No round owns this plan right now, so no instance of ours can be
+        # "this round's own".
+        return None
+
+    ledger = read_ledger(plan_dir)
+    entries = ledger.get("services") if isinstance(ledger, dict) else None
+    if not isinstance(entries, list):
+        return None
+    ledger_plan_id = str(ledger.get("plan_id") or plan_dir.name)
+    if plan_id and ledger_plan_id and ledger_plan_id != plan_id:
+        # Another plan's ledger cannot speak for this plan.
+        return None
+    live_pids = {int(p) for p in (probe.pids or []) if isinstance(p, int)}
+    if not live_pids:
+        return None
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "")
+        declared = _own_int(entry.get("declared_port"))
+        if declared is None:
+            declared = _own_int(entry.get("port"))
+        if name != decl.name and declared != decl.port:
+            # Not about this service.
+            continue
+        if str(entry.get("owner_token") or "") != current:
+            # Another round's instance.  It is that round's to use, and
+            # this round gets out of its way.
+            continue
+        recorded_pid = _own_int(entry.get("pid"))
+        recorded_pgid = _own_int(entry.get("pgid"))
+        if not recorded_pid and not recorded_pgid:
+            continue
+
+        # The anchor: the process the round recorded must still be the
+        # process it started.  A recycled pid is somebody else's, and the
+        # group it led is not ours either.
+        #
+        # The anchor belongs to the process the round **spawned** — the
+        # one that leads the group — and not to the holder, which may be
+        # a child that started seconds later.  So the comparison is made
+        # against the recorded pid, and the holder's identity comes from
+        # the group it is in.
+        recorded_epoch = entry.get("start_epoch")
+        try:
+            recorded_epoch = (
+                float(recorded_epoch)
+                if not isinstance(recorded_epoch, bool)
+                and isinstance(recorded_epoch, (int, float))
+                else None
+            )
+        except (TypeError, ValueError):
+            recorded_epoch = None
+        anchor: Optional[float] = recorded_epoch
+        if recorded_pid:
+            leader_epoch = _own_live_epoch(recorded_pid)
+            if leader_epoch is None:
+                # The process the round started is gone; what is left of
+                # its group is not something this round may claim.
+                continue
+            if (
+                recorded_epoch is not None
+                and abs(leader_epoch - recorded_epoch) > CREATE_TIME_TOLERANCE
+            ):
+                # The number was recycled: whoever holds the port now is
+                # somebody else.
+                continue
+            anchor = leader_epoch
+            if (
+                recorded_pgid
+                and _process_group_of(recorded_pid) != recorded_pgid
+            ):
+                # The pid no longer leads the group the round recorded.
+                continue
+
+        holder: Optional[int] = None
+        for pid in sorted(live_pids):
+            if recorded_pid and pid == recorded_pid:
+                holder = pid
+                break
+            if recorded_pgid and _process_group_of(pid) == recorded_pgid:
+                holder = pid
+                break
+            if recorded_pid and _process_descends_from(pid, recorded_pid):
+                holder = pid
+                break
+        if holder is None:
+            continue
+
+        evidence = {
+            "source": "own-round",
+            "plan_dir": str(plan_dir),
+            "plan_id": ledger_plan_id,
+            "project_dir": str(ledger.get("project_dir") or ""),
+            # The pid the round recorded is the one that **leads** the
+            # group; the stop path signals the group through it and the
+            # individual pids through the group they are in.
+            "pid": recorded_pid or holder,
+            "pgid": recorded_pgid,
+            "holder_pid": holder,
+            "start_epoch": anchor,
+            "cwd": str(entry.get("cwd") or ""),
+            "start_cmd": str(entry.get("start_cmd") or ""),
+            "owner_token": current,
+        }
+        if not _evidence_is_our_workspace(evidence, project_dir):
+            # Another workspace's process: a positive "not ours".
+            continue
+        return evidence
+    return None
+
+
+def _own_holder_is_serving(
+    decl: ServiceDeclaration, probe: PortProbe,
+) -> bool:
+    """Whether the holder of the declared port is serving our service.
+
+    The question the ownership rules need before they take a port back:
+    an instance of ours that is **serving** is in use, and an instance of
+    ours that is **not serving** is a broken copy of our own service.
+
+    A declaration with a **health URL** is asked directly.  The health URL
+    is the readiness question this module asks everywhere else, and a 500
+    is exactly what the 2026-12-30 incident answered.
+
+    A declaration **without** a health URL has no such question: the
+    module's readiness test for it is a TCP accept, and the port is
+    listening by definition here — so the answer would always be "yes",
+    and a broken instance of ours would never be noticed.  The question
+    falls back to the one the identity gate has already answered: does
+    the holder run **our program**?  A holder that does is our service,
+    serving or not; a holder that does not (a ``next-server``, whose
+    title Next rewrote) is not the service we asked for.
+    """
+    if decl.health_url:
+        return _service_is_answering(decl)
+    return _probe_runs_our_program(decl, decl.port, probe)
+
+
+def _replace_own_instance(
+    decl: ServiceDeclaration,
+    project_dir: Path,
+    evidence: Dict[str, Any],
+    *,
+    plan_dir: Optional[Path] = None,
+    round_token: str = "",
+) -> ServiceRuntime:
+    """Stop **our own** instance and start a fresh one on the declared port.
+
+    The instance is ours — the ledger says so, and the group says so — and
+    it is not serving.  So it is ours to stop, and the declared port comes
+    back to this round: the effective declarations the VPs read stay
+    valid, and the round does not move to a port the plan never named.
+
+    The stop goes through :func:`stop_service`, which is the sanctioned
+    path: it signals the group the round led (the whole ``npm run dev``
+    chain), writes the request down first, and escalates only if the
+    service does not go.
+    """
+    runtime = ServiceRuntime(
+        name=decl.name, port=decl.port, start_cmd=decl.start_cmd,
+        cwd=decl.cwd, reap_on_exit=decl.reap_on_exit,
+    )
+    runtime.pid = _own_int(evidence.get("pid"))
+    runtime.pgid = _own_int(evidence.get("pgid"))
+    try:
+        runtime.start_epoch = (
+            float(evidence["start_epoch"])
+            if evidence.get("start_epoch") is not None else None
+        )
+    except (TypeError, ValueError):
+        runtime.start_epoch = None
+    holder = _own_int(evidence.get("holder_pid"))
+    reason = (
+        f"the listener on port {decl.port} is this round's own instance of "
+        f"service {decl.name!r} (pid {holder}, recorded group "
+        f"{runtime.pgid}) and it is not serving; it is replaced so the "
+        f"round's copy takes the DECLARED port"
+    )
+    stop_info = stop_service(
+        runtime, decl, grace_seconds=10.0,
+        caller="service_manager._ensure_services",
+        reason=reason,
+        round_token=round_token,
+        plan_dir=plan_dir,
+    )
+    if not stop_info.get("port_free"):
+        runtime.origin = "failed"
+        runtime.detail = (
+            f"{reason}; but the port was not released: "
+            f"{stop_info.get('detail')}"
+        )
+        return runtime
+    fresh = start_service(decl, project_dir)
+    fresh.declared_port = decl.port
+    fresh.reclaimed = True
+    fresh.reclaim_reason = reason
+    fresh.detail = f"{reason}; {fresh.detail}"
+    return fresh
+
+
+# ---------------------------------------------------------------------------
 # Finding this plan's own instances (2026-11-13)
 # ---------------------------------------------------------------------------
 #
@@ -7034,6 +7448,11 @@ def _ensure_services(
 
     for name in sorted(declarations):
         decl = declarations[name]
+        # 2026-12-30: a declaration whose command does not spell its port
+        # cannot be relocated.  That is not a reason to refuse the
+        # service -- it comes up on the port it was asked for -- so it is
+        # a warning, and the round goes on.
+        _warn_about_a_missing_port_literal(decl)
         runtime = ServiceRuntime(
             name=name, port=decl.port, start_cmd=decl.start_cmd,
             cwd=decl.cwd, reap_on_exit=decl.reap_on_exit,
@@ -7166,6 +7585,38 @@ def _ensure_services(
                             decl, plan_dir,
                             plan_id=plan_id, candidates=candidates,
                         )
+                    # 2026-12-30: the
+                    # holder may be **this round's own** instance under a
+                    # name the declaration does not spell.  ``npm run dev``
+                    # runs as ``next-server``, the command-line match
+                    # cannot see it, and the round then relocated around a
+                    # process it had started itself -- three times, against
+                    # a command that could not move.
+                    #
+                    # So the ledger is asked about it: the pid and the
+                    # group this round recorded are a positive proof that
+                    # the holder is ours (a member of that group is a
+                    # descendant of ours, whatever it calls itself).  And
+                    # when it is ours **and** it is not serving, it is
+                    # ours to stop: the declared port comes back to this
+                    # round instead of being given away.
+                    #
+                    # A holder that cannot be placed in this plan's ledger
+                    # stays a stranger, and is neither signalled nor
+                    # adopted -- exactly as before.
+                    own = _own_holder_evidence(
+                        decl, project_dir, probe,
+                        plan_dir=plan_dir, plan_id=plan_id,
+                    )
+                    if own is not None and not _own_holder_is_serving(
+                        decl, probe,
+                    ):
+                        runtime = _replace_own_instance(
+                            decl, project_dir, own,
+                            plan_dir=plan_dir, round_token=round_token,
+                        )
+                        result.runtimes[name] = runtime
+                        continue
                     foreign = '; '.join(probe.cmdlines) or 'unknown'
                     runtime = _relocate_service(
                         decl, project_dir, foreign_cmdline=foreign,
