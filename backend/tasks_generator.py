@@ -41,6 +41,7 @@ from repo_fact_check import (
     write_repo_fact_report,
 )
 from self_review import run_doc_self_review, write_self_review_report
+from task_declared_coverage import declared_coverage_gaps
 from execution_logger import get_logger
 from plan_state import MIGRATION_AUDIT_SCHEMA as _MIGRATION_AUDIT_SCHEMA
 from plan_state import migration_audit as _migration_audit
@@ -1309,6 +1310,20 @@ Description 规则：
    **禁止返回 `[]`**——会让 validator abort。
 
 3. **【后处理自动补全】**：你在 description 里提到的相对路径会被自动扫描并 merge 到 `files_to_modify`（见下方 `_backfill_files_to_modify_from_description`）。如果你忘了列具体文件但 description 写了路径，后处理会自动补全。但**不要依赖**这条路径——优先按规则 1/2 显式填。
+
+4. **【测试产物必须声明】`test_commands` 会写出来的文件，必须出现在 `files_to_modify` 里**：
+   - 命令如果会运行产生/重写文件的脚本（render / build / export / 训练 / 转换 /
+     生成报告…），它产出的每一个文件都要列出来（如 `rounds/round36/face_canvas.png`、
+     `reports/summary.json`）。
+   - 命令里直接点名了一个**当前还不存在**的路径（如 `test -s out/report.png`），
+     那个路径就是本任务要产出的东西，同样必须列进 `files_to_modify`。
+   - 产物多、名字列不全时，**直接声明产物所在的目录**（带尾斜杠，如 `rounds/round36/`）：
+     目录声明覆盖整棵子树，不必逐个文件列出。
+   - 本任务新建的测试文件（命令指向的那个还不存在的测试）同样要列。
+   - **为什么是硬约束**：执行器只认声明过的路径 —— 产物没写进 `files_to_modify`，
+     执行期会被判 `undeclared_write`，整轮任务回滚重跑（做完了也白做）。
+     生成期会机械校验这条：命令里点名了磁盘上还没有的路径，而 `files_to_modify`
+     没覆盖它，整轮生成直接失败并把这个缺口报出来。
 
 【硬约束】每个任务的 `files_to_modify` 数量 ≤ 5 个。超过会被后处理 `_enforce_files_to_modify_limit` 自动拆为子任务；**不要在首板自己写 `1-1`、`1-2` 这种 id**。
 
@@ -5363,6 +5378,18 @@ executable, starting it should succeed immediately.
              as HTTP 422 — the operator fixes the cause and re-generates.
              A ``tasks.json`` is never written in a state the executor
              would refuse.
+          5. The declared-coverage gate: every path a task's own
+             ``test_commands`` name that the checkout does not have yet
+             is a path that task is expected to produce, so the task's
+             ``files_to_modify`` has to cover it — by a file claim, or by
+             a directory claim (``dir/``).  A path the command produces
+             and the declaration misses is an ``undeclared_write``
+             waiting for the attempt to finish, and finding that out
+             after the work is done is the expensive way to find it out
+             (see :mod:`task_declared_coverage`).  A gap raises
+             :class:`TasksGenerationError` with
+             ``error_type="declared_coverage_gap"``, which the endpoint
+             surfaces as HTTP 422 as well.
 
         Args:
             tasks_data: The shape returned by :meth:`generate`
@@ -5462,6 +5489,53 @@ executable, starting it should succeed immediately.
                     f"see tasks.json's `failures` field"
                 ),
                 error_payload=payload,
+            )
+
+        # -- the declared-coverage gate -------------------------------
+        # The validator above asks "does every declared path exist?".
+        # This asks the other half: "does the declaration cover what the
+        # task's OWN commands produce?"  A command that names a path the
+        # checkout does not have yet is asking for that path to be
+        # written, and the executor checks every write against the
+        # declaration — so a path the command produces and the
+        # declaration misses is an ``undeclared_write`` waiting for the
+        # attempt to finish (2026-12-30: a task's command re-ran a
+        # pipeline that rewrote three rendered PNGs the declaration
+        # never mentioned, and the task failed after doing the work).
+        #
+        # It runs HERE because this is the one gate both doors run, on
+        # the list that is about to be written, with each task's own
+        # ``project_dir`` resolved — which is what "does this path exist
+        # yet" has to be asked against.
+        gaps = declared_coverage_gaps(
+            declared,
+            project_dir_of=lambda task: (
+                str(task.get("project_dir") or inherited) or None
+            ),
+        )
+        if gaps:
+            raise TasksGenerationError(
+                (
+                    f"tasks_generator: {len(gaps)} path(s) that the tasks' "
+                    f"own test commands expect to produce are not covered "
+                    f"by their files_to_modify; see the error payload"
+                ),
+                error_payload={
+                    "error": (
+                        "A task's test command names a path the checkout "
+                        "does not have yet, so the task is expected to "
+                        "produce it — and files_to_modify has to cover it, "
+                        "or the executor judges the write undeclared and "
+                        "rolls the attempt back."
+                    ),
+                    "error_type": "declared_coverage_gap",
+                    "gaps": [gap.as_dict() for gap in gaps],
+                    "hint": (
+                        "Add the file to the task's files_to_modify, or "
+                        "declare the directory it belongs to with a "
+                        "trailing slash ('dir/')."
+                    ),
+                },
             )
 
         warnings: Dict[str, Any] = {}

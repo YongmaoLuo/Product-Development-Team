@@ -12,6 +12,33 @@ and this project adheres to
 
 ### Added
 
+- **A task list is refused when a task's own test command names a file the
+  declaration does not cover (`backend/task_declared_coverage.py`,
+  `backend/tasks_generator.py`).**
+  A task's `test_command` is a statement about what the task WRITES: a
+  command that runs a render / build / export step rewrites the files it
+  produces, and a command that names a path the checkout does not have yet
+  is asking for that path to exist. The executor checks every write
+  against `files_to_modify` — so a task that declared five files while its
+  command produced eleven was going to be judged `undeclared_write` and
+  rolled back, and the finding came AFTER all the work (2026-12-30: a
+  task's command re-ran a pipeline that rewrote three rendered PNGs into a
+  directory the declaration never mentioned).
+  **The prompt now says what the declaration has to carry** — the
+  artefacts a command produces, or the directory they live in, declared
+  with a trailing slash (`dir/`) — and **the new gate checks it**: every
+  path a task's commands name that is absent from the checkout has to be
+  covered by that task's `files_to_modify`, by the same coverage rule the
+  executor applies (a file claim, or a directory claim that covers the
+  subtree). A gap fails the generation with
+  `error_type="declared_coverage_gap"`, which both doors surface as HTTP
+  422 — the generated lane and the fast lane.
+  The rule is deliberately quiet: a path that is already on disk is an
+  INPUT and is never reported; a token that is not a project-relative
+  path (a flag, a URL, an absolute path, a variable, the program text of a
+  `python -c`) is not a candidate at all; and a glob is judged by the
+  directory it names.
+
 - **The card shows a fold arrow, and the WHOLE card folds
   (`backend/notifications/cards.py`).**
   A collapsed section carried no arrow, so the card looked like a line
