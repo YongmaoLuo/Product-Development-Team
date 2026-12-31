@@ -68,6 +68,24 @@ inside the worktree without any of them changing. It reuses the
 repository layer that column already has an owner for, and adds no
 table and no column of its own.
 
+The worktree is a copy-on-write clone
+------------------------------------
+``git worktree add`` writes every file of the tree again.  A
+verification workspace is a full checkout of a repository that can
+hold hundreds of gigabytes, and those bytes are written once per plan
+for a tree nobody edits by hand.
+
+Where the filesystem supports it — APFS on macOS, reflinks on Linux —
+``git-cow`` makes the same linked worktree by *cloning* the files:
+the blocks are shared with the source until either side writes, so
+the worktree costs almost no disk.  ``git-cow`` is a third-party tool
+(MIT, github.com/roasbeef/git-cow), so it is optional: when it is not
+installed, when it refuses the job, or when the filesystem cannot
+clone, plain ``git worktree add`` does the work and the flow is
+exactly as it was.  What never changes is the *result*: the same
+branch, at the same commit, registered the same way, so the reuse and
+stale-registration logic above cannot tell the two apart.
+
 The baseline has exactly one source
 -----------------------------------
 :func:`resolve_baseline` reads the plan state's ``verification.baseline``
@@ -108,8 +126,10 @@ pinned to agree by
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -129,6 +149,7 @@ from framework.ids import InvalidPlanIdError, validate_plan_id
 __all__ = [
     "BRANCH_PREFIX",
     "BRANCH_SUFFIX",
+    "GIT_COW_BIN_ENV",
     "WORKSPACE_ROOT_ENV",
     "Baseline",
     "BaselineError",
@@ -145,6 +166,39 @@ __all__ = [
     "validate_workspace_path",
     "workspace_root",
 ]
+
+#: This module's logger.
+#:
+#: The module is a leaf that other modules import for their guards
+#: alone, so it logs under its own name and never configures the
+#: root logger.
+logger = logging.getLogger(__name__)
+
+#: Environment variable that names the ``git-cow`` binary.
+#:
+#: ``git-cow`` is a third-party tool and is not necessarily on
+#: ``PATH``; this variable is the way to point at an absolute path.
+#: Read on every call (never cached) so a test that sets it after
+#: import still gets the redirected binary — the same rule
+#: :data:`WORKSPACE_ROOT_ENV` follows.
+GIT_COW_BIN_ENV: str = "PDT_GIT_COW_BIN"
+
+#: The name ``git-cow`` is looked up under when
+#: :data:`GIT_COW_BIN_ENV` says nothing.
+_GIT_COW_BIN_NAME: str = "git-cow"
+
+#: The ``git-cow`` exit statuses that mean "it did not do the job",
+#: as opposed to "the job failed".
+#:
+#: ``3`` is the documented status for ``--require-cow`` on a
+#: filesystem that cannot clone.  ``2`` is its refusal status: the
+#: source checkout has uncommitted changes to tracked files, the
+#: destination is unusable, or ``GIT_DIR`` and its friends are set.
+#: Both happen *before* the worktree is created, so plain
+#: ``git worktree add`` can still do the job — and it has to, because
+#: a refusal is git-cow declining, not the worktree failing.
+_GIT_COW_FALLBACK_EXITS: tuple = (2, 3)
+
 
 #: Environment variable that relocates the verification workspace tree.
 #:
@@ -535,7 +589,7 @@ def ensure_workspace(plan_id: str, baseline: Baseline) -> Workspace:
         entry = _registered_worktree(repo_dir, ws_path)
         if entry is None:
             raise WorkspaceConflictError(
-                f"git worktree add did not register a worktree at {ws_path}"
+                f"creating the worktree at {ws_path} did not register it with git"
             )
         return _reuse(repo_dir, ws_path, branch, base_sha, entry)
 
@@ -966,6 +1020,135 @@ def _drop_stale_worktree(repo_dir: Path, entry: _WorktreeEntry) -> None:
         )
 
 
+def _git_cow_binary() -> Optional[str]:
+    """Return the ``git-cow`` binary to use, or ``None`` when there is none.
+
+    :data:`GIT_COW_BIN_ENV` wins over the name on ``PATH``; it may be
+    an absolute path, which is how a tool installed outside ``PATH``
+    (a Go installation under ``~/go/bin``, say) is used.  ``None``
+    means the tool is not installed, and the caller falls back to
+    plain ``git worktree add`` — the tool is optional, so its absence
+    is not an error.
+    """
+    candidate = os.environ.get(GIT_COW_BIN_ENV) or _GIT_COW_BIN_NAME
+    return shutil.which(candidate)
+
+
+def _run_git_cow(
+    binary: str, repo_dir: Path, args: List[str]
+) -> subprocess.CompletedProcess:
+    """Run ``git-cow`` inside ``repo_dir`` and return the completed process.
+
+    ``shell=False`` with an argv list, for the same reason
+    :func:`_run_git` uses one: the arguments come from the plan state,
+    and a shell would hand them a second grammar to escape into.
+
+    A timeout is *not* a fallback: the clone may be half-made when the
+    process is killed, and a second ``worktree add`` on top of a
+    half-made worktree is worse than a loud failure.
+    """
+    try:
+        return run_bounded(
+            [binary, "-C", str(repo_dir), *args],
+            shell=False,
+            text=True,
+            timeout=_GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise WorkspaceConflictError(
+            f"git-cow {' '.join(args)} timed out after {_GIT_TIMEOUT_SECONDS}s "
+            f"in {repo_dir}"
+        ) from exc
+
+
+def _cow_worktree_args(git_args: List[str]) -> List[str]:
+    """Translate ``git worktree add`` arguments into ``git-cow add`` ones.
+
+    ``git-cow add`` mirrors ``git worktree add``: the same branch flag,
+    the same path, the same commit-ish.  Only the verb and
+    ``--require-cow`` are added, so the two calls ask for exactly the
+    same worktree — the flag makes git-cow *say* that it cannot clone
+    instead of quietly falling back to a byte-by-byte copy, which is
+    what lets the caller tell "no copy-on-write here" apart from "this
+    did not work".
+    """
+    return ["add", "--require-cow", *git_args[2:]]
+
+
+def _git_worktree_add(repo_dir: Path, ws_path: Path, git_args: List[str]) -> None:
+    """Create the worktree with plain ``git worktree add``."""
+    completed = _run_git(repo_dir, git_args)
+    if completed.returncode != 0:
+        raise WorkspaceConflictError(
+            f"git worktree add failed for {ws_path}: {_git_error(completed)}"
+        )
+
+
+def _create_worktree(repo_dir: Path, ws_path: Path, git_args: List[str]) -> None:
+    """Create the worktree, preferring a copy-on-write clone.
+
+    ``git_args`` is the ``git worktree add`` call this would have made.
+    The copy-on-write form asks for the same worktree, so whichever
+    one runs, the result is the same branch at the same commit,
+    registered the same way — :func:`_registered_worktree`,
+    :func:`_reuse` and :func:`_drop_stale_worktree` cannot tell them
+    apart.
+
+    ``git-cow`` is optional, and it may decline:
+
+    * it is not installed — the flow falls back to plain git;
+    * it exits ``3`` — ``--require-cow`` was given and the filesystem
+      cannot clone;
+    * it exits ``2`` — it refused: the source checkout has
+      uncommitted changes to tracked files, the destination is
+      unusable, or ``GIT_DIR`` and its friends are set.
+
+    A refusal happens before the worktree is created, and the one
+    case that can happen afterwards — ``--require-cow`` on a file the
+    filesystem cannot clone — rolls the worktree and the branch it
+    made back out first.  So plain ``git worktree add`` can still do
+    the job: git-cow is declining, not the worktree failing.  Any
+    other failure is a real failure and is raised, with git-cow's own
+    complaint attached.
+    """
+    binary = _git_cow_binary()
+    if binary is None:
+        logger.warning(
+            "git-cow is not installed (looked for %r); creating the "
+            "verification worktree %s with git worktree add",
+            os.environ.get(GIT_COW_BIN_ENV) or _GIT_COW_BIN_NAME,
+            ws_path,
+        )
+        _git_worktree_add(repo_dir, ws_path, git_args)
+        return
+
+    completed = _run_git_cow(binary, repo_dir, _cow_worktree_args(git_args))
+    if completed.returncode == 0:
+        logger.info(
+            "created the verification worktree %s as a copy-on-write clone: %s",
+            ws_path,
+            (completed.stdout or "").strip() or "git-cow reported no detail",
+        )
+        return
+
+    detail = (
+        (completed.stderr or completed.stdout or "").strip()
+        or f"git-cow exited with {completed.returncode}"
+    )
+    if completed.returncode in _GIT_COW_FALLBACK_EXITS:
+        logger.warning(
+            "git-cow could not create the verification worktree %s (%s); "
+            "falling back to git worktree add",
+            ws_path,
+            detail,
+        )
+        _git_worktree_add(repo_dir, ws_path, git_args)
+        return
+    raise WorkspaceConflictError(
+        f"git-cow add failed for {ws_path}: {detail}"
+    )
+
+
 def _materialise(repo_dir: Path, ws_path: Path, branch: str, base_sha: str) -> None:
     """Create the worktree at ``ws_path`` from the baseline commit."""
     ws_path.parent.mkdir(parents=True, exist_ok=True)
@@ -989,11 +1172,7 @@ def _materialise(repo_dir: Path, ws_path: Path, branch: str, base_sha: str) -> N
                 f"reviewed baseline {base_sha}; refusing to reset it"
             )
         args = ["worktree", "add", str(ws_path), branch]
-    completed = _run_git(repo_dir, args)
-    if completed.returncode != 0:
-        raise WorkspaceConflictError(
-            f"git worktree add failed for {ws_path}: {_git_error(completed)}"
-        )
+    _create_worktree(repo_dir, ws_path, args)
 
 
 def _base_workspace_root() -> Path:

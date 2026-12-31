@@ -23,6 +23,11 @@ so each one is driven against real ``git`` instead of a mock:
      from the baseline commit is a conflict, refused explicitly — never
      silently reset, because a reset would destroy the fixes a previous
      round committed.
+  5. **The worktree may be a copy-on-write clone.**  ``git-cow`` can
+     write the same worktree by cloning its files, which shares the
+     blocks with the source.  It is optional, so when it is missing or
+     declines, plain git does the work — and either way the result is
+     the same branch at the same commit, registered the same way.
 
 The repository is built by the fixtures here: a local git repository with
 two commits and a ``refs/pull/7/head`` pointing at the second one.  No
@@ -32,6 +37,7 @@ redirected into ``tmp_path`` for every test.
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import subprocess
@@ -46,6 +52,7 @@ if str(_BACKEND_DIR) not in sys.path:
 
 from verification_plan_doc import PLAN_DOC_FILENAME
 from verification_workspace import (
+    GIT_COW_BIN_ENV,
     WORKSPACE_ROOT_ENV,
     Baseline,
     BaselineError,
@@ -467,6 +474,172 @@ def test_ensure_workspace_recreates_a_deleted_workspace(
         _git(again.path, "rev-parse", "--abbrev-ref", "HEAD")
         == "fix/p1-verification"
     )
+
+
+# ---------------------------------------------------------------------------
+# 5. The worktree may be a copy-on-write clone.
+# ---------------------------------------------------------------------------
+
+
+def _git_cow_binary() -> str | None:
+    """Where ``git-cow`` is on this machine, when it is installed at all.
+
+    The override wins; then ``PATH``; then the Go installation
+    directory under the real home, which is where ``go install`` puts
+    the tool and which is not on ``PATH`` by default.
+    """
+    override = os.environ.get(GIT_COW_BIN_ENV)
+    if override:
+        return override
+    found = shutil.which("git-cow")
+    if found:
+        return found
+    real_home = os.environ.get("PDT_TEST_REAL_HOME")
+    if real_home:
+        candidate = Path(real_home) / "go" / "bin" / "git-cow"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def test_materialise_with_git_cow_creates_the_same_worktree(
+    tmp_path: Path,
+    upstream_repo: Path,
+    workspace_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """The copy-on-write worktree is the worktree git would have made.
+
+    ``git-cow`` writes the files by cloning them, so the worktree
+    shares its blocks with the source until somebody writes.  What
+    must not change is the result: the same branch, at the same
+    commit, clean, and registered the way the reuse path reads it —
+    otherwise the second round of a plan would not find its own
+    worktree.
+
+    The tool is also consulted, and its outcome is logged: a run that
+    quietly skipped it would still produce the right worktree, and
+    would still be a run that paid for a full checkout.
+    """
+    binary = _git_cow_binary()
+    if binary is None:
+        pytest.skip("git-cow is not installed on this machine")
+    monkeypatch.setenv(GIT_COW_BIN_ENV, binary)
+    caplog.set_level(logging.INFO)
+    frozen = _frozen_baseline(upstream_repo)
+    baseline = Baseline(
+        repo_dir=upstream_repo,
+        ref=frozen["ref"],
+        commit_sha=frozen["commit_sha"],
+        pr_number=frozen["pr_number"],
+    )
+
+    workspace = ensure_workspace("p1", baseline)
+
+    assert workspace.path == (workspace_root / "p1").resolve()
+    assert _git(workspace.path, "rev-parse", "HEAD") == frozen["commit_sha"]
+    assert (
+        _git(workspace.path, "rev-parse", "--abbrev-ref", "HEAD")
+        == "fix/p1-verification"
+    )
+    # A clone that does not match its commit would be verified as if it did.
+    assert _git(workspace.path, "status", "--porcelain") == ""
+    # The registration is what the reuse path reads.
+    assert str(workspace.path) in _worktree_paths(upstream_repo)
+    # git-cow was asked, and the answer was logged.  Which answer it
+    # gave depends on the filesystem: a clone where the filesystem
+    # supports it, a fallback where it does not.
+    consulted = [
+        record
+        for record in caplog.records
+        if "git-cow" in record.getMessage() or "copy-on-write" in record.getMessage()
+    ]
+    assert consulted, "git-cow was never consulted"
+
+
+def test_materialise_falls_back_when_git_cow_cannot_clone(
+    tmp_path: Path,
+    upstream_repo: Path,
+    workspace_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A git-cow that cannot clone leaves plain git to do the work.
+
+    The tool is optional, so its failure must not cost the plan its
+    workspace — and the fallback must land cleanly: one worktree, one
+    branch, no residue from the attempt that gave up.
+    """
+    fake = tmp_path / "git-cow"
+    fake.write_text(
+        "#!/bin/sh\necho 'git-cow: the filesystem cannot clone files' >&2\nexit 3\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv(GIT_COW_BIN_ENV, str(fake))
+    frozen = _frozen_baseline(upstream_repo)
+    baseline = Baseline(
+        repo_dir=upstream_repo,
+        ref=frozen["ref"],
+        commit_sha=frozen["commit_sha"],
+        pr_number=frozen["pr_number"],
+    )
+
+    workspace = ensure_workspace("p1", baseline)
+
+    assert workspace.path.is_dir()
+    assert _git(workspace.path, "rev-parse", "HEAD") == frozen["commit_sha"]
+    assert (
+        _git(workspace.path, "rev-parse", "--abbrev-ref", "HEAD")
+        == "fix/p1-verification"
+    )
+    registered = [
+        path
+        for path in _worktree_paths(upstream_repo)
+        if Path(path).is_relative_to(workspace_root.resolve())
+    ]
+    assert registered == [str(workspace.path)]
+
+
+def test_materialise_falls_back_when_the_source_checkout_is_dirty(
+    tmp_path: Path,
+    upstream_repo: Path,
+    workspace_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A dirty source checkout is a refusal, and plain git does not mind.
+
+    ``git-cow`` clones the *files* of the checkout it is called from,
+    so it refuses a checkout with uncommitted changes to tracked
+    files: only a clean source has files that equal its ``HEAD``.  The
+    repository under verification is the operator's own checkout, so
+    this is the ordinary case, not an exotic one — and refusing it
+    would cost the plan its workspace over a file the operator has not
+    committed yet.
+    """
+    binary = _git_cow_binary()
+    if binary is None:
+        pytest.skip("git-cow is not installed on this machine")
+    monkeypatch.setenv(GIT_COW_BIN_ENV, binary)
+    (upstream_repo / "README.md").write_text("a change nobody committed\n", encoding="utf-8")
+    frozen = _frozen_baseline(upstream_repo)
+    baseline = Baseline(
+        repo_dir=upstream_repo,
+        ref=frozen["ref"],
+        commit_sha=frozen["commit_sha"],
+        pr_number=frozen["pr_number"],
+    )
+
+    workspace = ensure_workspace("p1", baseline)
+
+    assert workspace.path.is_dir()
+    assert _git(workspace.path, "rev-parse", "HEAD") == frozen["commit_sha"]
+    assert (
+        _git(workspace.path, "rev-parse", "--abbrev-ref", "HEAD")
+        == "fix/p1-verification"
+    )
+    # The operator's uncommitted change is not in the workspace.
+    assert _git(workspace.path, "status", "--porcelain") == ""
 
 
 # ---------------------------------------------------------------------------
