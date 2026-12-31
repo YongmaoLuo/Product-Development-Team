@@ -43,6 +43,7 @@ invoked by the skeleton.
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -61,6 +62,7 @@ if str(_BACKEND_DIR) not in sys.path:
 
 from verification_executor import (  # noqa: E402
     ALLOWED_STATUSES,
+    VERDICT_HEAD_SHA_FIELD,
     DEFAULT_STATE_FILENAME,
     PROGRESS_STATE_FILENAME,
     VerdictSchemaError,
@@ -91,6 +93,45 @@ def tmp_plan_dir(tmp_path: Path) -> Path:
     plan_dir = tmp_path / "plan"
     plan_dir.mkdir(parents=True, exist_ok=True)
     return plan_dir
+
+
+def _git(repo: Path, *args: str) -> str:
+    """Run a git command in ``repo`` and return its stdout."""
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _project_dir(plan_dir: Path) -> Path:
+    """The tree this plan verifies — a **real** git repository.
+
+    2026-12-31: a conclusion has to say which tree it was judged on, and
+    the executor has to be able to read the tree as it stands now.  A
+    fixture without a real tree measures the "cannot tell" path (every
+    conclusion is invalid → everything re-runs), not the resume path
+    these tests are about.
+    """
+    repo = plan_dir.parent / "project"
+    if (repo / ".git").exists():
+        return repo
+    (repo / "backend").mkdir(parents=True)
+    (repo / "backend" / "module.py").write_text("scoped\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "verifier@example.com")
+    _git(repo, "config", "user.name", "Verification Executor")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "initial")
+    return repo
+
+
+def _head_sha(plan_dir: Path) -> str:
+    """The tree's HEAD right now."""
+    return _git(_project_dir(plan_dir), "rev-parse", "HEAD")
 
 
 @pytest.fixture
@@ -131,17 +172,26 @@ def _make_executor(
     plan_dir: Path,
     mock_runner: Mock,
     plan_id: str = "20260607-test",
+    project_dir: Optional[Path] = None,
 ) -> VerificationExecutor:
     """Helper to construct a VerificationExecutor with the test fixtures.
 
     Uses positional args for the first three parameters to keep the
-    call sites compact; ``plan_id`` is keyword-only with a default.
+    call sites compact; ``plan_id`` and ``project_dir`` are keyword-only
+    with defaults.
+
+    ``project_dir`` is the tree the plan verifies.  Production always
+    passes one, and the executor stamps every conclusion with that
+    tree's HEAD — so a resume fixture that has no tree at all measures
+    the "cannot tell" path (every conclusion invalid → everything
+    re-runs) instead of the resume path.
     """
     return VerificationExecutor(
         verification_plan=verification_plan,
         plan_id=plan_id,
         plan_dir=plan_dir,
         sub_agent_runner=mock_runner,
+        project_dir=project_dir,
     )
 
 
@@ -975,6 +1025,11 @@ async def test_run_dag_resume_skips_completed_dependency(
                 "definition_fingerprint": definition_fingerprint_for_vp(
                     plan["vps"][0]
                 ),
+                # 2026-12-31: a conclusion also says which tree it was
+                # judged on (production stamps it on every write).  A
+                # cached entry without it cannot be judged at all, so the
+                # scope judgement calls it invalid and re-runs the point.
+                VERDICT_HEAD_SHA_FIELD: _head_sha(tmp_plan_dir),
             },
         },
     }
@@ -988,7 +1043,10 @@ async def test_run_dag_resume_skips_completed_dependency(
         dispatched.append(str(vp["id"]))
         return _passing_verdict(reason=vp["id"])
 
-    executor = _make_executor(plan, tmp_plan_dir, runner, plan_id="dag-resume")
+    executor = _make_executor(
+        plan, tmp_plan_dir, runner, plan_id="dag-resume",
+        project_dir=_project_dir(tmp_plan_dir),
+    )
     await executor.run()
 
     # Only VP-B is dispatched; VP-A is not re-run.
@@ -1130,11 +1188,13 @@ async def test_resume_still_skips_unchanged_passed_vp(
         dispatched.append(str(vp["id"]))
         return _passing_verdict(reason=str(vp["id"]))
 
+    project_dir = _project_dir(tmp_plan_dir)
     first = _make_executor(
         _definition_plan(),
         tmp_plan_dir,
         runner,
         plan_id="fingerprint-same",
+        project_dir=project_dir,
     )
     await first.run()
     assert dispatched == ["VP-001"]
@@ -1145,6 +1205,7 @@ async def test_resume_still_skips_unchanged_passed_vp(
         tmp_plan_dir,
         runner,
         plan_id="fingerprint-same",
+        project_dir=project_dir,
     )
     await second.run()
 
