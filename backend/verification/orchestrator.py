@@ -8022,9 +8022,34 @@ class VerificationOrchestrator:
                 pass
         return written_ids
 
-    def check_cycle_conditions(self, report: dict, round_number: int = 1) -> dict:
+    def check_cycle_conditions(
+        self,
+        report: dict,
+        round_number: int = 1,
+        *,
+        advance_failure_counters: bool = True,
+    ) -> dict:
         """
         Evaluate the verification report and decide the next step.
+
+        ``advance_failure_counters`` says whether this judgement counts as
+        **another round** for the same-cause counter.
+
+        It is ``False`` for a **re-judgement of a round that already
+        happened** — the post-repair callback going back to repair
+        generation re-reads the *previous* round's report to regenerate
+        its repair tasks.  No round ran in between, so the counter must
+        not move: a counter that advanced there would report "this
+        failure repeated for N rounds" for a round that was counted
+        twice, and the same-cause cap would fire (triage, a terminal
+        verdict, ``repair_tasks: []``) on the **first** such
+        re-judgement — before the chain ever got its second repair
+        attempt.
+
+        The flag guards the counter **and** the cap check that reads it,
+        because the cap is read immediately after the counter is written,
+        inside this same method.  Restoring the counter afterwards was
+        too late: the cap had already fired.
 
         Returns a dict with keys:
         - should_continue: bool
@@ -8450,24 +8475,34 @@ class VerificationOrchestrator:
         # one on the round it first failed. The counts of the failures
         # that stopped are kept: the file is a tally of what each
         # failure has cost, not just of what failed last.
-        previous_failed_keys = self._previous_failed_keys
-        counts = dict(self._same_failure_counts)
-        for key in current_failed_keys:
-            name = _decision_key_str(key)
-            if not _is_counted_failure(key):
-                # An infrastructure blip (or an out-of-scope check) is
-                # not evidence that the work is wrong — it must not
-                # move the same-cause counter.
-                continue
-            counts[name] = (
-                self._same_failure_counts.get(name, 0) + 1
-                if key in previous_failed_keys
-                else 1
-            )
-        self._same_failure_counts = counts
-        # The keys of *this* round — the counts above are now the
-        # current round's view of what repeated.
-        self._previous_failed_keys = current_failed_keys
+        #
+        # 2026-12-31: the count only moves for a judgement that **is**
+        # a round.  A re-judgement of a round that already happened (the
+        # post-repair callback going back to repair generation re-reads
+        # the previous round's report) leaves it exactly where it was:
+        # no round ran in between, so counting it again would make the
+        # cap fire on a round that was counted twice — and the cap is
+        # read immediately below, so restoring the counter *after* this
+        # method returns was too late.
+        if advance_failure_counters:
+            previous_failed_keys = self._previous_failed_keys
+            counts = dict(self._same_failure_counts)
+            for key in current_failed_keys:
+                name = _decision_key_str(key)
+                if not _is_counted_failure(key):
+                    # An infrastructure blip (or an out-of-scope check) is
+                    # not evidence that the work is wrong — it must not
+                    # move the same-cause counter.
+                    continue
+                counts[name] = (
+                    self._same_failure_counts.get(name, 0) + 1
+                    if key in previous_failed_keys
+                    else 1
+                )
+            self._same_failure_counts = counts
+            # The keys of *this* round — the counts above are now the
+            # current round's view of what repeated.
+            self._previous_failed_keys = current_failed_keys
 
         # 2026-10-27: the fingerprint of each
         # failure, paired with the previous round's. The count says
@@ -9916,7 +9951,7 @@ class VerificationOrchestrator:
         stays in the repair set — declining is always safe.
         """
         from vp_split import ACTION_SPLIT, VpSplitJudge, VpSplitter
-        from verification_round_scope import instance_of_round
+        from verification_round_scope import current_head_sha, instance_of_round
 
         judge = VpSplitJudge(self.coding_tool, self.plan_dir)
         candidates: List[Dict[str, Any]] = []
@@ -9991,6 +10026,9 @@ class VerificationOrchestrator:
                 # 口径与执行器问「本轮实例」的那一份**同一处**。
                 round_no=round_number,
                 instance=instance_of_round(self.plan_dir, round_number),
+                # 2026-12-31：拆分发生的那棵树。没有它，这条结论「不可判定」
+                # —— 恢复同一轮时它被当作范围失效，父 VP 会被重跑一遍。
+                head_sha=current_head_sha(self.project_dir) or "",
             )
             print(
                 f"[Repair] round {round_number}: split {vp_id} into "

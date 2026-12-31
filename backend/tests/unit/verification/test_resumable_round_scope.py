@@ -46,6 +46,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -67,6 +68,7 @@ from state_machine.repositories.verification_repository import (  # noqa: E402
 )
 from verification_executor import (  # noqa: E402
     REUSED_FROM_ROUND_FIELD,
+    VERDICT_HEAD_SHA_FIELD,
     VerificationExecutor,
     definition_fingerprint_for_vp,
     vps_requiring_dispatch,
@@ -79,8 +81,9 @@ pytestmark = pytest.mark.unit
 #: 计划 id（每个用例一份独立的状态库，所以 id 相同也不会串行）。
 PLAN_ID = "resumable-round-scope"
 
-#: 上一轮那条结论负责的范围（目录前缀）。
-COVERS = ("backend/verification/",)
+#: 上一轮那条结论负责的范围（**具体文件** —— 生产上 ``covers_paths`` 只接受
+#: 文件：目录写法是旧数据，读侧在给了项目根时按 fail closed 判无效）。
+COVERS = ("backend/verification/module.py",)
 
 #: 本轮改到的文件 —— 与 :data:`COVERS` **不相交**。
 DISJOINT_CHANGES = ("backend/server.py",)
@@ -124,6 +127,46 @@ def _plan_dir(tmp_path: Path) -> Path:
     return plan_dir
 
 
+def _git(repo: Path, *args: str) -> str:
+    """在 ``repo`` 里跑一条 git 命令，返回它的标准输出。"""
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _project_dir(plan_dir: Path) -> Path:
+    """这个计划要验的那棵树 —— 一个**真的** git 仓库。
+
+    2026-12-31：判据读的是「这棵树现在长什么样」，夹具里没有真树，量到的
+    就是「答不出来」那条路（结论一律失效 → 一律重跑），而不是本文件要钉的
+    那几条：变更集与范围不相交 → 复用；本轮已有的结论 → 不重跑。
+    """
+    repo = plan_dir.parents[1] / "project"
+    if (repo / ".git").exists():
+        return repo
+    (repo / "backend" / "verification").mkdir(parents=True)
+    (repo / "backend" / "verification" / "module.py").write_text(
+        "scoped\n", encoding="utf-8",
+    )
+    (repo / "backend" / "server.py").write_text("server\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "resumable-scope@example.com")
+    _git(repo, "config", "user.name", "Resumable Round Scope")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "initial")
+    return repo
+
+
+def _head_sha(plan_dir: Path) -> str:
+    """那棵树现在的 HEAD。"""
+    return _git(_project_dir(plan_dir), "rev-parse", "HEAD")
+
+
 async def _runner(vp: Dict[str, Any]) -> Dict[str, Any]:
     """本文件不真跑验证点 —— 这个 runner 只是为了让构造器有东西可包。"""
     return {"status": "PASSED", "reasons": ["ok"], "evidence": {}}
@@ -142,6 +185,7 @@ def _executor(
         sub_agent_runner=_runner,
         verif_repo=repo,
         round_no=round_no,
+        project_dir=_project_dir(plan_dir),
     )
 
 
@@ -156,6 +200,7 @@ def _db(tmp_path: Path, round_n: int) -> Any:
 
 
 def _previous_verdict(
+    tmp_path: Path,
     vp_id: str,
     plan: Dict[str, Any],
     *,
@@ -164,8 +209,13 @@ def _previous_verdict(
 ) -> Dict[str, Any]:
     """上一轮（默认第 1 轮）留下的一条结论。
 
-    带着三样东西：轮次号、它负责的范围（``covers_paths``）、以及产生它的那份
-    **定义指纹** —— 指纹对得上时这一轮才可能跳过它。
+    带着四样东西：轮次号、它负责的范围（``covers_paths``）、产生它的那份
+    **定义指纹**（指纹对得上时这一轮才可能跳过它），以及**判定时那棵树的
+    HEAD**。
+
+    2026-12-31：最后那一项是生产上每条结论都带的东西（``_stamp_head_sha``）。
+    没有它，判据答不出「树变没变」→ 判成失效 → 重跑：夹具少了它，量到的
+    就是那条失效路径，而不是本文件要钉的复用/不重跑。
     """
     vp = next(v for v in plan["vps"] if v["id"] == vp_id)
     return {
@@ -176,6 +226,7 @@ def _previous_verdict(
         "round": round_no,
         "covers_paths": list(vp.get("covers_paths") or []),
         "definition_fingerprint": definition_fingerprint_for_vp(vp),
+        VERDICT_HEAD_SHA_FIELD: _head_sha(_plan_dir(tmp_path)),
     }
 
 
@@ -184,15 +235,23 @@ def _write_scope(
     round_no: int,
     changed: Any = (),
     *,
-    head_sha: str = "sha-of-this-round",
-    prev_head_sha: Optional[str] = "sha-of-previous-round",
+    head_sha: Optional[str] = None,
+    prev_head_sha: Optional[str] = None,
 ) -> None:
-    """记下某一轮的轮次作用域（HEAD / 上一轮 HEAD / 变更集）。"""
+    """记下某一轮的轮次作用域（HEAD / 上一轮 HEAD / 变更集）。
+
+    2026-12-31：默认记的是**真的** HEAD。假 sha 与真 commit 没有共同祖先
+    —— 现场算变更集时会判成「另一条血统」，复用路径根本走不到。
+    """
     record_round_scope(
         plan_dir,
         round_no,
-        head_sha=head_sha,
-        prev_head_sha=prev_head_sha,
+        head_sha=head_sha if head_sha is not None else _head_sha(plan_dir),
+        prev_head_sha=(
+            prev_head_sha
+            if prev_head_sha is not None
+            else _head_sha(plan_dir)
+        ),
         changed=changed,
     )
 
@@ -211,7 +270,7 @@ def test_historical_passed_not_reused_by_default(tmp_path: Path) -> None:
     plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
     conn, repo = _db(tmp_path, 2)
     try:
-        repo.append_verdict(PLAN_ID, _previous_verdict("VP-001", plan))
+        repo.append_verdict(PLAN_ID, _previous_verdict(tmp_path, "VP-001", plan))
         conn.commit()
 
         plan_dir = _plan_dir(tmp_path)
@@ -236,7 +295,7 @@ def test_reuse_when_disjoint(tmp_path: Path) -> None:
     plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
     conn, repo = _db(tmp_path, 2)
     try:
-        repo.append_verdict(PLAN_ID, _previous_verdict("VP-001", plan))
+        repo.append_verdict(PLAN_ID, _previous_verdict(tmp_path, "VP-001", plan))
         conn.commit()
 
         plan_dir = _plan_dir(tmp_path)
@@ -265,7 +324,7 @@ def test_rerun_when_touched(tmp_path: Path) -> None:
     plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
     conn, repo = _db(tmp_path, 2)
     try:
-        repo.append_verdict(PLAN_ID, _previous_verdict("VP-001", plan))
+        repo.append_verdict(PLAN_ID, _previous_verdict(tmp_path, "VP-001", plan))
         conn.commit()
 
         plan_dir = _plan_dir(tmp_path)
@@ -273,7 +332,7 @@ def test_rerun_when_touched(tmp_path: Path) -> None:
         # 执行顺序上紧挨着当前轮的那一个。没有它就**没有**上一轮，本用例
         # 就会因为「没有上一轮」而通过，而不是因为「变更集与范围相交」。
         _write_scope(plan_dir, 1)
-        _write_scope(plan_dir, 2, ("backend/verification/orchestrator.py",))
+        _write_scope(plan_dir, 2, ("backend/verification/module.py",))
         ex = _executor(plan_dir, plan, repo=repo)
 
         assert ex._seed_reused_verdicts(1) == set()
@@ -296,7 +355,7 @@ def test_shared_surface_forces_full_rerun(tmp_path: Path) -> None:
     plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
     conn, repo = _db(tmp_path, 2)
     try:
-        repo.append_verdict(PLAN_ID, _previous_verdict("VP-001", plan))
+        repo.append_verdict(PLAN_ID, _previous_verdict(tmp_path, "VP-001", plan))
         conn.commit()
 
         plan_dir = _plan_dir(tmp_path)
@@ -324,7 +383,7 @@ def test_reused_marker_recorded(tmp_path: Path) -> None:
     plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
     conn, repo = _db(tmp_path, 2)
     try:
-        repo.append_verdict(PLAN_ID, _previous_verdict("VP-001", plan))
+        repo.append_verdict(PLAN_ID, _previous_verdict(tmp_path, "VP-001", plan))
         conn.commit()
 
         plan_dir = _plan_dir(tmp_path)
@@ -356,7 +415,7 @@ def test_reused_verdict_restamped_to_current_round(tmp_path: Path) -> None:
     plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
     conn, repo = _db(tmp_path, 2)
     try:
-        repo.append_verdict(PLAN_ID, _previous_verdict("VP-001", plan))
+        repo.append_verdict(PLAN_ID, _previous_verdict(tmp_path, "VP-001", plan))
         conn.commit()
 
         plan_dir = _plan_dir(tmp_path)
@@ -392,7 +451,7 @@ def test_definition_fingerprint_still_enforced(tmp_path: Path) -> None:
     try:
         # 本轮（round 2）已经跑过一条结论，但它是**改判据之前**挣的。
         repo.append_verdict(
-            PLAN_ID, _previous_verdict("VP-001", plan, round_no=2),
+            PLAN_ID, _previous_verdict(tmp_path, "VP-001", plan, round_no=2),
         )
         conn.commit()
 
@@ -491,7 +550,7 @@ def test_rebuild_dispatch_set_queues_vps_without_a_current_round_conclusion(
     try:
         # VP-001 本轮已经跑过（结论在本轮账本里），VP-002 没有。
         repo.append_verdict(
-            PLAN_ID, _previous_verdict("VP-001", plan, round_no=5),
+            PLAN_ID, _previous_verdict(tmp_path, "VP-001", plan, round_no=5),
         )
         conn.commit()
 
@@ -536,7 +595,7 @@ def test_stale_previous_round_verdict_does_not_suppress_the_deferred_marker(
     conn, repo = _db(tmp_path, 5)
     try:
         repo.append_verdict(
-            PLAN_ID, _previous_verdict("VP-001", plan, round_no=4),
+            PLAN_ID, _previous_verdict(tmp_path, "VP-001", plan, round_no=4),
         )
         conn.commit()
 
@@ -565,7 +624,7 @@ def test_current_round_conclusion_still_blocks_the_deferred_marker(
     conn, repo = _db(tmp_path, 5)
     try:
         repo.append_verdict(
-            PLAN_ID, _previous_verdict("VP-001", plan, round_no=5),
+            PLAN_ID, _previous_verdict(tmp_path, "VP-001", plan, round_no=5),
         )
         conn.commit()
 
@@ -600,7 +659,7 @@ async def test_round_end_marks_a_gate_deferred_vp_with_a_current_round_verdict(
     try:
         # 上一轮（第 4 轮）VP-002 PASSED —— 正是 2026-11-08 的现场。
         repo.append_verdict(
-            PLAN_ID, _previous_verdict("VP-002", plan, round_no=4),
+            PLAN_ID, _previous_verdict(tmp_path, "VP-002", plan, round_no=4),
         )
         conn.commit()
 
@@ -653,7 +712,7 @@ def test_a_previous_rounds_conclusion_survives_this_rounds_deferral(
     conn, repo = _db(tmp_path, 5)
     try:
         repo.append_verdict(
-            PLAN_ID, _previous_verdict("VP-001", plan, round_no=4),
+            PLAN_ID, _previous_verdict(tmp_path, "VP-001", plan, round_no=4),
         )
         conn.commit()
 
@@ -686,7 +745,7 @@ def test_collect_verdicts_reports_this_rounds_deferral(
     conn, repo = _db(tmp_path, 5)
     try:
         repo.append_verdict(
-            PLAN_ID, _previous_verdict("VP-001", plan, round_no=4),
+            PLAN_ID, _previous_verdict(tmp_path, "VP-001", plan, round_no=4),
         )
         conn.commit()
 

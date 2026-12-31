@@ -302,6 +302,57 @@
   `_verification_is_running` 留着这条规则，并且只留给自己。调度页给卡片分组的规则
   没有变：结束的轮次仍然要操作员处理，卡片仍然这么说。
 
+- **本轮已经得出的结论，在树被换掉之后不再算数 —— 修好了真的会被验一遍
+  （`backend/verification_executor.py`、`backend/verification_round_scope.py`）。**
+  2026-12-30 现场：一个计划修了 `backend/verification_checkpoint.py` ——
+  那正是 VP-015、VP-025、VP-077 负责的文件 —— 而那一轮**原样复用了旧的
+  FAILED**（`reuse_preflight_judged`：`already_concluded=132` /
+  `dispatched=0`）。那三条一次都没再跑，于是这次修复从头到尾没被验过。
+  **为什么会这样。**「本轮已经答过它」此前只由两件事回答：这条结论在不在
+  本轮的实例桶里、它的定义指纹还对不对得上。两件都说不出**树有没有换** ——
+  于是一条关于旧树的结论一直冒充本轮的答案。
+  **修法。** 每条结论现在都带着**它判的时候那棵树的 HEAD**（`head_sha`）
+  与**它的证据引用到的文件**（`touched_paths`）：写侧盖戳
+  （`record_verdict` / `_record_result`），并随结论一起落库。
+  一条结论负责的范围 = 它声明的 `covers_paths` **∪** 它的证据里引用到的
+  仓库文件 —— 读侧从自由文本里提取像路径的片段，再按树里的**真实存在性**
+  裁决（`verification_round_scope.evidence_paths`）。
+  当「它那棵树」到「现在这棵树」之间的变更集碰上了这个范围，那条结论就
+  **失效**了。失效的结论不是「本轮已经答过」：它会重跑，预判用新的理由词
+  `scope_invalidated` 把这件事说出来。回答「本轮答过它了吗」的四张嘴
+  （`_current_round_entries`、`_current_round_conclusions`、
+  `_dispatch_skip_ids`、`_reuse_decision`）共用**同一份**判断，所以预判的
+  派发集与真的派发集仍然是同一个集合。
+  **还在范围内的结论继续算数，哪怕它是 FAILED**：那批修复没碰它负责的代码，
+  再跑一遍买不到任何新信息。**「答不出来」不是「什么都没变」**：读不到
+  HEAD、读不到变更集、结论没有 `head_sha`（旧数据），一律算**失效** ——
+  重跑是安全的那一侧。
+
+- **一批修复若根本没改到失败验证点负责的那一片，就不再白烧一整轮验证
+  （`backend/verification_loop.py`）。**
+  此前即使这批修复一个文件都没碰到失败验证点负责的范围，循环照常跑下一轮
+  验证 —— 于是那一轮又量出**同样的**失败，代价是全额的一轮。
+  **判据。** 「上一次验证那一轮的 HEAD」到「现在这棵树」之间的变更集，与
+  上一份报告里每一条 FAILED 验证点的范围（声明的 `covers_paths` ∪ 报告条目
+  里引用到的文件）比一比。两者不相交时**不启动验证轮**：记一条告警
+  （一行 `logger.error` + 一条 `repair_misses_failed_vps` 轮次事件），然后
+  **回到「生成修复任务」的流程** —— 用的是**现有的**入口
+  （`VerificationOrchestrator.check_cycle_conditions`）：它为同一批失败点
+  重新生成任务，而这一次生成器看得见上一批修复做了什么。
+  **连着两次打偏就交给人。** 连续计数挂在计划的 `executor_state` 上，
+  于是它跨轮次边界、跨重启都还在。第二次打偏时循环发问
+  （`hitl.service.create_decision` —— `plan_decisions` 的唯一写入口）并停下，
+  停止理由是 `repair_misses_failed_vps`；它不再自己生成第三批。变更集算不
+  出来时按「没有新消息」处理 —— 照常验证，因为「答不出来」不是「什么都没
+  变」。
+  **重判的那一轮不算又一次打偏。** 重判本身不推进那个计数：因为这批修复
+  没碰到失败点而回到「生成修复任务」的这一轮，**它自己**不构成第二次打偏 ——
+  第一次打偏回到修复生成，**连着第二次**才发问。
+  **范围不可知的失败点按「有交集」处理。** 既没有声明 `covers_paths`、
+  证据里也指不出仓库文件的失败点，判不出「没被碰过」，于是它留在比对的
+  范围里：循环照常跑这一轮，而不是宣称这批修复打偏了。
+
+
 - **生成的命令必须把「可调的那个端口」写在命令里，对大集合的检查必须能拆开
   （`backend/verification_agent.py`、`backend/verification_subagent.py`、
   `backend/prompts.py`、`backend/tasks_generator.py`、
@@ -3645,11 +3696,11 @@
     sha256（`c8acd284f0ee46ca0c9cb868a982f23e37bcd428b422f77bf555eb8e98235624`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3650`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3676`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3759`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3785`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

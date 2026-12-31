@@ -61,6 +61,7 @@ import verification_agent as verification_agent_module  # noqa: E402
 from routes import verification as routes_verification  # noqa: E402
 from verification_executor import (  # noqa: E402
     REUSE_REASON_ALREADY_CONCLUDED,
+    VERDICT_HEAD_SHA_FIELD,
     VERDICT_INSTANCE_FIELD,
     VerificationExecutor,
     definition_fingerprint_for_vp,
@@ -180,6 +181,7 @@ def _verdict(
     round_no: int,
     instance: int,
     covers: Tuple[str, ...] = COVERS,
+    head_sha: str = "",
 ) -> Dict[str, Any]:
     """A verdict as the ledger stores it: its round, its instance, its scope.
 
@@ -189,6 +191,11 @@ def _verdict(
     path treats it as "unknown" and **re-runs** the point (the same rule
     :class:`BaseExecutor` applies): a fixture without it would measure
     something production never does.
+
+    2026-12-31: it carries the **HEAD of the tree it was judged on** too
+    (``head_sha``).  A conclusion that cannot say which tree it is about is
+    "undecidable", and the scope judgement treats that as **invalid** — so
+    a fixture without it measures the invalidation path, not the reuse one.
     """
     vp = next(
         (v for v in plan["vps"] if str(v.get("id") or "") == vp_id), None,
@@ -203,6 +210,7 @@ def _verdict(
         VERDICT_INSTANCE_FIELD: instance,
         "covers_paths": list(covers),
         "definition_fingerprint": definition_fingerprint_for_vp(vp),
+        VERDICT_HEAD_SHA_FIELD: head_sha,
     }
 
 
@@ -486,6 +494,7 @@ def test_the_old_cycles_passed_is_not_this_rounds_own_conclusion(old_cycle):
                 _verdict(
                     _plan("VP-038"), "VP-038", round_no=2,
                     instance=OLD_ROUND_TWO_INSTANCE,
+                    head_sha=old_cycle["heads"]["new-round-1"],
                 ),
             ),
         ],
@@ -534,6 +543,7 @@ def test_under_the_old_instance_the_verdict_did_silence_the_point(old_cycle):
                 _verdict(
                     _plan("VP-038"), "VP-038", round_no=2,
                     instance=OLD_ROUND_TWO_INSTANCE,
+                    head_sha=old_cycle["heads"]["new-round-1"],
                 ),
             ),
         ],

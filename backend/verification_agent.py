@@ -138,6 +138,11 @@ from verification_executor import (
     # 写侧标了复用、读侧认不出来，报告里就看不出哪条是复用的。
     REUSED_FROM_ROUND_FIELD,
     VERDICT_ROUND_FIELD,
+    # 2026-12-31: 判定时的树 HEAD 与「引用到的仓库文件」—— 与执行侧**同一份
+    # 常量**（字段名漂一次，写侧盖了戳、读侧认不出来，那条结论就凭空少了
+    # 一样东西）。
+    VERDICT_HEAD_SHA_FIELD,
+    VERDICT_TOUCHED_PATHS_FIELD,
     # 2026-12-28（重跑判定落库）：轮次**实例**同样从执行侧借 —— 它才是
     # 「哪一轮」的身份（轮次号会被重置，同一个号指着两轮不同的轮次）。
     # 少了它，重跑的结论归不了位：既不是本轮已判，也不是上一轮可复用的
@@ -16260,6 +16265,13 @@ class Orchestrator:
                 VERDICT_RECORDED_AT_FIELD, "",
             ),
             COVERS_PATHS_FIELD: list(stamped.get(COVERS_PATHS_FIELD) or []),
+            # 2026-12-31: 判定时的树 HEAD 与「引用到的仓库文件」（同一组键，
+            # 与 ``record_verdict`` 一致）—— 不落库的话，水合回来的结论答不
+            # 出「树变没变」，于是它被判成范围失效、被重跑一遍。
+            VERDICT_HEAD_SHA_FIELD: stamped.get(VERDICT_HEAD_SHA_FIELD, ""),
+            VERDICT_TOUCHED_PATHS_FIELD: list(
+                stamped.get(VERDICT_TOUCHED_PATHS_FIELD) or [],
+            ),
         }
         if seq is not None:
             payload["seq"] = seq
@@ -16313,6 +16325,12 @@ class Orchestrator:
         # 在卡片上是个没有时间的失败 VP。
         stamped = executor._stamp_recorded_at(stamped)
         stamped = executor._stamp_covers_paths(vp_id, stamped)
+        # 2026-12-31: 判定时的树 HEAD 与「引用到的仓库文件」—— 与
+        # ``record_verdict`` / ``_record_result`` **同一组戳**。重跑的结论
+        # 同样要能回答「它是在哪棵树上判出来的」：答不出来的结论会被判定
+        # 成范围失效，于是它被重跑 —— 而重跑买不到任何新信息。
+        stamped = executor._stamp_head_sha(stamped)
+        stamped = executor._stamp_touched_paths(stamped)
         executor._verdict_seq += 1
         return stamped, executor._verdict_seq
 

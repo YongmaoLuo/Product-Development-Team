@@ -9337,6 +9337,518 @@ def _ask_human_about_repair_budget_exhausted(
     return str(getattr(decision, "decision_id", "") or "")
 
 
+#: 轮次事件日志里「这一批修复与失败点毫无交集」的事件名。
+EVENT_REPAIR_MISSES_FAILED_VPS = "repair_misses_failed_vps"
+
+
+#: 2026-12-31 —— 连续「这一批修复与失败的验证点**毫无交集**」的计数器。
+#:
+#: 它住在 ``executor_state`` 里 —— 那个 blob 跨轮次边界活着，所以计数在下一
+#: 轮还在（:func:`_base_drift_empty_repair_count` 是同一份做法）。
+REPAIR_NO_INTERSECTION_KEY = "repair_no_intersection_streak"
+
+#: 连续第几次「毫无交集」就要停下来问人。
+#:
+#: 一次可以是手滑（改错了地方）；两次是**打偏**：自动修复连着两批都改不到
+#: 失败点负责的那一片，再自动试第三次只是烧钱 —— 那时要一个人说「接下来
+#: 怎么办」。
+REPAIR_NO_INTERSECTION_HITL_THRESHOLD = 2
+
+#: 停链时用的 stop reason —— 「修复整批与失败点毫无交集，停下来问人」。
+REPAIR_MISSES_FAILED_VPS_STOP_REASON = "repair_misses_failed_vps"
+
+#: 这个问题给操作员的三个出路。
+#:
+#: ``retry_repair``（再来一次修复）是默认：多半是修复模型挑错了文件。
+REPAIR_MISSES_FAILED_VPS_OPTIONS = (
+    "retry_repair",
+    "accept_failure",
+    "defer",
+)
+
+#: 默认出路。
+REPAIR_MISSES_FAILED_VPS_DEFAULT_OPTION = "retry_repair"
+
+
+def _repair_no_intersection_count(plan_id: str) -> int:
+    """连续「这一批修复与失败的验证点毫无交集」的次数。
+
+    读不出来就是 ``0``：那个方向是安全的 —— 读不出来的计数必须**不**被读成
+    「已经放弃过」，于是这一轮照常问一次，而不是直接跳过问人。
+    """
+    try:
+        conn, _routing, verif = _server._open_verification_state()
+        try:
+            row = verif.current(plan_id) or {}
+        finally:
+            if conn is not None:
+                conn.close()
+    except Exception:  # noqa: BLE001 — a lost counter is not a block
+        return 0
+    state = row.get("executor_state")
+    if not isinstance(state, Mapping):
+        return 0
+    try:
+        return max(0, int(state.get(REPAIR_NO_INTERSECTION_KEY) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _record_repair_no_intersection(plan_id: str, count: int) -> None:
+    """写回那个计数器（best-effort —— 写不进去不是一轮的失败）。
+
+    与 :func:`_record_base_drift_empty_repair` 同一份做法：只碰 ``executor_state``
+    里的**一个**键，不改轮次状态、不改停止理由、不改信封。
+    """
+    try:
+        conn, _routing, verif = _server._open_verification_state()
+        try:
+            verif.merge_executor_state(
+                plan_id, REPAIR_NO_INTERSECTION_KEY, int(count),
+            )
+        finally:
+            if conn is not None:
+                conn.close()
+    except Exception:  # noqa: BLE001 — a lost counter never blocks
+        _server.logger.exception(
+            "[repair-scope] the no-intersection counter could not be written "
+            "plan=%s", plan_id,
+        )
+
+
+def _read_plan_report(plan_dir: Path) -> Optional[Dict[str, Any]]:
+    """盘上的 ``verification_report.json`` —— **上一份报告**。
+
+    盘上那份是**源**（见 :func:`verification_loop._read_plan_report` 的调用方
+    注释）：父侧写的报告就落在这里，修复生成读它，判定也读它。
+
+    读不出来（没有 / 坏了）→ ``None``：答不出「上一轮失败了哪些点」，
+    那就不做这个检查（安全的一侧是照常走验证轮）。
+    """
+    path = Path(plan_dir) / "verification_report.json"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    try:
+        report = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return report if isinstance(report, dict) else None
+
+
+def _plan_covers_by_vp(plan_dir: Path) -> Dict[str, List[str]]:
+    """计划**声明**的范围 —— ``{vp_id: 路径}``。
+
+    盘上的机器计划有两种形状：``verification_points``（LLM 生成的那一份）
+    与 ``vps``（执行器 schema）。两种都读。
+
+    读不出来就是读不到：没有计划文件 → 没有声明的范围。
+    """
+    covers_by_vp: Dict[str, List[str]] = {}
+    plan_path = Path(plan_dir) / "verification_plan.json"
+    try:
+        plan_data = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        plan_data = {}
+    points: List[Any] = []
+    if isinstance(plan_data, dict):
+        raw_points = plan_data.get("verification_points")
+        if isinstance(raw_points, list):
+            points = raw_points
+        elif isinstance(plan_data.get("vps"), list):
+            points = plan_data.get("vps") or []
+    for vp in points:
+        if not isinstance(vp, dict):
+            continue
+        vp_id = str(vp.get("id") or "").strip()
+        raw_covers = vp.get("covers_paths")
+        if not vp_id or not isinstance(raw_covers, (list, tuple)):
+            continue
+        paths = [
+            str(item).strip() for item in raw_covers
+            if isinstance(item, str) and item.strip()
+        ]
+        if paths:
+            covers_by_vp.setdefault(vp_id, []).extend(paths)
+    return covers_by_vp
+
+
+def _failed_vp_coverage(
+    plan_dir: Path,
+    project_dir: Optional[Path] = None,
+) -> Tuple[Dict[str, Tuple[str, ...]], Set[str]]:
+    """每个失败验证点负责的那一片 —— ``(范围, 范围不可知的失败点)``。
+
+    返回**两样东西**，因为「这条失败点负责哪一片」有两种答法：
+
+    * **范围** —— ``{vp_id: 路径}``：声明的 ``covers_paths`` ∪ 报告里
+      引用到的路径（按树里的真实存在性裁决）；
+    * **范围不可知的失败点** —— ``{vp_id}``：既没有声明的范围，又从
+      证据里提不出任何仓库文件。
+
+    两个来源，取**并集**（与执行器那一份同一口径，见
+    :meth:`verification_executor.VerificationExecutor._verdict_scope_paths`）：
+
+    * **计划声明的** ``covers_paths``；
+    * **报告里那条失败引用到的** 路径（``actual_result`` / ``evidence`` 里的
+      仓库相对路径，按树里的真实存在性裁决）。
+
+    **「哪些点失败了」走既有那一份读法**：
+    :func:`verification.verification_report_reader.extract_failed_vps_from_report`。
+    不自己读 ``verification_results``：那一轮开工时
+    ``snapshot_round_results`` + ``clear_round_results`` 会把顶层的
+    ``verification_results`` **搬进** ``rounds[N-1].results`` 并清空顶层 ——
+    只读顶层的那一份读法，恰好在「上一轮有失败、这一轮还没写回顶层」这个
+    窗口里读到**零个失败点**，于是这个检查永远答「没有失败点 → 没有打偏」
+    （2026-09-12 同一个坑在这个代码库里已经踩过一次：读者与编排器对同一份
+    报告给出两个答案，修复路径跟着那个「什么都没看见」的走）。既有那一份读
+    法把顶层与 ``rounds[-1].results`` **并起来**读，还把「需求偏离」算成
+    失败 —— 与修复路径看到的失败集合是同一个集合。
+
+    **范围不可知的那条不许被静默丢掉**（2026-12-31 review 打回）：丢掉它，
+    「与**所有**失败点都无交集」就变成了「与**知道范围的那几条**无交集」——
+    报告里有一条「范围不可知」+ 一条「有范围且与改动无交集」时，那条不可知
+    的失败点整个消失，判据答「打偏了」，于是验证轮被跳过、链可能被送去问人。
+    可它**根本不可知**：答不出「改到的这条路径是不是它负责的」，就不该说
+    「它没被改到」。所以它单独被记下来，由调用方按「答不出来 → 照常验证」
+    处理。
+    """
+    from verification.verification_report_reader import (
+        extract_failed_vps_from_report,
+    )
+    from verification_round_scope import evidence_paths
+
+    covers_by_vp = _plan_covers_by_vp(plan_dir)
+    report_path = Path(plan_dir) / "verification_report.json"
+    plan_path = Path(plan_dir) / "verification_plan.json"
+    try:
+        failed_entries = extract_failed_vps_from_report(
+            report_path, plan_path,
+        )
+    except Exception:  # noqa: BLE001 — 读不出来 = 没有可知的失败点
+        return {}, set()
+
+    coverage: Dict[str, Tuple[str, ...]] = {}
+    scope_unknown: Set[str] = set()
+    for entry in failed_entries:
+        if not isinstance(entry, dict):
+            continue
+        vp_id = str(entry.get("id") or "").strip()
+        if not vp_id:
+            continue
+        paths = list(covers_by_vp.get(vp_id, []))
+        paths.extend(evidence_paths(
+            entry.get("actual_result"),
+            entry.get("evidence"),
+            project_root=project_dir,
+        ))
+        merged = list(dict.fromkeys(paths))
+        if merged:
+            coverage[vp_id] = tuple(merged)
+        else:
+            # 这条失败点**没有可知的范围** —— 记下来，不许悄悄丢掉。
+            scope_unknown.add(vp_id)
+    return coverage, scope_unknown
+
+
+def _repair_batch_misses_failed_vps(
+    plan_dir: Path,
+    project_dir: Optional[Path] = None,
+) -> Optional[Dict[str, Any]]:
+    """这一批修复改的东西，与失败的验证点**毫无交集**吗？
+
+    返回 ``None`` = 有交集（或**答不出来**）→ 正常走验证轮；
+    返回一份 dict = 毫无交集 → 这一轮验证**跑了也是白跑**（那些失败点一个
+    都没被碰过，再跑一遍只会得到同样的失败）。
+
+    判据（两份事实，缺一不可）：
+
+    * **改动集** = 上一次验证的 HEAD → 现在的 HEAD（``git diff --name-only``
+      ∪ 工作区的脏文件）。上一次验证的 HEAD 来自轮次作用域记录（那一轮
+      实例记着的 commit）—— 那是那一轮**真的站到过**的树。
+    * **失败点负责的那一片** = 上一份报告里 ``status == FAILED`` 的那些
+      验证点，各自的范围（声明的 ∪ 报告里引用到的）。
+
+    交集为空 → 毫无交集。
+
+    **答不出来的一律当作有交集**（正常走验证轮）：读不到上一轮的 HEAD、读
+    不到现在的 HEAD、读不到变更集、上一份报告读不出来 —— 都不是"没改到"，
+    是"不知道改了什么"。安全的一侧是照常验证。
+
+    **还有一种"答不出来"：某个失败点的范围不可知**（既没声明范围，又从
+    证据里提不出任何仓库文件）。那种点**不能被算成"没被改到"** —— 问不出
+    「改到的这条路径是不是它负责的」，就不该说「它没被改到」。所以只要
+    **有任意一条**失败点的范围不可知，这里就返回 ``None``（照常验证），
+    而不是拿「知道范围的那几条」去比 —— 那会把「不可知」悄悄变成
+    「没被碰过」，于是验证轮被跳过、链被送去问人，而依据是一个没人能验的
+    前提（2026-12-31 review 打回）。
+    """
+    if project_dir is None:
+        return None
+    report = _read_plan_report(plan_dir)
+    if not report:
+        return None
+    coverage, scope_unknown = _failed_vp_coverage(
+        plan_dir, project_dir=project_dir,
+    )
+    if scope_unknown:
+        # 有失败点的范围**不可知** → 答不出"打偏了没有" → 照常验证。
+        _server.logger.info(
+            "[repair-scope] the scope of the failing point(s) %s is not "
+            "knowable — the repair batch is not judged as having missed "
+            "them; the verification round runs as usual",
+            ", ".join(sorted(scope_unknown)),
+        )
+        return None
+    if not coverage:
+        # 没有失败点 → 没有"打偏"可言。
+        return None
+
+    from verification_round_scope import (
+        current_head_sha,
+        load_round_instances,
+        scope_change_set,
+        scope_intersects_changes,
+    )
+
+    instances = load_round_instances(plan_dir)
+    baseline = ""
+    for instance in sorted(instances):
+        record = instances.get(instance)
+        if not isinstance(record, Mapping):
+            continue
+        head = str(record.get("head_sha") or "").strip()
+        if head:
+            baseline = head
+    if not baseline:
+        return None
+    current_head = current_head_sha(project_dir)
+    if not current_head:
+        return None
+    try:
+        changed = scope_change_set(project_dir, baseline, current_head)
+    except Exception:  # noqa: BLE001 — 读不出来 = 不知道改了什么
+        return None
+    if changed is None:
+        return None
+    scope: List[str] = []
+    for paths in coverage.values():
+        scope.extend(paths)
+    scope = list(dict.fromkeys(scope))
+    if not scope:
+        return None
+    if scope_intersects_changes(scope, changed):
+        return None
+    return {
+        "changed": list(changed),
+        "failed_vp_ids": sorted(coverage),
+        "scope": scope,
+        "baseline_head_sha": baseline,
+        "current_head_sha": current_head,
+    }
+
+
+def _last_verification_round_number(plan_id: str) -> int:
+    """上一次验证的轮次号（读不出来就是 0）。"""
+    try:
+        conn, _routing, verif = _server._open_verification_state()
+        try:
+            row = verif.current(plan_id) or {}
+        finally:
+            if conn is not None:
+                conn.close()
+    except Exception:  # noqa: BLE001 — a lost round number is not a block
+        return 0
+    try:
+        return max(0, int(row.get("round") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _regenerate_and_dispatch_repair(
+    plan_id: str,
+    plan_dir: Path,
+    project_dir: Path,
+    tool: Optional[str] = None,
+    on_complete: Optional[Callable[[int], None]] = None,
+) -> bool:
+    """回到「生成修复任务」的流程 —— 用**现有的**入口，不自己重造。
+
+    入口是 :meth:`VerificationOrchestrator.check_cycle_conditions`：这个仓库
+    里唯一一处「读报告 → 生成修复任务 → 落库」的地方。给它**上一份报告**
+    （盘上的 ``verification_report.json`` 是源），它就会为同一批失败的验证点
+    **重新**生成修复任务 —— 生成器这一次看得见上一批修复的结果
+    （``load_repair_outcomes``），于是它知道上一批为什么没打中。
+
+    **「同一个失败重复了几轮」的计数不许动。** 那个计数回答的是「这个失败
+    **连续几轮**出现过」，而这里没有新的一轮 —— 同一份报告被**再判一次**，
+    那一轮仍然只发生过一次。
+
+    **按住的方式是「不让它动」，不是「动完再改回去」。**
+    ``check_cycle_conditions`` 在**自己内部**先把计数推一格，紧接着就问
+    「有没有哪个失败点到顶了」（``_stuck_failure_keys``，阈值 3）—— 到顶就
+    跑一次分诊、写终止判词、返回空的 ``repair_tasks``。所以「调用返回之后
+    再把计数改回去」**来不及**：到顶的那一刻已经过去了，链在**第一次**这种
+    重判上就被分诊/停链/HITL 掉了，而用户要的是「第一次回修复生成，连续
+    第二次才问人」。
+
+    于是这里把 ``advance_failure_counters=False`` 递给那个入口：计数与它
+    读的那道门闸**一起**不动（门闸读的就是这份计数，计数不动，门闸自然也
+    不响）。其余的（每个 VP 的失败反馈历史、指纹对）**照旧更新** ——
+    生成器要看得见上一批修复做了什么，那正是它要的。
+
+    返回 True = 新的修复任务已经生成并交给执行器；False = 没有任务可生成
+    （调用方据此收链并问人）。
+    """
+    report = _read_plan_report(plan_dir)
+    if not report:
+        return False
+    try:
+        coding_tool = _server.create_coding_tool(
+            tool, cwd=str(project_dir), scene="verification",
+            logger=_verification_event_logger(plan_dir),
+        )
+        orch = _server.VerificationOrchestrator(
+            plan_dir, project_dir, coding_tool=coding_tool,
+        )
+        result = orch.check_cycle_conditions(
+            report,
+            round_number=_last_verification_round_number(plan_id),
+            # 同轮重判 —— 计数与那道门闸都不许动（理由见上面）。
+            advance_failure_counters=False,
+        )
+    except Exception:  # noqa: BLE001 — 生成不出来不是一轮的失败
+        _server.logger.exception(
+            "[repair-scope] the repair tasks could not be regenerated "
+            "plan=%s", plan_id,
+        )
+        return False
+    tasks = result.get("repair_tasks") or []
+    if not tasks:
+        _server.logger.warning(
+            "[repair-scope] the repair generation produced no task for the "
+            "failing point(s) plan=%s — the chain stops and asks",
+            plan_id,
+        )
+        return False
+    _server.logger.info(
+        "[Auto-Verification] going back to repair generation plan=%s — "
+        "%d new repair task(s) for the point(s) the last batch missed",
+        plan_id, len(tasks),
+    )
+    _server._run_repair_execution_async(
+        plan_id, project_dir, tool=tool, on_complete=on_complete,
+    )
+    return True
+
+
+def _ask_human_about_repair_misses_failed_vps(
+    plan_id: str,
+    plan_dir: Path,
+    miss: Mapping[str, Any],
+    streak: int,
+) -> str:
+    """连续两批修复都打偏了 —— 问人。
+
+    与 :func:`_ask_human_about_repair_budget_exhausted` **同一份做法**：直接
+    调 :func:`hitl.service.create_decision`（``plan_decisions`` 的唯一写入口，
+    编排器的 ``_ask_a_human_about`` 调的就是它），所以问题落在同一张表里、
+    走同一个出口。不新造通知通道。
+
+    Fail-open：问不出来就记日志，终局照写 —— 问题本身不是裁决。
+
+    返回决策 id；没问出来时是 ``""``。
+    """
+    from hitl.models import DecisionRequest
+    from hitl.service import create_decision
+    from verification.orchestrator import VERIFICATION_DECISION_SOURCE
+
+    failed = ", ".join(str(vp) for vp in miss.get("failed_vp_ids") or [])
+    changed = ", ".join(str(p) for p in (miss.get("changed") or [])[:10])
+    question = (
+        f"the repair batch changed nothing that the failing verification "
+        f"point(s) are responsible for — {streak} batch(es) in a row missed "
+        f"them entirely. Failing point(s): {failed or '(unknown)'}. The "
+        f"batch changed: {changed or '(nothing)'}. The automatic repair is "
+        f"not landing on the right code. What should happen to this plan?"
+    )
+    request = DecisionRequest(
+        plan_id=plan_id,
+        source=VERIFICATION_DECISION_SOURCE,
+        question=question,
+        options=list(REPAIR_MISSES_FAILED_VPS_OPTIONS),
+        default_option=REPAIR_MISSES_FAILED_VPS_DEFAULT_OPTION,
+    )
+    try:
+        decision = create_decision(request, plan_dir)
+    except Exception:  # noqa: BLE001 — a question is not a verdict
+        _server.logger.exception(
+            "[repair-scope] could not ask about the repair that missed the "
+            "failing points for plan=%s — the terminal write proceeds",
+            plan_id,
+        )
+        return ""
+    return str(getattr(decision, "decision_id", "") or "")
+
+
+def _alert_repair_misses_failed_vps(
+    plan_id: str,
+    plan_dir: Path,
+    miss: Mapping[str, Any],
+    streak: int,
+) -> None:
+    """记一条**明确的**告警：这一批修复与失败点毫无交集。
+
+    两处出口，都是现成的：
+
+    * ``logger.error`` —— 读日志的人第一眼看见的就是它；
+    * 计划自己的执行日志（``_verification_event_logger``）—— 与
+      binary-freshness 同一套出口，事件名
+      :data:`EVENT_REPAIR_MISSES_FAILED_VPS`。
+
+    **出口的形状**是 :class:`execution_logger.ExecutionLogger` 的形状 ——
+    ``error(event, message, data=...)``。它**不是**一个可调用对象：拿它当
+    函数调（``logger(a, b, c)``）会抛 ``TypeError``，而 ``callable()`` 对它
+    答 ``False`` —— 一次「先问它能不能调，不能调就算了」的守卫会把这条告警
+    **静悄悄地丢掉**：线上没有这条事件，只有 ``logger.error`` 那一行。
+    （这正是本文件里第一版的写法：单测的替身是个普通函数，替身能调，线上
+    的不能调 —— 测试绿着，告警没落盘。）所以这里走它**自己的**方法。
+    """
+    failed = ", ".join(str(vp) for vp in miss.get("failed_vp_ids") or [])
+    changed = ", ".join(str(p) for p in (miss.get("changed") or [])[:20])
+    _server.logger.error(
+        "[Auto-Verification] the repair batch changed nothing the failing "
+        "verification point(s) are responsible for (streak=%d) plan=%s: "
+        "failing=%s changed=%s — not starting a verification round; going "
+        "back to repair generation",
+        streak, plan_id, failed or "(unknown)", changed or "(nothing)",
+    )
+    plan_logger = _verification_event_logger(plan_dir)
+    if plan_logger is None:
+        return
+    try:
+        plan_logger.error(
+            EVENT_REPAIR_MISSES_FAILED_VPS,
+            "the repair batch changed nothing the failing verification "
+            "point(s) are responsible for — the verification round was not "
+            "started and the loop went back to repair generation",
+            data={
+                "plan_id": plan_id,
+                "streak": streak,
+                "failed_vp_ids": list(miss.get("failed_vp_ids") or []),
+                "changed": list(miss.get("changed") or []),
+                "baseline_head_sha": miss.get("baseline_head_sha", ""),
+                "current_head_sha": miss.get("current_head_sha", ""),
+            },
+        )
+    except Exception:  # noqa: BLE001 — the log never blocks a round
+        _server.logger.warning(
+            "[repair-scope] the alert event could not be written plan=%s",
+            plan_id, exc_info=True,
+        )
+
+
 #: 2026-10-11 — independent protection counter for the undrained-repair
 #: stop. Deliberately separate from ``DEFAULT_MAX_VERIFICATION_ROUNDS``
 #: (which bounds verification rounds) and from
@@ -17247,6 +17759,60 @@ def _make_repair_on_complete(
             _clear_repair_not_drained_guard(plan_id)
         else:
             _clear_repair_not_drained_guard(plan_id)
+
+        # ------------------------------------------------------------------
+        # 2026-12-31 —— 这一批修复与失败的验证点**毫无交集**吗？
+        #
+        # 改了与失败点无关的东西，然后跑一遍验证：那一轮验证只会得到**同样**
+        # 的失败（那些点一个都没被碰过）。于是这里**不启动验证轮**：记一条
+        # 明确的告警，回到「生成修复任务」的流程 —— 生成器这一次看得见上一
+        # 批修复的结果，它知道上一批为什么没打中。
+        #
+        # 连续两批都打偏 → 停下来问人（自动修复已经两次改不到点子上，再自动
+        # 试第三次只是烧钱）。
+        #
+        # 位置在**轮次实例发出去之前**：这一轮没有验证点要跑，就不该占一个
+        # 轮次号，也不该起一个实例（那会让读侧以为这一轮跑过）。
+        # ------------------------------------------------------------------
+        plan_dir = _server._plan_dir(plan_id)
+        _miss = _repair_batch_misses_failed_vps(plan_dir, project_dir)
+        if _miss is not None:
+            _streak = _repair_no_intersection_count(plan_id) + 1
+            _record_repair_no_intersection(plan_id, _streak)
+            if _streak >= REPAIR_NO_INTERSECTION_HITL_THRESHOLD:
+                _server.logger.error(
+                    "[Auto-Verification] the repair batch missed the failing "
+                    "verification point(s) %d time(s) in a row plan=%s — "
+                    "asking a human and stopping the chain",
+                    _streak, plan_id,
+                )
+                _ask_human_about_repair_misses_failed_vps(
+                    plan_id, plan_dir, _miss, _streak,
+                )
+                _record_terminal(
+                    "loop_stopped", REPAIR_MISSES_FAILED_VPS_STOP_REASON,
+                )
+                return
+            _alert_repair_misses_failed_vps(
+                plan_id, plan_dir, _miss, _streak,
+            )
+            _regenerated = _regenerate_and_dispatch_repair(
+                plan_id, plan_dir, project_dir,
+                tool=tool, on_complete=_on_repair_complete,
+            )
+            if _regenerated:
+                return
+            # 没有新的修复任务可生成 —— 这一批打偏了，而模型给不出别的活来。
+            # 那就问人（这一轮不算"连续第二次"，但也不能自动继续空转）。
+            _ask_human_about_repair_misses_failed_vps(
+                plan_id, plan_dir, _miss, _streak,
+            )
+            _record_terminal(
+                "loop_stopped", REPAIR_MISSES_FAILED_VPS_STOP_REASON,
+            )
+            return
+        # 有交集（或答不出来）→ 正常走验证轮，计数清零。
+        _record_repair_no_intersection(plan_id, 0)
 
         try:
             # 2026-09-13: ``open_db`` and ``migrate`` are
