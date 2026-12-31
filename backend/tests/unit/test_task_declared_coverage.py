@@ -419,6 +419,19 @@ def test_a_cd_without_a_target_leaves_the_next_path_alone(repo: Path) -> None:
     assert [g.path for g in gaps] == ["tests/run.sh"]
 
 
+def test_a_flag_without_its_program_does_not_swallow_the_next_segment(
+    repo: Path,
+) -> None:
+    """``python -c && out/result.json`` — the ``-c`` has no program, so
+    the path in the next segment is still read."""
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/agent.py"],
+        test_command="python -c && out/result.json",
+    ))
+
+    assert [g.path for g in gaps] == ["out/result.json"]
+
+
 def test_a_runtime_path_is_never_a_deliverable(repo: Path) -> None:
     """The runtime's own directories are not the task's output."""
     gaps = _gaps(repo, _task(

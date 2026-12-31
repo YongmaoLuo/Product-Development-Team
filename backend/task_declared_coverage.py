@@ -333,7 +333,10 @@ def _candidate_paths(command: str) -> List[str]:
     skip_next = False
     for word in words:
         if word == _SEPARATOR:
-            # The boundary between two segments of the command: not a word.
+            # The boundary between two segments of the command: not a word,
+            # and the end of a flag's argument — ``-c`` with no program
+            # must not swallow the first word of the next segment.
+            skip_next = False
             continue
         if skip_next:
             skip_next = False
