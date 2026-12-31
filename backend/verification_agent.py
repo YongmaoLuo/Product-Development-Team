@@ -8846,6 +8846,73 @@ class Orchestrator:
             })
         return report
 
+    def _service_port_literal_report(self, plan_data: dict) -> List[Dict[str, Any]]:
+        """Services whose ``start_cmd`` hides the port they declared (2026-12-30).
+
+        事故 A（2026-12-30 22:23 的那一轮验证，``services[1]`` 声明的是
+        ``web`` / 3000）：``start_cmd`` 写的是 ``npm run dev`` —— 端口字面量
+        藏在那个前端子项目的 ``package.json`` 的 ``"dev": "next dev -p 3000"``
+        里，命令本身没有 3000。
+
+        系统让路的唯一手段是**对命令里的端口字面量做替换**
+        （``service_manager.rewrite_port``）—— 命令里没有字面量，替换就是
+        空操作：3000 被占时三次重定位起出来的还是 ``next dev -p 3000`` →
+        ``EADDRINUSE`` → ``service_preflight_failed`` → 整轮失败。
+
+        所以这条规则只做一件事：**端口字面量必须在命令里看得见**。
+
+        Shaped like :meth:`_service_reference_report` so it can ride the
+        same regeneration loop.  语义上它**只影响生成路径**：重试额度用尽后
+        保留「最不坏」的那一版（与其它 service 违规同待遇），**不是** parse
+        期拒收 —— 盘上已有的存量计划不能被这一条打挂。
+
+        判定：对每个**已被接受**的服务声明（``parse_declarations`` 认得的
+        那批），``start_cmd`` 里必须命中 ``(?<!\\d)<port>(?!\\d)``。命不中
+        → 违规；报告里写清**服务名、端口、缺什么、怎么改**（R3）。
+        """
+        if not isinstance(plan_data, dict):
+            return []
+        try:
+            from service_declaration import parse_declarations
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(
+                "[service_declaration] unavailable (%s); the service port "
+                "literal check is skipped this round", exc,
+            )
+            return []
+        try:
+            declarations = parse_declarations(
+                plan_data, self.project_dir,
+            ).by_name()
+        except Exception as exc:  # pragma: no cover - parse never raises
+            logger.warning(
+                "[service_declaration] parse failed (%s); the service port "
+                "literal check is skipped this round", exc,
+            )
+            return []
+        report: List[Dict[str, Any]] = []
+        for name, decl in sorted(declarations.items()):
+            start_cmd = str(getattr(decl, "start_cmd", "") or "")
+            port = getattr(decl, "port", None)
+            if not start_cmd or not isinstance(port, int):
+                continue
+            if re.search(rf"(?<!\d){port}(?!\d)", start_cmd):
+                continue
+            report.append({
+                "id": str(name),
+                "title": f"port {port}",
+                "issues": [
+                    f"服务 {name!r} 声明端口 {port}，但它的 start_cmd 里没有 "
+                    f"{port} 这个字面量（start_cmd: {start_cmd!r}）—— 系统让路"
+                    f"靠的是对命令里端口字面量的替换，命令里没有它，占用时让路"
+                    f"就是空操作，起出来的还是那个被占的端口（EADDRINUSE）。"
+                    f"请改成直接调用它的入口并显式传参：`-p {port}` / "
+                    f"`--port {port}` / `--port={port}`；上游脚本把端口写死了就"
+                    f"绕开脚本，直接调它的入口。"
+                ],
+            })
+        return report
+
     def _api_schema_report(self, plan_data: dict) -> List[Dict[str, Any]]:
         """``api_test`` VPs whose request/assertions schema is unusable.
 
@@ -9017,6 +9084,7 @@ class Orchestrator:
         api_schema_violations: Optional[List[Dict[str, Any]]] = None,
         gate_gaps: Optional[List[Dict[str, Any]]] = None,
         ci_entry_violations: Optional[List[Dict[str, Any]]] = None,
+        service_port_violations: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         """The "how to fix it" half of the regeneration prompt.
 
@@ -9037,6 +9105,20 @@ class Orchestrator:
                 "/ `{{svc.<name>.host}}` / `{{svc.<name>.health_url}}`。"
                 "如果某条 VP 依赖的服务还没有声明，请先把它加进 `services` "
                 "（给出 `name` / `port` / `start_cmd`），再在 VP 里按名字引用。"
+            )
+        if service_port_violations:
+            parts.append(
+                "对「服务 start_cmd 没写出端口」的那些：服务声明里的 `port` 必须在 "
+                "`start_cmd` 里**字面出现**（`-p 3000` / `--port 3000` / "
+                "`--port=3000` / `:3000`）。\n"
+                "  · 系统让路（端口被别人占着时另起一个空闲端口）靠的是**对命令"
+                "里的端口字面量做替换** —— 命令里没有端口字面量，替换就是空操作，"
+                "起出来的还是那个被占的端口，直接 `EADDRINUSE`，整轮失败；\n"
+                "  · **不要**写把端口藏在脚本 / 配置里的间接命令（`npm run dev`、"
+                "`bash scripts/start.sh`）—— 要**直接调用它的入口并显式传参**"
+                "（例：`./node_modules/.bin/next dev -p 3000`）；\n"
+                "  · `health_url` 非空时也要指向那个端口"
+                "（`http://127.0.0.1:3000/...`）。"
             )
         if api_schema_violations:
             parts.append(
@@ -9964,6 +10046,15 @@ class Orchestrator:
                 # 而它在执行期第一次被看见的代价是整整一轮。计划期打回，
                 # 比第 4 轮才发现便宜一个数量级。
                 _ci_entry_violations = self._ci_entry_report(plan_data)
+                # 2026-12-30：服务声明的 start_cmd 里没有端口字面量（事故 A）。
+                # 系统让路 = 对命令里的端口字面量做替换 → 命令里没有字面量，
+                # 让路就是空操作，端口一被占就 EADDRINUSE 整轮失败。
+                # 只影响**生成路径**：重试额度用尽后保留「最不坏」的那一版，
+                # 与其它 service 违规同待遇；**不**做成 parse 期拒收 ——
+                # 盘上已有的存量计划不能被这一条打挂。
+                _service_port_violations = self._service_port_literal_report(
+                    plan_data,
+                )
                 # 2026-09-18（D5）：项目里有全量 CI / E2E 入口，计划里却没有
                 # 对应的 Phase 2 关卡 —— that run's Nightly CI 关卡就是这么丢的。
                 _gate_gaps = find_missing_gates(plan_data, _gate_entries)
@@ -9979,7 +10070,7 @@ class Orchestrator:
                 _violation_count = (
                     len(_service_violations) + len(_api_schema_violations)
                     + len(_ci_entry_violations) + len(_gate_gaps)
-                    + len(_ac_gaps)
+                    + len(_ac_gaps) + len(_service_port_violations)
                 )
                 if _violation_count:
                     _sections: List[str] = []
@@ -10016,6 +10107,17 @@ class Orchestrator:
                                 for f in _ci_entry_violations
                             )
                         )
+                    if _service_port_violations:
+                        _sections.append(
+                            "### 服务 start_cmd 未写出端口\n"
+                            + "\n".join(
+                                f"  - {f['id']}「{f['title']}」"
+                                + "".join(
+                                    f"\n      · {d}" for d in f["issues"]
+                                )
+                                for f in _service_port_violations
+                            )
+                        )
                     if _gate_gaps:
                         _sections.append(
                             render_gap_feedback(_gate_gaps)
@@ -10031,9 +10133,10 @@ class Orchestrator:
                         f"({len(_service_violations)} service reference "
                         f"issue(s), {len(_api_schema_violations)} api_test "
                         f"schema issue(s), {len(_ci_entry_violations)} ci_entry "
-                        f"issue(s), {len(_gate_gaps)} missing "
-                        f"Phase-2 gate(s), {len(_ac_gaps)} uncovered PRD "
-                        f"acceptance criterion/criteria):\n{_report}"
+                        f"issue(s), {len(_service_port_violations)} service "
+                        f"start_cmd port-literal issue(s), {len(_gate_gaps)} "
+                        f"missing Phase-2 gate(s), {len(_ac_gaps)} uncovered "
+                        f"PRD acceptance criterion/criteria):\n{_report}"
                     )
                     if (
                         _best_violations is None
@@ -10056,6 +10159,7 @@ class Orchestrator:
                             + self._violation_fix_guidance(
                                 _service_violations, _api_schema_violations,
                                 _gate_gaps, _ci_entry_violations,
+                                _service_port_violations,
                             )
                         )
                         continue

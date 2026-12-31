@@ -265,6 +265,29 @@
 
 ### 修复
 
+- **生成的命令必须把「可调的那个端口」写在命令里，对大集合的检查必须能拆开
+  （`backend/verification_agent.py`、`backend/verification_subagent.py`、
+  `backend/prompts.py`、`backend/tasks_generator.py`、
+  `backend/repair_generator.py`）。**
+  两次事故，同一个缺口：框架生成的验证命令是不透明文本 —— 它既不要求把可调
+  参数（端口）暴露在命令里，也不要求对大集合的检查被拆成能并发跑的分片。
+  **把端口藏在命令之外的服务声明，让「让路」变成空操作。** 2026-12-30 有一个
+  计划把服务声明成 `{"name": "web", "port": 3000, "start_cmd": "npm run dev"}`
+  —— 端口字面量在前端项目的 `package.json` 里，命令里没有。而让路的唯一手段就是
+  **对命令里的端口字面量做替换**：命令里没有字面量就没什么可替换，端口被占时
+  起出来的还是原来那条命令，`EADDRINUSE` 打挂 preflight，整轮失败。
+  计划提示词现在把这条规则写出来（它自己的示例也带上了端口字面量），
+  `VerificationAgent._service_port_literal_report` 把「服务声明藏着端口」做成
+  **生成期违规**，接进已有的重生成回路：规划 LLM 会被重新问一次，并拿到服务名、
+  缺的那个端口和一条可以照抄的改法（`-p 3000` / `--port 3000`）。只影响**生成
+  路径** —— 盘上已有的计划不会因为这一条被打挂。
+  **对大集合的检查必须能拆开。** 有一个计划的三个任务把
+  `bash scripts/scan_commit_range.sh --range origin/main..HEAD` 当判据：串行扫
+  ~400 个提交，实测一个进程 39m54s。计划提示词、任务提示词和修复判据规则现在都
+  要求这类检查写明分片边界与并发度（并汇总每一片的退出码），或者拆成多条有界
+  的检查；验证子 agent 的时间预算块也多了第四条规则 —— 分片、并发跑、汇总退出
+  码。一条要跑十几分钟以上的串行扫描是「设计没拆」，不是「长命令」。
+
 - **裁决历史搬进自己的表了 —— 追加一条不再在写锁里把整份历史重写一遍
   （`backend/state_machine/db/schema.py`、
   `backend/state_machine/repositories/verification_repository.py`）。**
