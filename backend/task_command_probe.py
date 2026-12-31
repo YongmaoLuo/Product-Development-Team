@@ -84,9 +84,14 @@ feature is simply not written yet.  So every signature is anchored:
   system's shape — a program complaining about a path, ``sh: 1:
   ./x.sh: Permission denied``;
 * and when the output carries the marks of a **test run** (pytest's
-  ``FAILED``, its summary, an ``AssertionError``), no phrase in it is
-  read as an environment signature at all: the runner started, so the
-  environment the command needed is there.
+  ``FAILED``, its summary, its ``E`` lines), the output is the
+  test's own text and no phrase in it is read as an environment
+  signature — only pytest's **own** rendering of an exception
+  (``E   ModuleNotFoundError: No module named 'x'``, in whatever
+  width the traceback style writes it) is.  The runner started, so the
+  environment the command needed is there; a captured subprocess's
+  complaint (``<python>: No module named 'x'``) is the test asserting
+  on an error path, not the environment breaking.
 
 What is deliberately NOT reported
 --------------------------------
@@ -228,14 +233,30 @@ _FALSEY = {"0", "false", "no", "off", "none"}
 #: ``No module named 'x'`` — the interpreter could not find a module.
 #:
 #: Anchored to the **line** the interpreter wrote it on: the last line
-#: of a traceback (``ModuleNotFoundError: No module named 'x'``) or
-#: pytest's rendering of the same line (``E   ModuleNotFoundError:
-#: …``).  A bare substring would also match an assertion that merely
-#: *mentions* the phrase — and an assertion is the task, not the
-#: environment.
+#: of a traceback (``ModuleNotFoundError: No module named 'x'``), the
+#: interpreter's own line when ``-m`` cannot find the module
+#: (``/usr/bin/python3: No module named 'x'``) or pytest's rendering of
+#: the same line (``E   ModuleNotFoundError: …``).  A bare substring
+#: would also match an assertion that merely *mentions* the phrase —
+#: and an assertion is the task, not the environment.
+#:
+#: The prefix in front of the phrase is what tells the two apart: the
+#: interpreter's own name is the environment's, an exception's name is
+#: the test's.  ``_INTERPRETER_PREFIX_RE`` holds that rule, so the
+#: shape of the prefix — not its mere presence — decides.
 _MISSING_MODULE_LINE_RE = re.compile(
-    r"^(?:E\s+)?(?:ModuleNotFoundError|ImportError):"
+    r"^(?:E\s+)?(?:(?:ModuleNotFoundError|ImportError):"
+    r"|(?P<interpreter>[^\s:]+):)"
     r" No module named ['\"]?(?P<module>[A-Za-z_][A-Za-z0-9_.]*)['\"]?"
+)
+
+#: What an interpreter's own prefix looks like: the name it answers to
+#: (``python3``, ``python3.11``), with or without the directory it
+#: lives in (``/usr/bin/python3``).  An exception's name
+#: (``AssertionError``) is neither — and an exception whose *message*
+#: quotes the phrase is the test's own text, not the environment's.
+_INTERPRETER_PREFIX_RE = re.compile(
+    r"^(?:.*[/\\])?(?:python|pypy)[\d.]*$", re.IGNORECASE
 )
 
 #: ``cannot import name 'y' from 'x'`` — the base module is there, the
@@ -252,7 +273,7 @@ _SHELL_PREFIX_RE = re.compile(r"^(?P<prog>[^:\s]+):")
 
 #: The names a shell answers to.  A line that starts with one of these
 #: is the **shell** talking; a line that starts with anything else
-#: (``cat:``, ``E   ``, ``AssertionError:``) is somebody else.
+#: (``cat:``, ``E``, ``AssertionError:``) is somebody else.
 _SHELL_NAMES = {
     "sh", "bash", "dash", "zsh", "ksh", "ksh93", "mksh", "ash", "busybox",
     "csh", "tcsh", "shell",
@@ -267,12 +288,20 @@ _COMMAND_NOT_FOUND_RES = (
 )
 
 #: The binary the shell named in its complaint.
+#:
+#: The name may be an **absolute path** (``/opt/pdt_missing_tool_xyz``):
+#: dash says ``/bin/sh: 1: /opt/pdt_missing_tool_xyz: not found`` and
+#: bash says ``bash: /opt/pdt_missing_tool_xyz: No such file or
+#: directory``, so a first character that has to be a letter or a digit
+#: would capture nothing at all on the shell that spells it that way —
+#: and a complaint that does not name the binary is a complaint about
+#: nothing.
 _SHELL_NOT_FOUND_RES = (
     re.compile(
-        r"(?:^|[\s:;])(?P<binary>[A-Za-z0-9_][A-Za-z0-9_./+-]*): not found\b"
+        r"(?:^|[\s:;])(?P<binary>[A-Za-z0-9_/][A-Za-z0-9_./+-]*): not found\b"
     ),
     re.compile(
-        r"(?:^|[\s:;])(?P<binary>[A-Za-z0-9_][A-Za-z0-9_./+-]*):"
+        r"(?:^|[\s:;])(?P<binary>[A-Za-z0-9_/][A-Za-z0-9_./+-]*):"
         r" command not found\b",
         re.IGNORECASE,
     ),
@@ -290,7 +319,7 @@ _OS_ERROR_RE = re.compile(
 )
 
 #: A line that is **test output**, not a runtime error: pytest's own
-#: markers (``E   ``, ``>   ``), its summary (``FAILED ``) and
+#: markers (``E``, ``>   ``), its summary (``FAILED ``) and
 #: Python's exception lines (``AssertionError: …``).  A phrase that
 #: only ever appears in such a line is the test's own text — the
 #: unimplemented feature, which must not be killed.
@@ -301,17 +330,72 @@ _TEST_OUTPUT_RE = re.compile(
 )
 
 #: The marks a failing test run leaves in its output.
+#:
+#: A bare ``ModuleNotFoundError:`` line is **not** one of them: that is
+#: what any Python program prints when an import fails.  Treating it
+#: as the mark of a test run would make the rule it feeds ("only
+#: pytest's own rendering is a signature") swallow the interpreter's
+#: own complaint — the very finding the probe exists for.
 _PYTEST_MARKER_RE = re.compile(
     r"(?m)^(?:=+\s*)?(?:FAILURES|ERRORS)\s*=+$"
     r"|^\s*short test summary info"
     r"|^(?:FAILED|ERROR|PASSED|SKIPPED)\s+\S"
     r"|^\s*E\s+\S"
-    r"|^(?:AssertionError|ModuleNotFoundError|ImportError)\b"
 )
+
+#: pytest's own line in a failure: the letter ``E`` and the gutter the
+#: line is written in (``E   ModuleNotFoundError: No module named 'x'``).
+#:
+#: The gutter is **not** a fixed width.  ``--tb=short`` writes it three
+#: spaces wide; the default (long) traceback writes it as wide as the
+#: source it quotes is indented — seven spaces for a statement in a
+#: function body, fifteen for one nested three levels deep — and a
+#: collection error writes it three whatever the style.  A rule that
+#: names a width reads one machine's traceback and misses another's:
+#: the same command failed on the laptop and passed on the runner
+#: because the runner had no traceback style configured.
+#:
+#: What does not change is the **order**: the exception is the
+#: shallowest line of its block, and the continuation of a multi-line
+#: assertion message is indented one level deeper than the exception it
+#: belongs to (``E     ModuleNotFoundError: …`` against ``E
+#: AssertionError: …``).  That difference is the whole difference
+#: between "the environment is broken" and "the feature is not written
+#: yet".
+_PYTEST_E_LINE_RE = re.compile(r"^E(?=\s|$)")
+
+#: An exception's own line, **without** pytest's ``E`` prefix — the
+#: shape a collection error takes in a pytest that does not prefix it.
+_EXCEPTION_LINE_RE = re.compile(r"^(?:ModuleNotFoundError|ImportError)\b")
+
+#: The marker of a collection error.  pytest writes the header inside
+#: a rule of its own (``____ ERROR collecting tests/x.py ____``), so
+#: the marker is looked for anywhere in the line.
+_COLLECTION_ERROR_RE = re.compile(r"\bERROR collecting\b")
 
 #: ``<path>: No such file or directory``.
 _NO_SUCH_FILE_RE = re.compile(
     r"(?P<path>[^\s:]+): No such file or directory"
+)
+
+#: A wrapper that could not run the program it was given, **without
+#: naming it**.
+#:
+#: uutils coreutils' ``timeout`` writes ``timeout: failed to execute
+#: process: No such file or directory``: the word before the colon is
+#: the wrapper's own vocabulary — *process*, not the name of anything.
+#: Read as a path it is a bare name in no command position, so the
+#: probe would call the missing program a file of the plan's own and
+#: lose the exit code that says the environment could not run it.
+#:
+#: GNU's ``timeout`` names the program instead (``failed to run command
+#: 'name'``), which the ordinary ``<path>: No such file or directory``
+#: rule reads correctly; this rule must leave that spelling alone.
+#:
+#: The word after ``execute`` is a **bare** name — no slash, no quotes —
+#: so a wrapper that does name its program is still read as a path.
+_UNNAMED_WRAPPER_COMPLAINT_RE = re.compile(
+    r"failed to execute\s+(?:the\s+)?(?P<what>[A-Za-z][A-Za-z0-9_-]*)\s*:",
 )
 
 #: Python's own way of saying the *script* is not there.  That is the
@@ -629,29 +713,230 @@ def _split_segments(script: str) -> List[str]:
 #: Words that introduce the real command rather than being it.
 _COMMAND_WRAPPERS = {
     "sudo", "doas", "env", "time", "nice", "nohup", "command", "exec",
+    "xargs",
 }
+
+#: The shells that run a **script** they were handed (``bash -c '…'``).
+#:
+#: A shell in this list is not the program a command runs — it is the
+#: door the *script* is read through, and the program that script asks
+#: for is the one that may be missing.  So the script has to be read
+#: through it, or the shell is the only program the probe ever sees —
+#: and the shell is never what went missing.
+_SHELL_NAMES = ("bash", "sh", "zsh", "ksh", "dash")
 
 #: ``NAME=value`` — an environment assignment, not the command.
 _ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
+#: ``timeout``'s own argument: the duration it waits (``5``, ``0.5``,
+#: ``30s``).
+_DURATION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?[smhd]?$")
 
-def _head_token(segment: str) -> str:
-    """The first word of a command segment — the program it runs."""
-    try:
-        tokens = shlex.split(segment)
-    except ValueError:
-        tokens = segment.split()
-    for token in tokens:
+#: The options that take an argument **of their own** — a separate
+#: token — per wrapper: ``xargs -I {} cat``, ``sudo -u root cat``,
+#: ``env -u VAR cat``, ``timeout -s KILL 5 cat``.
+#:
+#: The spellings are listed **exactly**, because the three ways of
+#: writing an option are three different things:
+#:
+#: * ``nice -n 10 pytest`` — the argument is the **next token**;
+#: * ``nice -n10 pytest`` — the argument is **attached**, so the next
+#:   token is the command;
+#: * ``nice --adjustment=10 pytest`` — the argument is attached, too.
+#:
+#: A probe that cannot tell those apart eats the command and calls the
+#: option's argument the program the command runs.  The missing
+#: binary is then "not in command position", the probe reads it as
+#: the plan's own future, and the environment's defect goes
+#: unreported — a wrapper that hides a missing program, which is the
+#: one thing a wrapper must not do.
+#:
+#: They are listed per wrapper because the same letter means different
+#: things to different programs: ``-i`` is an argument to ``xargs`` and
+#: a flag to ``env``, and skipping the wrong token loses the command
+#: the segment actually runs.
+_WRAPPER_OPTIONS_WITH_ARGUMENT = {
+    "doas": {"-u", "--user"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "nice": {"-n", "--adjustment"},
+    "sudo": {
+        "-u", "--user", "-g", "--group", "-h", "--host", "-p", "--prompt",
+        "-C", "--close-from", "-T", "--command-timeout", "-R", "--chroot",
+        "-D", "--chdir", "-U", "--other-user",
+    },
+    "time": {"-f", "--format", "-o", "--output"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "xargs": {
+        "-I", "--replace", "-L", "--max-lines", "-n", "--max-args",
+        "-P", "--max-procs", "-E", "--eof-str", "-s", "--max-replace-arg",
+        "-a", "--arg-file", "-d", "--delimiter",
+    },
+}
+
+
+def _option_takes_the_next_token(token: str, with_argument: Set[str]) -> bool:
+    """Does this option take the **next** token as its argument?
+
+    Three spellings, three answers:
+
+    * ``-n`` — the argument is the next token (``nice -n 10 pytest``);
+    * ``-n10`` — the argument is attached, so the next token is the
+      command (``nice -n10 pytest``);
+    * ``--adjustment=10`` — the argument is attached, too.
+    """
+    if token in with_argument:
+        return True
+    if token.startswith("--"):
+        # A long option: its argument is either attached (``--unset=FOO``)
+        # or it does not take one at all.
+        return False
+    if len(token) > 2:
+        # A cluster of short options (``-Eu``) or a short option with
+        # its argument attached (``-n10``).  The argument of the last
+        # letter that takes one is the next token only when the cluster
+        # ends with that letter; otherwise it is attached to it.
+        letters = token[1:]
+        for position, letter in enumerate(letters):
+            if f"-{letter}" not in with_argument:
+                continue
+            return position == len(letters) - 1
+    return False
+
+
+def _skip_duration(tokens: List[str], index: int) -> int:
+    """Skip ``timeout``'s own arguments — its options and its duration.
+
+    ``timeout`` takes two kinds of argument of its own: its options
+    (``-s KILL``, ``--kill-after 1``) and the duration it waits
+    (``5``, ``0.5``, ``30s``).  The signal name is neither an option
+    nor a duration, so a parser that knows only those two words stops
+    on it and calls it the program the command runs.
+    """
+    with_argument = _WRAPPER_OPTIONS_WITH_ARGUMENT["timeout"]
+    while index < len(tokens):
+        candidate = tokens[index]
+        if candidate.startswith("-"):
+            index += 1
+            if _option_takes_the_next_token(candidate, with_argument):
+                index += 1
+            continue
+        if _DURATION_RE.match(candidate):
+            index += 1
+            continue
+        break
+    return index
+
+
+def _skip_options(
+    tokens: List[str],
+    index: int,
+    with_argument: Set[str],
+) -> int:
+    """Skip a wrapper's own options — and the arguments they take."""
+    while index < len(tokens):
+        candidate = tokens[index]
+        if not candidate.startswith("-"):
+            break
+        index += 1
+        if _option_takes_the_next_token(candidate, with_argument):
+            index += 1
+    return index
+
+
+def _program_index(tokens: Sequence[str]) -> int:
+    """The index of the token that is the program of this segment.
+
+    The program is the token :func:`_head_token` returns — the wrapper
+    is unwrapped, because the program a wrapper runs is the program the
+    segment runs.  ``-1`` when the segment names no program at all.
+    """
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        index += 1
         if not token:
             continue
         if _ASSIGNMENT_RE.match(token):
             continue
-        if token.lower() in _COMMAND_WRAPPERS:
+        lowered = token.lower()
+        if lowered == "timeout":
+            index = _skip_duration(tokens, index)
+            continue
+        if lowered in _COMMAND_WRAPPERS:
+            index = _skip_options(
+                tokens,
+                index,
+                _WRAPPER_OPTIONS_WITH_ARGUMENT.get(lowered, set()),
+            )
             continue
         if token.startswith("-"):
             continue
-        return token
-    return ""
+        return index - 1
+    return -1
+
+
+def _head_token(segment: str) -> str:
+    """The first word of a command segment — the program it runs.
+
+    A wrapper is unwrapped, because the program a wrapper runs is the
+    program the segment runs: ``timeout 5 pytest`` runs ``pytest``,
+    ``xargs -0 pytest`` runs ``pytest``.  A wrapper that carries its own
+    arguments (``timeout``'s duration, ``xargs``' options, ``sudo``'s
+    user) must not be mistaken for the command either.
+    """
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        tokens = segment.split()
+    index = _program_index(tokens)
+    if index < 0:
+        return ""
+    return tokens[index]
+
+
+def _shell_script(tokens: Sequence[str], index: int) -> Optional[str]:
+    """The script a shell at ``index`` was asked to run.
+
+    ``bash -c 'timeout 5 ./run.sh'`` hands the shell a **script**, and
+    the program the shell was asked to run is the one *inside* it.  The
+    script is the token that follows the ``-c``.
+    """
+    if index < 0 or index >= len(tokens):
+        return None
+    if tokens[index].lower() not in _SHELL_NAMES:
+        return None
+    if index + 2 >= len(tokens) or tokens[index + 1] != "-c":
+        return None
+    return tokens[index + 2]
+
+
+def _expand_shell_wrappers(segment: str, depth: int = 3) -> List[str]:
+    """The segment, and the scripts the shell wrappers in it were given.
+
+    A shell wrapper does not run a program of its own — it runs the
+    **script** it was handed (``bash -c 'timeout 5 ./run.sh'``), and the
+    program that script asks for is the one that may be missing.  So a
+    caller that looks for the programs a command was asked to run has to
+    look inside those scripts too: otherwise the shell is the only
+    program it ever sees, and the shell is never what went missing.
+
+    The scripts are read **through the shell**, one level at a time,
+    and the depth is bounded — a shell inside a shell inside a shell is
+    as deep as this goes.
+    """
+    pieces = [segment]
+    if depth <= 0:
+        return pieces
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        return pieces
+    script = _shell_script(tokens, _program_index(tokens))
+    if not script:
+        return pieces
+    for inner in _split_segments(script):
+        pieces.extend(_expand_shell_wrappers(inner, depth - 1))
+    return pieces
 
 
 def _command_heads(command: str) -> Set[str]:
@@ -670,10 +955,63 @@ def _command_heads(command: str) -> Set[str]:
         script = match.group("script")
     heads: Set[str] = set()
     for segment in _split_segments(script):
-        head = _head_token(segment)
-        if head:
-            heads.add(head)
+        for piece in _expand_shell_wrappers(segment):
+            head = _head_token(piece)
+            if head:
+                heads.add(head)
     return heads
+
+
+def _starts_with_a_wrapper(tokens: Sequence[str]) -> bool:
+    """Does this command segment begin with a wrapper?
+
+    ``timeout`` is not in :data:`_COMMAND_WRAPPERS` — it is unwrapped
+    by its own rule, which also knows its duration — so it is named
+    here.
+    """
+    for token in tokens:
+        if not token or _ASSIGNMENT_RE.match(token):
+            continue
+        lowered = token.lower()
+        return lowered == "timeout" or lowered in _COMMAND_WRAPPERS
+    return False
+
+
+def _wrapper_programs(command: str) -> List[str]:
+    """The programs the wrappers of this command were asked to run.
+
+    A wrapper's complaint is about **one** program — the one it was
+    handed — so the program in question is the head of the segment that
+    *begins* with a wrapper.  The heads of the whole command would mix
+    in the heads of the segments that have nothing to do with the
+    complaint: in ``cd somewhere && timeout 5 ./run.sh`` the head of
+    the first segment is ``cd``, a program of the environment, and it
+    would drown the plan's own ``./run.sh``.
+
+    A shell wrapper is read **through**: ``timeout 5 bash -c 'timeout 5
+    ./run.sh'`` asks the outer wrapper for ``bash`` and the inner one
+    for ``./run.sh``, and the program that may be missing is the inner
+    one.  Collecting only ``bash`` would answer the complaint with the
+    shell — a program that is there — and hide the plan's own script
+    behind it.
+    """
+    script = (command or "").strip()
+    match = _SHELL_WRAPPER_RE.match(script)
+    if match:
+        script = match.group("script")
+    programs: List[str] = []
+    for segment in _split_segments(script):
+        for piece in _expand_shell_wrappers(segment):
+            try:
+                tokens = shlex.split(piece)
+            except ValueError:
+                tokens = piece.split()
+            if not _starts_with_a_wrapper(tokens):
+                continue
+            program = _head_token(piece)
+            if program:
+                programs.append(program)
+    return programs
 
 
 def _is_environment_executable(
@@ -772,7 +1110,7 @@ def _is_shell_error_line(line: str) -> bool:
 
     A shell prefixes its errors with its name (``sh:``, ``bash:``,
     ``/bin/sh:``).  A program prefixes its own (``cat:``), a test
-    framework prefixes its (``E   ``), and Python prefixes its
+    framework prefixes its (``E``), and Python prefixes its
     (``AssertionError:``) — only the first group is the shell.
     """
     match = _SHELL_PREFIX_RE.match(line.strip())
@@ -792,6 +1130,76 @@ def _has_pytest_markers(text: str) -> bool:
     phrase in it must not be read as an environment signature.
     """
     return bool(_PYTEST_MARKER_RE.search(text or ""))
+
+
+def _e_gutter_width(line: str) -> int:
+    """How wide is the gutter pytest wrote this line in?
+
+    The width of the ``E`` gutter — the spaces between the letter and
+    the text — is what tells an exception from the continuation of the
+    message it carries, but only *relative* to the other lines of the
+    same block: the gutter is three spaces wide under ``--tb=short``
+    and as wide as the quoted source is indented under the default
+    traceback.
+    """
+    body = line[1:].lstrip()
+    return len(line) - len(body) - 1
+
+
+def _pytest_exception_lines(lines: Sequence[str]) -> Set[int]:
+    """The lines pytest wrote an **exception** on.
+
+    pytest writes the exception of a failure on a line of its own, in
+    the ``E`` gutter, and indents the continuation of a multi-line
+    assertion message one level **deeper** than that line.  The gutter
+    is not a fixed width — three spaces under ``--tb=short``, as wide
+    as the quoted source is indented under the default traceback — so
+    the exception is found by its place in the block: it is the
+    **shallowest** line of the block it belongs to, and the message's
+    continuation is deeper.
+
+    The blocks are the runs of ``E`` lines pytest writes for one
+    failure: the exception, the continuation of its message, the
+    assertion's own detail (``E       assert False``).
+
+    A line that is **not** pytest's rendering is not the interpreter's
+    traceback either, inside a test run: it is the test's own captured
+    output — the complaint of a subprocess the test ran, say.  A
+    failing test that runs ``python -m <missing>`` and asserts on the
+    result is the *task*, not the environment, and the captured
+    ``<python>: No module named <x>`` must not be read as the
+    environment's complaint.
+
+    One more section writes an exception on a line of its own: the
+    collection error, which pytest writes without the ``E`` in front
+    of it (``ModuleNotFoundError: No module named 'x'``).  Nowhere
+    else in a test run's output does one stand on its own.
+    """
+    blocks: List[List[int]] = []
+    block: List[int] = []
+    for index, line in enumerate(lines):
+        if _PYTEST_E_LINE_RE.match(line):
+            block.append(index)
+        elif block:
+            blocks.append(block)
+            block = []
+    if block:
+        blocks.append(block)
+
+    exception_lines: Set[int] = set()
+    for block in blocks:
+        shallowest = min(_e_gutter_width(lines[i]) for i in block)
+        exception_lines.update(
+            i for i in block if _e_gutter_width(lines[i]) == shallowest
+        )
+
+    if any(_COLLECTION_ERROR_RE.search(line) for line in lines):
+        exception_lines.update(
+            index
+            for index, line in enumerate(lines)
+            if _EXCEPTION_LINE_RE.match(line)
+        )
+    return exception_lines
 
 
 def _text_signature(
@@ -814,25 +1222,44 @@ def _text_signature(
     """
     lines = (text or "").splitlines()
     pytest_output = _has_pytest_markers(text)
+    #: The lines pytest wrote an exception on — the only lines of a
+    #: test run's output that may be read as the environment's
+    #: complaint.
+    exception_lines = (
+        _pytest_exception_lines(lines) if pytest_output else set()
+    )
 
     # 1. A module the interpreter could not find.  The line is the
     #    interpreter's own, not a phrase the test happens to print.
-    for line in lines:
+    for index, line in enumerate(lines):
         match = _MISSING_MODULE_LINE_RE.match(line)
-        if match:
-            module = match.group("module")
-            if _is_third_party(module, planned, roots):
-                return ({
-                    "signature": "module_not_found",
-                    "detail": f"No module named '{module}'",
-                    "module": module,
-                }, False)
+        if not match:
+            continue
+        if match.group("interpreter") is not None:
+            # The interpreter's own line (``/usr/bin/python3: No module
+            # named 'x'``) — the shape ``-m`` fails in.  An exception
+            # that merely *quotes* the phrase is the test's text.
+            if not _INTERPRETER_PREFIX_RE.match(match.group("interpreter")):
+                continue
+        if pytest_output and index not in exception_lines:
+            # A continuation of a multi-line assertion message.
+            continue
+        module = match.group("module")
+        if not _is_third_party(module, planned, roots):
             # The plan owns it: an unimplemented task, not an environment.
+            continue
+        return ({
+            "signature": "module_not_found",
+            "detail": f"No module named '{module}'",
+            "module": module,
+        }, False)
 
     # 2. A name the environment's module does not carry.
-    for line in lines:
+    for index, line in enumerate(lines):
         match = _CANNOT_IMPORT_LINE_RE.match(line)
         if match:
+            if pytest_output and index not in exception_lines:
+                continue
             module = match.group("module")
             if _is_third_party(module, planned, roots):
                 return ({
@@ -891,25 +1318,81 @@ def _text_signature(
     # 5. An interpreter or binary that is not there.  A data file, a
     #    script or a path the plan owns is not the environment's.
     if not _PYTHON_CANNOT_OPEN_RE.search(text):
-        named_a_path = False
+        # A wrapper that could not run its program **without naming
+        # it** — uutils coreutils' ``timeout`` writes ``failed to
+        # execute process: No such file or directory``.  The word
+        # before the colon is the wrapper's own vocabulary, not a
+        # path: it must never be read as one, and it must never take
+        # the exit code away from the environment.
+        #
+        # A test run's own text is never read as the environment's
+        # complaint, so the rule does not apply to one.
+        complaint = (
+            None
+            if pytest_output
+            else _UNNAMED_WRAPPER_COMPLAINT_RE.search(text)
+        )
+        explained_by_the_plan = False
+        if complaint:
+            programs = _wrapper_programs(command)
+            if programs and any(
+                not _is_environment_executable(
+                    program, command, planned,
+                )
+                for program in programs
+            ):
+                # The complaint names nothing, so it does not say **which**
+                # wrapper's program went missing.  When one of the
+                # programs a wrapper was asked to run is the plan's own,
+                # that one is a possible answer — and the gate refuses
+                # only what is *clearly* the environment's.  So the
+                # missing program may be the plan's own script, and the
+                # exit code is the plan's business.
+                #
+                # This is the ambiguous case, and it is read fail-open:
+                # a command that chains two wrapped commands
+                # (``timeout 5 python3 -c '…' && timeout 5
+                # ./scripts/run.sh``) must not be refused because the
+                # *other* wrapper runs a program of the environment.
+                # Only when **every** program a wrapper was asked to run
+                # is a program of the environment does the exit code
+                # say the environment could not run the command.
+                explained_by_the_plan = True
         for match in _NO_SUCH_FILE_RE.finditer(text):
-            path = match.group("path")
-            named_a_path = True
+            if complaint is not None and (
+                complaint.start() <= match.start("path")
+                and match.end("path") <= complaint.end()
+            ):
+                # The wrapper's own word — the thing it could not
+                # execute, unnamed.  It is not a path.
+                continue
+            # A wrapper quotes the name it could not run (``timeout:
+            # failed to run command 'pytest': No such file or
+            # directory``), and the quotes are not part of the name.
+            path = match.group("path").strip("'\"‘’“”")
             if "/" not in path:
-                # A bare name is the shell's "not found", which case 3
-                # already answered.
+                # A bare name: either the shell's own "not found" (case
+                # 3 answered it) or a wrapper's complaint about the
+                # command it was asked to run.  When the name is in
+                # **command position** it is a program the environment
+                # does not carry, and the exit code says exactly that;
+                # only the plan's own file may take the exit code away.
+                if _is_environment_executable(path, command, planned):
+                    continue
+                explained_by_the_plan = True
                 continue
             if not _is_environment_executable(path, command, planned):
+                explained_by_the_plan = True
                 continue
             return ({
                 "signature": "executable_not_found",
                 "detail": f"{path}: No such file or directory",
                 "path": path,
             }, False)
-        if named_a_path:
-            # The shell named what it could not find, and what it named
-            # belongs to the plan: the non-zero exit is the plan's own
-            # business, not the environment's.
+        if explained_by_the_plan:
+            # What the shell could not find — or the program a wrapper
+            # was asked to run — belongs to the plan: the non-zero exit
+            # is the plan's own business, not the environment's.
             return (None, True)
 
     return (None, False)

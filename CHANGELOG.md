@@ -1313,13 +1313,19 @@ and this project adheres to
   environment's own words — "Permission denied", "command not found" —
   and a probe that read those words as an environment defect would
   refuse the very plans it exists to let through. So the module error
-  has to be the line the interpreter wrote it on, `command not found`
-  has to come on a shell's line, `Permission denied` has to come in the
+  has to be the line the interpreter wrote it on — its traceback line,
+  or the line it writes for a module `-m` could not find
+  (`/usr/bin/python3: No module named x`) — `command not found` has to
+  come on a shell's line, `Permission denied` has to come in the
   operating system's shape, and a command that **succeeded** is never a
   finding whatever it printed. A missing path is the environment's only
-  when the shell was asked to execute that path: a data file the plan
-  has not produced, a script it has not written and a file the command
-  only hands to another program are the plan's own business.
+  when it is an absolute path or a bare program name the shell was
+  asked to execute: a data file the plan has not produced, a script it
+  has not written, a relative path inside the repository (the
+  repository is the plan's) and a file the command only hands to
+  another program are the plan's own business. A wrapper does not
+  change that — `env`, `nohup`, `timeout` and `xargs` run a program,
+  so a program they could not run is the environment's.
   **All three doors get it.** The probe sits at the end of the shared
   pipeline, so the generated lane, the fast lane's import and the fast
   lane's revise are all covered; a hook in one route would have left
