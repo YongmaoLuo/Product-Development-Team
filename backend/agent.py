@@ -9362,6 +9362,15 @@ class AutonomousAgent:
         # completion path can always read it, even on a path that never
         # entered the loop body.
         baseline_sha = ""
+        # The commit this attempt STARTED on — read before the sub-agent
+        # runs, so it is the HEAD the attempt began from.  The baseline
+        # above is the task's own (recorded once, reused across
+        # attempts), and its range holds every commit made in the
+        # repository since the task's first attempt — including a
+        # sibling task's commits, because tasks in one micro-layer run
+        # concurrently.  This one is scoped to THIS attempt, and it is
+        # what tells the task's own work apart from a sibling's.
+        attempt_start_sha = ""
         for attempt in range(max_retries + 1):
             if attempt >= max_retries and not extra_attempt_granted:
                 break
@@ -9574,6 +9583,15 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 # THIS attempt produced. The baseline is the existing
                 # checkpoint HEAD — see ``_capture_attempt_baseline``.
                 baseline_sha = self._capture_attempt_baseline(task)
+                # The HEAD this attempt starts on, read in pure Python
+                # (no subprocess) and BEFORE the sub-agent runs — so it
+                # is the commit the attempt began from.  The baseline
+                # above is recorded once per task and reused across
+                # attempts, so its range also holds a sibling task's
+                # commits; this one is scoped to this attempt.
+                attempt_start_sha = _read_git_head_sha(
+                    getattr(task, "project_dir", None) or self.project_dir
+                )
 
                 print("Coding tool is coding...")
                 coder_response = None
@@ -10980,7 +10998,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                             try:
                                 prior_sha = (
                                     self._record_unattributed_sub_agent_commit(
-                                        task, baseline_sha
+                                        task, baseline_sha, attempt_start_sha
                                     )
                                 )
                             except Exception as marker_exc:  # noqa: BLE001
@@ -12799,7 +12817,9 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
     #: project directory. The same file the ``commit-msg`` hook runs.
     _COMMIT_MSG_CHECK_REL: tuple = ("scripts", "check_commit_msg.py")
 
-    def _commit_message_violation(self, message: str) -> str | None:
+    def _commit_message_violation(
+        self, message: str, project_dir=None
+    ) -> str | None:
         """Return why *message* breaks the repository's commit rules, or ``None``.
 
         The rule lives in ``scripts/check_commit_msg.py`` -- the script
@@ -12809,6 +12829,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         second copy to keep in sync, and the whole point of the rule is
         that it is the same rule everywhere.
 
+        ``project_dir`` names the repository whose rule is checked; it
+        defaults to the agent's own directory.  A repair task works in
+        a repository of its own, and that repository's rule is the one
+        its commits have to satisfy.
+
         Returns the checker's own diagnostics (which redact the offending
         text), or ``None`` when the message is acceptable -- including
         when the rule could not be evaluated at all. A check that cannot
@@ -12816,7 +12841,8 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         checker is missing would be a worse failure than the one this
         prevents.
         """
-        project_dir = getattr(self, "project_dir", None)
+        if project_dir is None:
+            project_dir = getattr(self, "project_dir", None)
         if not project_dir:
             return None
         script = Path(project_dir).joinpath(*self._COMMIT_MSG_CHECK_REL)
@@ -13197,23 +13223,50 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             return None
         return path
 
-    def _commits_after_baseline(self, task, baseline: str) -> List[str]:
-        """The commits made after ``baseline``, newest first.
+    def _task_commit_candidates(
+        self, task, baseline: str, attempt_start: str
+    ) -> List[str]:
+        """The commits this task may name as its own work, newest first.
 
-        ``baseline`` is the commit this attempt started on (see
-        :meth:`_capture_attempt_baseline`), so ``baseline..HEAD`` is
-        the work THIS attempt produced — committed or not.
+        The question this answers is NOT "what was committed since the
+        baseline" — it is "which of those commits is THIS task's work".
+        The two differ, and the difference is the whole point:
 
-        The baseline has to be an ancestor of HEAD for the range to mean
-        anything.  When the history was rewritten under the attempt the
-        range would hold commits from before the task started — other
-        tasks' work — and a checkpoint commit naming them would
-        attribute somebody else's commits to this task.  HEAD is not a
-        guess, and neither is the range.
+        * the baseline is recorded ONCE per task and reused across
+          attempts and restarts (:meth:`_capture_attempt_baseline`), so
+          its range holds everything that happened in the repository
+          since this task's first attempt — including a SIBLING task's
+          commits, because tasks in one micro-layer run concurrently;
+        * a commit that carries another task's tag belongs to that
+          task, and a commit that touches no path of this task's own
+          change set is not this task's work either.
 
-        ``[]`` when the baseline is unknown, when the directory is not
-        a repository, when the baseline is not an ancestor of HEAD, or
-        when git fails or times out.  Never raises.
+        So a commit qualifies only when ALL of these hold:
+
+        1. it lies in the task's history range, and the baseline is an
+           ancestor of HEAD (otherwise the range means nothing);
+        2. its subject does not name ANOTHER task's lineage — a commit
+           tagged ``[task-<other>]`` is that task's commit, and a commit
+           tagged with a member of THIS task's own family is the
+           family's work, which is this task's work (the same rule
+           :meth:`_paths_owned_by_other_tasks` applies);
+        3. it introduced at least one path of THIS task's own change set
+           — ``_changed_paths_since_baseline``, which already excludes
+           the runtime's own artefacts and the paths another task
+           demonstrably owns;
+        4. and an UNTAGGED commit from an EARLIER attempt is accepted
+           only when it introduced a path this task DECLARES.  The
+           timing cannot attribute that commit (the attempt window is
+           this attempt's), but the task's own claim on those files
+           can.  An untagged commit made during THIS attempt needs no
+           such claim: the attempt window already places it here, and
+           the change-set gate reads its paths as this task's own for
+           the same reason (an untagged commit is never taken away
+           from anybody).
+
+        ``[]`` when there is no candidate at all — in particular when
+        the task committed nothing and a sibling's commit is what the
+        range holds.  Never raises.
         """
         import subprocess
 
@@ -13222,6 +13275,12 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         repo_dir = self._task_repo_dir(task)
         if repo_dir is None:
             return []
+        # The window is the commits made during THIS attempt.  When the
+        # attempt's own starting HEAD could not be read, the task's
+        # baseline is the next best scope: it is a commit this task
+        # started from, and it is older than the attempt's window, so
+        # it can only admit MORE candidates, never fewer.
+        window_start = attempt_start or baseline
         try:
             ancestor = subprocess.run(
                 ["git", "merge-base", "--is-ancestor", baseline, "HEAD"],
@@ -13232,8 +13291,25 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             )
             if ancestor.returncode != 0:
                 return []
-            proc = subprocess.run(
-                ["git", "log", "--format=%H", f"{baseline}..HEAD"],
+            commits = subprocess.run(
+                [
+                    "git",
+                    "log",
+                    "--format=%x01%H%x02%s",
+                    "--name-only",
+                    f"{baseline}..HEAD",
+                    "--",
+                ],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=15,
+            )
+            if commits.returncode != 0:
+                return []
+            window = subprocess.run(
+                ["git", "log", "--format=%H", f"{window_start}..HEAD"],
                 cwd=str(repo_dir),
                 capture_output=True,
                 text=True,
@@ -13242,16 +13318,66 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             )
         except Exception:  # noqa: BLE001 - an unreadable history is "no commit"
             return []
-        if proc.returncode != 0:
+        if commits.returncode != 0:
             return []
-        return [
+
+        own_paths = {
+            norm
+            for norm in (
+                _normalise_repo_path(path)
+                for path in self._changed_paths_since_baseline(task, baseline)
+            )
+            if norm
+        }
+        declared = _declared_modification_files(task) or []
+        declared_paths = {
+            norm
+            for norm in (_normalise_repo_path(path) for path in declared)
+            if norm
+        }
+        my_lineage = self._ownership_lineage_id(getattr(task, "id", "") or "")
+        in_window = {
             line.strip()
-            for line in (proc.stdout or "").split("\n")
+            for line in (window.stdout or "").split("\n")
             if line.strip()
-        ]
+        } if window.returncode == 0 else set()
+
+        candidates: list[str] = []
+        for chunk in (commits.stdout or "").split("\x01"):
+            if not chunk.strip():
+                continue
+            head, sep, rest = chunk.partition("\x02")
+            sha = head.strip()
+            if not sep or not sha:
+                continue
+            lines = rest.split("\n")
+            subject = lines[0].strip() if lines else ""
+            paths = {
+                norm
+                for norm in (
+                    _normalise_repo_path(line.strip()) for line in lines[1:]
+                )
+                if norm
+            }
+            # (2) a commit tagged for another task is that task's commit.
+            match = re.match(r"^\[task-([^\]]+)\]", subject)
+            if match:
+                tag_lineage = self._ownership_lineage_id(match.group(1))
+                if tag_lineage != my_lineage:
+                    continue
+            # (3) the commit has to carry this task's own work.
+            if not (paths & own_paths):
+                continue
+            # (4) an untagged commit from an earlier attempt is only
+            # attributable through the task's own declaration.
+            if not match and sha not in in_window:
+                if not (paths & declared_paths):
+                    continue
+            candidates.append(sha)
+        return candidates
 
     def _record_unattributed_sub_agent_commit(
-        self, task: SubTask, baseline: str
+        self, task: SubTask, baseline: str, attempt_start: str
     ) -> Optional[str]:
         """Write this task's own checkpoint commit for work committed untagged.
 
@@ -13278,9 +13404,9 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         task.
 
         Returns the SHA of the checkpoint commit, or ``None`` when there
-        is nothing to record: no commit was made since the baseline, the
-        repository cannot be read, or the commit could not be written.
-        Never raises.
+        is nothing to record: this task committed nothing of its own,
+        the repository cannot be read, or the commit could not be
+        written.  Never raises.
         """
         repo_dir = self._task_repo_dir(task)
         if repo_dir is None:
@@ -13292,12 +13418,19 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         # be invisible to that lookup, so it is not written at all.
         if not (repo_dir / ".git").exists():
             return None
-        new_commits = self._commits_after_baseline(task, baseline)
+        # Only commits that are THIS task's own work may be named.  A
+        # sibling task's commit in the same repository is not this task's
+        # deliverable, and a checkpoint commit that stands for it would
+        # stamp a delivered task with another task's work as its
+        # evidence — the same misattribution this whole mechanism
+        # exists to prevent.
+        new_commits = self._task_commit_candidates(
+            task, baseline, attempt_start
+        )
         if not new_commits:
-            # Nothing was committed during this attempt, so there is no
-            # work to record.  A checkpoint commit that records nothing
-            # would put output evidence on a row that has no
-            # deliverable.
+            # This task committed nothing of its own, so there is no work
+            # to record.  A checkpoint commit that records nothing would
+            # put output evidence on a row that has no deliverable.
             return None
         newest = new_commits[0]
         message = (
@@ -13308,6 +13441,14 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             "\n"
             f"Recorded commit: {newest}\n"
         )
+        if len(new_commits) > 1:
+            # Every commit this stands for is named, not only the newest
+            # one: a reader who wants to know what the work was has to
+            # be able to find all of it.
+            message += (
+                "\n"
+                f"Recorded commits: {', '.join(new_commits)}\n"
+            )
         # The same rule every other commit of ours is held to: a plan id
         # is not allowed into a message that is public history.
         scrubbed = scrub_plan_ids(message)
@@ -13329,7 +13470,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     data={"recorded_commits": new_commits},
                 )
             return None
-        violation = self._commit_message_violation(message)
+        violation = self._commit_message_violation(message, repo_dir)
         if violation is not None:
             if self.logger:
                 self.logger.warning(

@@ -544,6 +544,139 @@ def test_an_untagged_commit_is_never_written_back_as_its_own_sha(repo: Path):
     )
 
 
+def test_a_sibling_commit_after_a_stale_baseline_records_no_commit_sha(
+    repo: Path,
+):
+    """A sibling task's commit is not this task's work.
+
+    The task's baseline is recorded ONCE per task and reused across
+    attempts and restarts, so the range it names holds every commit
+    made in the repository since the task's first attempt — and tasks
+    in one micro-layer run concurrently, so that range holds a SIBLING
+    task's commits too.
+
+    This task committed nothing.  The commit in its range belongs to a
+    sibling, so there is nothing of this task's to record: no
+    checkpoint commit, and no ``commit_sha``.  A checkpoint commit that
+    named the sibling's commit would stamp a delivered task with
+    another task's work as its evidence — the same misattribution the
+    whole mechanism exists to prevent, in the opposite direction.
+    """
+    task_id = f"writeback-sibling-{uuid.uuid4().hex[:10]}"
+    agent = _make_agent(
+        repo, on_query=lambda *_a, **_k: "Done.\nTEST_RESULT: PASSED"
+    )
+    task = _make_task(task_id, declaration=["README.md"])
+
+    # This task's baseline is recorded now — its first attempt's HEAD.
+    agent._capture_attempt_baseline(task)
+    # A SIBLING task commits into the same repository, tagged as its own.
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "sibling.py").write_text(
+        "print('sibling')\n", encoding="utf-8"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "[task-sibling-other] sibling deliverable")
+
+    ok = agent._execute_task_with_retry(task, max_retries=1)
+
+    assert ok is True, (
+        "the task's declared deliverable is on disk, so the task completes — "
+        "the checkpoint commit is not what makes it complete"
+    )
+    assert _completed(agent, task)
+    assert _written_shas(agent) == [], (
+        "a sibling task's commit must not become this task's commit_sha: "
+        f"{_written_shas(agent)!r}"
+    )
+    assert _commit_count(repo) == 2, (
+        "no checkpoint commit may be written for a task that committed "
+        f"nothing of its own: {_commit_count(repo)} commits in the history"
+    )
+    subjects = [subject for _sha, subject in _history(repo)]
+    assert not any(
+        subject.startswith(f"[task-{task_id}]") for subject in subjects
+    ), f"a checkpoint commit was written for a task that committed nothing: {subjects!r}"
+
+
+def test_an_untagged_sibling_commit_after_a_stale_baseline_records_no_sha(
+    repo: Path,
+):
+    """An untagged sibling commit is not this task's work either.
+
+    The same situation, with the sibling's commit carrying no task tag.
+    An untagged commit is never taken away from anybody — that is the
+    rule the change-set gate follows, and it is why the sibling's paths
+    are still in this task's change set.  What separates the two commits
+    here is WHEN: the sibling's commit landed before this attempt
+    started, and an untagged commit from an earlier attempt is only
+    this task's when it touched a path this task DECLARES.  This task
+    declares nothing, so nothing in that range is its own.
+    """
+    task_id = f"writeback-untagged-sibling-{uuid.uuid4().hex[:10]}"
+    agent = _make_agent(
+        repo, on_query=lambda *_a, **_k: "Done.\nTEST_RESULT: PASSED"
+    )
+    task = _make_task(task_id)
+
+    agent._capture_attempt_baseline(task)
+    (repo / "src").mkdir(exist_ok=True)
+    (repo / "src" / "sibling.py").write_text(
+        "print('sibling')\n", encoding="utf-8"
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "implement the feature")
+
+    ok = agent._execute_task_with_retry(task, max_retries=1)
+
+    assert ok is True
+    assert _completed(agent, task)
+    assert _written_shas(agent) == [], (
+        "an untagged commit that landed before this attempt started is not "
+        f"this task's commit: {_written_shas(agent)!r}"
+    )
+    assert _commit_count(repo) == 2, (
+        "no checkpoint commit may be written for a task that committed "
+        f"nothing of its own: {_commit_count(repo)} commits in the history"
+    )
+
+
+def test_a_sibling_commit_during_the_attempt_records_no_commit_sha(
+    repo: Path,
+):
+    """A sibling committing CONCURRENTLY is not this task's work either.
+
+    Tasks in one micro-layer run at the same time, so a sibling can
+    commit while this task's sub-agent is running.  Its commit carries
+    the sibling's own tag, which is what says it is not this task's
+    commit — the same signal the change-set gate uses to keep the
+    sibling's paths out of this task's change set.
+    """
+    task_id = f"writeback-concurrent-sibling-{uuid.uuid4().hex[:10]}"
+    agent = _make_agent(
+        repo,
+        on_query=_committing_query(
+            repo,
+            {"src/sibling.py": "print('sibling')\n"},
+            "[task-sibling-other] sibling deliverable",
+        ),
+    )
+    task = _make_task(task_id, declaration=["README.md"])
+
+    ok = agent._execute_task_with_retry(task, max_retries=1)
+
+    assert ok is True
+    assert _completed(agent, task)
+    assert _written_shas(agent) == [], (
+        "a concurrent sibling's tagged commit must not become this task's "
+        f"commit_sha: {_written_shas(agent)!r}"
+    )
+    assert _commit_count(repo) == 2, (
+        "no checkpoint commit may be written for a task that committed "
+        f"nothing of its own: {_commit_count(repo)} commits in the history"
+    )
+
+
 def test_a_task_that_committed_nothing_records_no_commit_sha(repo: Path):
     """Nothing was committed → nothing is written.
 

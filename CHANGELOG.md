@@ -1116,6 +1116,16 @@ and this project adheres to
   task's commit: its SHA is never written back as the task's `commit_sha`,
   and the criterion itself — prefix, case-insensitive, subject only — is
   unchanged.
+  **And the commit it names has to be THIS task's work.** The task's
+  baseline is recorded once and reused across attempts and restarts, so
+  the range it names holds every commit made in the repository since the
+  task's first attempt — including a sibling task's commits, because
+  tasks in one micro-layer run concurrently. A commit tagged for another
+  task is that task's commit, a commit that touches no path of this
+  task's own change set is not this task's work, and an untagged commit
+  from an earlier attempt counts only when it touched a path the task
+  DECLARES. A task that committed nothing of its own therefore records
+  nothing — the checkpoint commit never stands for somebody else's work.
   **Nothing is written when the attempt committed nothing.** A task that
   produced no work keeps an empty `commit_sha` and gets no invented
   commit: a checkpoint commit that records nothing would put output
