@@ -207,7 +207,10 @@ def _tasks_payload(**overrides):
                 "id": "T1",
                 "title": "add the chart renderer",
                 "description": "## 背景\nthe reporting view has no chart",
-                "files_to_modify": ["backend/chart.py"],
+                "files_to_modify": [
+                    "backend/chart.py",
+                    "backend/tests/test_chart.py",
+                ],
                 "test_command": "pytest -q backend/tests/test_chart.py",
             },
             {
@@ -231,7 +234,10 @@ def _revised_payload():
             "id": "T1",
             "title": "add the chart renderer",
             "description": "## 背景\nthe reporting view has no chart",
-            "files_to_modify": ["backend/chart.py"],
+            "files_to_modify": [
+                "backend/chart.py",
+                "backend/tests/test_chart.py",
+            ],
             "test_command": "pytest -q backend/tests/test_chart.py",
         },
         {

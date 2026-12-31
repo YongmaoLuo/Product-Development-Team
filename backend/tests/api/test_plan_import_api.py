@@ -171,7 +171,10 @@ def _tasks_payload(**overrides):
                 "id": "T1",
                 "title": "add the chart renderer",
                 "description": "## 背景\nthe reporting view has no chart",
-                "files_to_modify": ["backend/chart.py"],
+                "files_to_modify": [
+                    "backend/chart.py",
+                    "backend/tests/test_chart.py",
+                ],
                 "test_command": "pytest -q backend/tests/test_chart.py",
             },
             {
@@ -273,7 +276,14 @@ def test_material_of_any_shape_lands_as_a_queued_plan(
     saved = json.loads(tasks_file.read_text(encoding="utf-8"))
     parsed = [SubTask(**row) for row in saved["tasks"]]
     assert [t.id for t in parsed] == ["T1", "T2"]
-    assert parsed[0].files_to_modify == ["backend/chart.py"]
+    # The task declares the test file its own command runs: the file is
+    # not on disk yet, so the task is expected to produce it, and the
+    # declaration has to say so (the generation-time coverage gate
+    # refuses a list where it does not).
+    assert parsed[0].files_to_modify == [
+        "backend/chart.py",
+        "backend/tests/test_chart.py",
+    ]
     assert parsed[0].test_command == "pytest -q backend/tests/test_chart.py"
     assert parsed[1].depends_on == ["T1"]
     assert all(t.project_dir == str(checkout) for t in parsed)
