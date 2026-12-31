@@ -37,6 +37,7 @@ loop 自动**恢复同一轮** —— 同一实例 20，实例的 ``head_sha`` �
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -58,6 +59,7 @@ from state_machine.repositories.verification_repository import (  # noqa: E402
 )
 from verification_executor import (  # noqa: E402
     REUSE_REASON_NOT_PASSED_THIS_ROUND,
+    VERDICT_HEAD_SHA_FIELD,
     VERDICT_INSTANCE_FIELD,
     VerificationExecutor,
     definition_fingerprint_for_vp,
@@ -131,16 +133,63 @@ def _plan_dir(tmp_path: Path) -> Path:
     return plan_dir
 
 
+def _git(repo: Path, *args: str) -> str:
+    """在 ``repo`` 里跑一条 git 命令，返回它的标准输出。"""
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _project_dir(plan_dir: Path) -> Path:
+    """这个计划要验的那棵树 —— 一个**真的** git 仓库。
+
+    2026-12-31：一条结论得说得出「它是在哪棵树上判出来的」，执行器也得能
+    读出「现在这棵树」。夹具里没有真树，量到的就是「答不出来」那条路（每条
+    结论都失效 → 全部重跑），而不是本文件要钉的那条：「树没动 → 恢复同一轮
+    不重跑本轮已有的结论」。
+    """
+    repo = plan_dir.parents[1] / "project"
+    if (repo / ".git").exists():
+        return repo
+    (repo / "backend" / "verification").mkdir(parents=True)
+    (repo / "backend" / "verification" / "module.py").write_text(
+        "scoped\n", encoding="utf-8",
+    )
+    (repo / "backend" / "server.py").write_text("server\n", encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "resumed-round@example.com")
+    _git(repo, "config", "user.name", "Resumed Round")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "initial")
+    return repo
+
+
+def _head_sha(plan_dir: Path) -> str:
+    """那棵树现在的 HEAD。"""
+    return _git(_project_dir(plan_dir), "rev-parse", "HEAD")
+
+
 def _write_scope(plan_dir: Path, round_no: int, changed: Any = ()) -> None:
     """记下某一轮的轮次作用域（HEAD / 上一轮 HEAD / 变更集）。
 
     记一轮就**发一个实例号** —— 实例号才是「这一轮」的身份（轮次号会重复）。
+
+    2026-12-31：这里记的 HEAD 是**真的**那个。执行器要问树「现在长什么样」，
+    而假 sha 与真 commit 没有共同祖先 —— 变更集算不出来，「本轮已有结论」
+    那一条就会被判成失效（``scope_invalidated``），于是本文件要钉的契约
+    根本走不到。
     """
+    head = _head_sha(plan_dir)
     record_round_scope(
         plan_dir,
         round_no,
-        head_sha=f"sha-of-round-{round_no}",
-        prev_head_sha=f"sha-of-round-{max(round_no - 1, 0)}",
+        head_sha=head,
+        prev_head_sha=head,
         changed=changed,
     )
 
@@ -151,6 +200,7 @@ def _instance_of(plan_dir: Path, round_no: int) -> int:
 
 
 def _verdict(
+    plan_dir: Path,
     vp_id: str,
     plan: Dict[str, Any],
     status: str,
@@ -164,6 +214,11 @@ def _verdict(
     实例戳是承重的：它回答「这条结论属于哪一轮」。裁决落库时盖上它
     （``VerificationExecutor._stamp_round``），worker 侧的交接也按它分桶
     （``routes.verification._write_worker_resume_verdicts``）。
+
+    2026-12-31：它还带着**判定时那棵树的 HEAD**（``head_sha``）。生产上每条
+    结论都盖了它（``VerificationExecutor._stamp_head_sha``）；没有它的结论
+    答不出「树变没变」，于是被判失效 → 重跑。夹具少了这一项，量到的就是
+    那条失效路径，而不是本文件要钉的「树没动 → 不重跑」。
     """
     vp = next(v for v in plan["vps"] if v["id"] == vp_id)
     return {
@@ -179,6 +234,7 @@ def _verdict(
             if fingerprint is not None
             else definition_fingerprint_for_vp(vp)
         ),
+        VERDICT_HEAD_SHA_FIELD: _head_sha(plan_dir),
     }
 
 
@@ -217,6 +273,7 @@ def _executor(
         verif_repo=repo,
         round_no=CURRENT_ROUND,
         round_instance=instance,
+        project_dir=_project_dir(plan_dir),
     )
 
 
@@ -254,7 +311,7 @@ async def test_a_resumed_round_does_not_re_run_its_own_red_verdicts(
             repo.append_verdict(
                 PLAN_ID,
                 _verdict(
-                    vp_id, plan, status,
+                    plan_dir, vp_id, plan, status,
                     round_no=CURRENT_ROUND, instance=instance,
                 ),
             )
@@ -315,7 +372,7 @@ async def test_a_resumed_round_keeps_the_red_verdict_in_the_report(
         repo.append_verdict(
             PLAN_ID,
             _verdict(
-                "VP-FAILED", plan, "FAILED",
+                plan_dir, "VP-FAILED", plan, "FAILED",
                 round_no=CURRENT_ROUND, instance=instance,
             ),
         )
@@ -358,7 +415,7 @@ async def test_a_deferred_verdict_is_still_dispatched(tmp_path: Path) -> None:
         repo.append_verdict(
             PLAN_ID,
             _verdict(
-                "VP-DEFERRED", plan, "DEFERRED",
+                plan_dir, "VP-DEFERRED", plan, "DEFERRED",
                 round_no=CURRENT_ROUND, instance=instance,
             ),
         )
@@ -397,7 +454,7 @@ async def test_a_changed_definition_is_still_dispatched(tmp_path: Path) -> None:
         repo.append_verdict(
             PLAN_ID,
             _verdict(
-                "VP-CHANGED", plan, "FAILED",
+                plan_dir, "VP-CHANGED", plan, "FAILED",
                 round_no=CURRENT_ROUND, instance=instance,
                 fingerprint="sha-of-another-definition",
             ),
@@ -449,7 +506,7 @@ async def test_a_brand_new_round_still_re_runs_the_previous_rounds_red(
         repo.append_verdict(
             PLAN_ID,
             _verdict(
-                "VP-FAILED", plan, "FAILED",
+                plan_dir, "VP-FAILED", plan, "FAILED",
                 round_no=PREV_ROUND, instance=prev_instance,
             ),
         )
@@ -497,7 +554,7 @@ async def test_another_instances_verdict_does_not_masquerade_as_this_rounds(
         repo.append_verdict(
             PLAN_ID,
             _verdict(
-                "VP-FAILED", plan, "FAILED",
+                plan_dir, "VP-FAILED", plan, "FAILED",
                 round_no=CURRENT_ROUND, instance=old_instance,
             ),
         )
@@ -547,7 +604,7 @@ async def test_a_recycled_instance_number_does_not_masquerade_as_this_round(
         repo.append_verdict(
             PLAN_ID,
             _verdict(
-                "VP-FAILED", plan, "FAILED",
+                plan_dir, "VP-FAILED", plan, "FAILED",
                 round_no=PREV_ROUND, instance=recycled,
             ),
         )
@@ -594,7 +651,7 @@ async def test_a_stale_verdict_is_still_dispatched(tmp_path: Path) -> None:
     conn, repo = _db(tmp_path)
     try:
         stale = _verdict(
-            "VP-STALE", plan, "FAILED",
+            plan_dir, "VP-STALE", plan, "FAILED",
             round_no=CURRENT_ROUND, instance=instance,
         )
         # 这条结论挣的是**另一条命令**的功劳 → 出处过期。
@@ -649,7 +706,7 @@ async def test_a_verdict_without_a_scope_record_does_not_masquerade(
         repo.append_verdict(
             PLAN_ID,
             _verdict(
-                "VP-OLD", plan, "FAILED",
+                plan_dir, "VP-OLD", plan, "FAILED",
                 round_no=CURRENT_ROUND, instance=recycled,
             ),
         )
@@ -690,7 +747,7 @@ async def test_a_verdict_without_a_definition_fingerprint_is_still_dispatched(
     conn, repo = _db(tmp_path)
     try:
         entry = _verdict(
-            "VP-OLD", plan, "FAILED",
+            plan_dir, "VP-OLD", plan, "FAILED",
             round_no=CURRENT_ROUND, instance=instance,
         )
         entry.pop("definition_fingerprint", None)
@@ -744,7 +801,7 @@ async def test_a_round_whose_every_point_is_concluded_dispatches_nothing(
             repo.append_verdict(
                 PLAN_ID,
                 _verdict(
-                    vp_id, plan, status,
+                    plan_dir, vp_id, plan, status,
                     round_no=CURRENT_ROUND, instance=instance,
                 ),
             )
@@ -799,7 +856,7 @@ def test_the_reason_words_are_unchanged(tmp_path: Path) -> None:
         repo.append_verdict(
             PLAN_ID,
             _verdict(
-                "VP-FAILED", plan, "FAILED",
+                plan_dir, "VP-FAILED", plan, "FAILED",
                 round_no=CURRENT_ROUND, instance=instance,
             ),
         )

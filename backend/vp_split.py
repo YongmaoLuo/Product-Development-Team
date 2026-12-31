@@ -54,6 +54,10 @@ import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+# 裁决表里的字段名 —— 从**写侧**借，不在这里写第二遍（字段名漂一次，写侧
+# 盖了戳、读侧认不出来，那条裁决就凭空少了一样东西）。
+from verification_executor import VERDICT_HEAD_SHA_FIELD
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -590,7 +594,7 @@ class VpSplitter:
     def persist_split(
         verif_repo: Any, plan_id: str, parent_id: str,
         children: Sequence[Dict[str, Any]], reason: str = "",
-        round_no: int = 0, instance: int = 0,
+        round_no: int = 0, instance: int = 0, head_sha: str = "",
     ) -> bool:
         """Record the parent's ``SPLIT`` verdict in state.db.
 
@@ -629,6 +633,10 @@ class VpSplitter:
             # 轮次号会被重置，同一个号指着两轮不同的轮次。
             "round": int(round_no or 0),
             "instance": int(instance or 0),
+            # 2026-12-31：拆分发生在那棵树上。没有它，这条结论「不可判定」
+            # —— 于是恢复同一轮时它被当作失效，父 VP 会被重跑一遍（它正是
+            # 那个「巨大」的父 VP）。
+            VERDICT_HEAD_SHA_FIELD: str(head_sha or ""),
         }
         try:
             verif_repo.append_verdict(plan_id, verdict)

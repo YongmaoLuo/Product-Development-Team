@@ -68,6 +68,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -129,13 +130,63 @@ def _fingerprint(vp_id: str) -> str:
     return verification_executor.definition_fingerprint_for_vp(vp)
 
 
+def _git(repo: Path, *args: str) -> str:
+    """Run a git command in ``repo`` and return its stdout."""
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _project_dir(plan_dir: Path) -> Path:
+    """The tree this round verifies — a **real** git repository.
+
+    2026-12-31: a conclusion has to say which tree it was judged on, and the
+    executor has to be able to read the tree as it stands now.  A fixture
+    without a real tree measures the "cannot tell" path (every conclusion is
+    invalid → everything re-runs), not the resume path this file is about.
+    """
+    repo = plan_dir.parent / "project"
+    if (repo / ".git").exists():
+        return repo
+    (repo / "backend" / "verification").mkdir(parents=True)
+    (repo / "backend" / "verification" / "module.py").write_text(
+        "scoped\n", encoding="utf-8",
+    )
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "worker-resume@example.com")
+    _git(repo, "config", "user.name", "Worker Resume")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "initial")
+    return repo
+
+
+def _head_sha(plan_dir: Path) -> str:
+    """The tree's HEAD right now."""
+    return _git(_project_dir(plan_dir), "rev-parse", "HEAD")
+
+
 def _verdict(
+    plan_dir: Path,
     vp_id: str,
     status: str,
     *,
     round_no: int = ROUND_N,
     fingerprint: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """A conclusion, as the parent hands it over.
+
+    2026-12-31: it carries the **HEAD of the tree it was judged on**
+    (``head_sha``).  Production stamps it on every conclusion
+    (``VerificationExecutor._stamp_head_sha``); a conclusion that cannot
+    say which tree it is about is "undecidable", and the scope judgement
+    treats that as **invalid** — so a fixture without it measures the
+    invalidation path, not the resume one.
+    """
     return {
         "vp_id": vp_id,
         "status": status,
@@ -145,6 +196,7 @@ def _verdict(
         "definition_fingerprint": (
             fingerprint if fingerprint is not None else _fingerprint(vp_id)
         ),
+        verification_executor.VERDICT_HEAD_SHA_FIELD: _head_sha(plan_dir),
     }
 
 
@@ -195,6 +247,7 @@ async def _run_executor_with_repo(
         sub_agent_runner=runner,
         verif_repo=repo,
         round_no=ROUND_N,
+        project_dir=_project_dir(plan_dir),
     )
     await executor.run()
     return dispatched, repo, context
@@ -203,12 +256,12 @@ async def _run_executor_with_repo(
 def _sidecar_with_this_and_old_round(plan_dir: Path) -> Path:
     plan_dir.mkdir(parents=True, exist_ok=True)
     entries = [
-        _verdict("VP-001", "PASSED"),
-        _verdict("VP-002", "PASSED", round_no=1),
-        _verdict("VP-003", "FAILED"),
-        _verdict("VP-004", "UNKNOWN"),
-        _verdict("VP-005", "DEFERRED"),
-        _verdict("VP-007", "PASSED", fingerprint="stale-fingerprint"),
+        _verdict(plan_dir, "VP-001", "PASSED"),
+        _verdict(plan_dir, "VP-002", "PASSED", round_no=1),
+        _verdict(plan_dir, "VP-003", "FAILED"),
+        _verdict(plan_dir, "VP-004", "UNKNOWN"),
+        _verdict(plan_dir, "VP-005", "DEFERRED"),
+        _verdict(plan_dir, "VP-007", "PASSED", fingerprint="stale-fingerprint"),
     ]
     path = plan_dir / "resume-verdicts.json"
     path.write_text(json.dumps(entries), encoding="utf-8")
@@ -222,7 +275,7 @@ def _sidecar_with_the_old_round_only(plan_dir: Path) -> Path:
     的那份**必须**有（缺陷 2：那是跨轮复用的输入）。
     """
     plan_dir.mkdir(parents=True, exist_ok=True)
-    entries = [_verdict("VP-002", "PASSED", round_no=1)]
+    entries = [_verdict(plan_dir, "VP-002", "PASSED", round_no=1)]
     path = plan_dir / "resume-verdicts.json"
     path.write_text(json.dumps(entries), encoding="utf-8")
     return path
@@ -356,18 +409,18 @@ def _temp_dir(monkeypatch, tmp_path: Path) -> Path:
     return directory
 
 
-def _seed_state_db(db_path: Path) -> None:
+def _seed_state_db(db_path: Path, plan_dir: Path) -> None:
     conn = open_db(db_path)
     try:
         migrate(conn)
         repo = VerificationRepository(conn)
         repo.insert(PLAN_ID, "running", round=ROUND_N, max_rounds=3)
         # VP-001 appears twice in the same round: a later verdict wins.
-        repo.append_verdict(PLAN_ID, _verdict("VP-001", "FAILED"))
-        repo.append_verdict(PLAN_ID, _verdict("VP-001", "PASSED"))
-        repo.append_verdict(PLAN_ID, _verdict("VP-003", "FAILED"))
-        repo.append_verdict(PLAN_ID, _verdict("VP-004", "UNKNOWN"))
-        repo.append_verdict(PLAN_ID, _verdict("VP-002", "PASSED", round_no=1))
+        repo.append_verdict(PLAN_ID, _verdict(plan_dir, "VP-001", "FAILED"))
+        repo.append_verdict(PLAN_ID, _verdict(plan_dir, "VP-001", "PASSED"))
+        repo.append_verdict(PLAN_ID, _verdict(plan_dir, "VP-003", "FAILED"))
+        repo.append_verdict(PLAN_ID, _verdict(plan_dir, "VP-004", "UNKNOWN"))
+        repo.append_verdict(PLAN_ID, _verdict(plan_dir, "VP-002", "PASSED", round_no=1))
         conn.commit()
     finally:
         conn.close()
@@ -446,9 +499,9 @@ def test_spawn_on_resume_hands_this_round_and_the_earlier_ones(
     """
     _temp_dir(monkeypatch, tmp_path)
     db_path = tmp_path / "state.db"
-    _seed_state_db(db_path)
     plan_dir = tmp_path / "plans" / PLAN_ID
     plan_dir.mkdir(parents=True)
+    _seed_state_db(db_path, plan_dir)
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     _record_scopes(plan_dir, 1, ROUND_N)
@@ -540,9 +593,9 @@ def test_spawn_on_a_fresh_round_hands_the_earlier_rounds_only(
     """
     _temp_dir(monkeypatch, tmp_path)
     db_path = tmp_path / "state.db"
-    _seed_state_db(db_path)
     plan_dir = tmp_path / "plans" / PLAN_ID
     plan_dir.mkdir(parents=True)
+    _seed_state_db(db_path, plan_dir)
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     _record_scopes(plan_dir, 1, ROUND_N)
@@ -597,9 +650,9 @@ def test_resume_spawn_current_round_view_unchanged(
     """
     _temp_dir(monkeypatch, tmp_path)
     db_path = tmp_path / "state.db"
-    _seed_state_db(db_path)
     plan_dir = tmp_path / "plans" / PLAN_ID
     plan_dir.mkdir(parents=True)
+    _seed_state_db(db_path, plan_dir)
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     _record_scopes(plan_dir, 1, ROUND_N)

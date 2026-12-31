@@ -36,6 +36,7 @@ This file must not change that behaviour — and does not.
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -59,6 +60,7 @@ from state_machine.repositories.verification_repository import (  # noqa: E402
 )
 from verification_executor import (  # noqa: E402
     REUSE_REASON_ALREADY_CONCLUDED,
+    VERDICT_HEAD_SHA_FIELD,
     REUSE_REASON_CHANGED_INTERSECT,
     REUSE_REASON_DEFERRED_THIS_ROUND,
     REUSE_REASON_NOT_PASSED_THIS_ROUND,
@@ -88,7 +90,12 @@ CURRENT_ROUND = 2
 PREV_ROUND = 1
 
 #: The scope the previous round's conclusion was responsible for.
-COVERS = ("backend/verification/",)
+#:
+#: A **file**, not a directory: since 2026-12-28 ``covers_paths`` only
+#: accepts concrete files, and a directory entry is read as "no usable
+#: scope" (``covers_missing:not_a_file``) as soon as the executor can see
+#: the tree.
+COVERS = ("backend/verification/module.py",)
 
 #: A change that is outside the scope and outside the shared surface.
 DISJOINT_CHANGES = ("backend/server.py",)
@@ -145,6 +152,7 @@ def _verdict(
     *,
     round_no: int = PREV_ROUND,
     covers: Optional[List[str]] = None,
+    head_sha: str = "",
 ) -> Dict[str, Any]:
     """A schema-shaped verdict, stamped with its round and its scope.
 
@@ -155,6 +163,11 @@ def _verdict(
     under, so the resume path treats it as "unknown" and **re-runs** the
     point (the same rule :class:`BaseExecutor` applies).  A fixture
     without it would therefore measure something production never does.
+
+    2026-12-31: it carries the **HEAD of the tree it was judged on** too.
+    A conclusion that cannot say which tree it is about is "undecidable",
+    and the scope judgement treats that as **invalid** — so a fixture
+    without it measures the invalidation path, not the reuse one.
     """
     vp = next(
         (v for v in plan["vps"] if str(v.get("id") or "") == vp_id), None,
@@ -168,6 +181,7 @@ def _verdict(
         "round": round_no,
         "covers_paths": list(covers if covers is not None else COVERS),
         "definition_fingerprint": definition_fingerprint_for_vp(vp),
+        VERDICT_HEAD_SHA_FIELD: head_sha,
     }
 
 
@@ -177,6 +191,53 @@ def _plan_dir(tmp_path: Path) -> Path:
     return plan_dir
 
 
+def _git(repo: Path, *args: str) -> str:
+    """Run a git command in ``repo`` and return its stdout."""
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _project_dir(plan_dir: Path) -> Path:
+    """The tree this plan verifies — a **real** git repository.
+
+    2026-12-31: a conclusion has to say which tree it is about, and the
+    executor has to be able to read the tree as it stands now.  A fixture
+    without a real tree measures the "cannot tell" path (every conclusion
+    is invalid → everything re-runs), not the reuse path this file is
+    about.
+    """
+    repo = plan_dir.parents[1] / "project"
+    if (repo / ".git").exists():
+        return repo
+    (repo / "backend" / "verification").mkdir(parents=True)
+    (repo / "backend" / "verification" / "module.py").write_text(
+        "scoped\n", encoding="utf-8",
+    )
+    (repo / "backend" / "server.py").write_text("server\n", encoding="utf-8")
+    (repo / "backend" / "prompts.py").write_text("prompts\n", encoding="utf-8")
+    (repo / "backend" / "other").mkdir(parents=True)
+    (repo / "backend" / "other" / "thing.py").write_text(
+        "other\n", encoding="utf-8",
+    )
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "reuse@example.com")
+    _git(repo, "config", "user.name", "Reuse Preflight")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "initial")
+    return repo
+
+
+def _head_sha(plan_dir: Path) -> str:
+    """The tree's HEAD right now."""
+    return _git(_project_dir(plan_dir), "rev-parse", "HEAD")
+
+
 def _write_scope(plan_dir: Path, round_no: int, changed: Any = ()) -> None:
     """Record a round's scope (HEAD / previous HEAD / change set).
 
@@ -184,19 +245,25 @@ def _write_scope(plan_dir: Path, round_no: int, changed: Any = ()) -> None:
     "the previous round" as the round *instance* right before this one, so
     the previous round's own scope record has to be on disk — otherwise
     there is no previous round to reuse from, and every point re-runs.
+
+    2026-12-31: the HEAD recorded here is the **real** one.  The executor
+    asks the tree what it looks like now, and a made-up sha has no common
+    ancestor with a real commit — the previous round would be read as
+    "another lineage" and nothing would be reusable at all.
     """
+    head = _head_sha(plan_dir)
     if round_no > 1:
         record_round_scope(
             plan_dir,
             round_no - 1,
-            head_sha=f"sha-of-round-{round_no - 1}",
-            prev_head_sha=f"sha-of-round-{max(round_no - 2, 0)}",
+            head_sha=head,
+            prev_head_sha=head,
         )
     record_round_scope(
         plan_dir,
         round_no,
-        head_sha=f"sha-of-round-{round_no}",
-        prev_head_sha=f"sha-of-round-{max(round_no - 1, 0)}",
+        head_sha=head,
+        prev_head_sha=head,
         changed=changed,
     )
 
@@ -232,7 +299,13 @@ def _worker_repo(
         repo = VerificationRepository(conn)
         repo.insert(PLAN_ID, "running", round=round_no, max_rounds=3)
         for entry in entries:
-            repo.append_verdict(PLAN_ID, entry)
+            # Every conclusion handed over must say which tree it is about:
+            # the worker cannot invent one, and a conclusion that cannot
+            # say is treated as invalid (2026-12-31).
+            stamped = dict(entry)
+            if not stamped.get(VERDICT_HEAD_SHA_FIELD):
+                stamped[VERDICT_HEAD_SHA_FIELD] = _head_sha(plan_dir)
+            repo.append_verdict(PLAN_ID, stamped)
         conn.commit()
     finally:
         conn.close()
@@ -277,6 +350,7 @@ def _executor(
         verification_plan=plan,
         plan_id=PLAN_ID,
         plan_dir=plan_dir,
+        project_dir=_project_dir(plan_dir),
         sub_agent_runner=_runner,
         verif_repo=repo,
         round_no=round_no,
@@ -452,7 +526,7 @@ def test_the_reasons_name_every_cause(tmp_path: Path) -> None:
         covers={
             # VP-REUSED is responsible for another slice — the change
             # below does not touch it.
-            "VP-REUSED": ["backend/other/"],
+            "VP-REUSED": ["backend/other/thing.py"],
             "VP-CHANGED": list(COVERS),
             "VP-FAILED": list(COVERS),
             "VP-NEW": list(COVERS),
@@ -462,12 +536,12 @@ def test_the_reasons_name_every_cause(tmp_path: Path) -> None:
     plan_dir = _plan_dir(tmp_path)
     # The change lands inside ``backend/verification/`` — the scope of
     # VP-CHANGED — but not on the shared surface.
-    _write_scope(plan_dir, CURRENT_ROUND, ("backend/verification/api.py",))
+    _write_scope(plan_dir, CURRENT_ROUND, ("backend/verification/module.py",))
     repo, _context = _worker_repo(
         plan_dir,
         [
             _verdict(plan, "VP-REUSED", "PASSED", round_no=PREV_ROUND,
-                     covers=["backend/other/"]),
+                     covers=["backend/other/thing.py"]),
             _verdict(plan, "VP-CHANGED", "PASSED", round_no=PREV_ROUND),
             _verdict(plan, "VP-FAILED", "FAILED", round_no=PREV_ROUND),
             _verdict(plan, "VP-NO-SCOPE", "PASSED", round_no=PREV_ROUND, covers=[]),
@@ -593,7 +667,7 @@ def test_the_counts_say_what_is_actually_dispatched(tmp_path: Path) -> None:
         "VP-REUSED", "VP-JUDGED", "VP-NEW",
         covers={
             # VP-REUSED 负责另一片 —— 下面的变更碰不到它，所以它能复用。
-            "VP-REUSED": ["backend/other/"],
+            "VP-REUSED": ["backend/other/thing.py"],
             "VP-JUDGED": list(COVERS),
             "VP-NEW": list(COVERS),
         },
@@ -604,7 +678,7 @@ def test_the_counts_say_what_is_actually_dispatched(tmp_path: Path) -> None:
         plan_dir,
         [
             _verdict(plan, "VP-REUSED", "PASSED", round_no=PREV_ROUND,
-                     covers=["backend/other/"]),
+                     covers=["backend/other/thing.py"]),
             _verdict(plan, "VP-JUDGED", "PASSED", round_no=PREV_ROUND),
             # 本轮已经**做成**（绿的）—— 不派发，也不复用。
             _verdict(plan, "VP-JUDGED", "PASSED", round_no=CURRENT_ROUND),
@@ -775,7 +849,7 @@ def test_a_retired_point_is_neither_judged_nor_counted(tmp_path: Path) -> None:
     plan = _plan(
         "VP-REUSED", "VP-JUDGED", "VP-NEW", "VP-RETIRED",
         covers={
-            "VP-REUSED": ["backend/other/"],
+            "VP-REUSED": ["backend/other/thing.py"],
             "VP-JUDGED": list(COVERS),
             "VP-NEW": list(COVERS),
             "VP-RETIRED": list(COVERS),
@@ -788,7 +862,7 @@ def test_a_retired_point_is_neither_judged_nor_counted(tmp_path: Path) -> None:
         plan_dir,
         [
             _verdict(plan, "VP-REUSED", "PASSED", round_no=PREV_ROUND,
-                     covers=["backend/other/"]),
+                     covers=["backend/other/thing.py"]),
             _verdict(plan, "VP-JUDGED", "PASSED", round_no=PREV_ROUND),
             _verdict(plan, "VP-JUDGED", "FAILED", round_no=CURRENT_ROUND),
         ],
@@ -868,7 +942,7 @@ async def test_the_dispatched_count_is_what_the_round_really_dispatched(
     plan = _plan(
         "VP-REUSED", "VP-JUDGED", "VP-NEW", "VP-RETIRED",
         covers={
-            "VP-REUSED": ["backend/other/"],
+            "VP-REUSED": ["backend/other/thing.py"],
             "VP-JUDGED": list(COVERS),
             "VP-NEW": list(COVERS),
             "VP-RETIRED": list(COVERS),
@@ -881,7 +955,7 @@ async def test_the_dispatched_count_is_what_the_round_really_dispatched(
         plan_dir,
         [
             _verdict(plan, "VP-REUSED", "PASSED", round_no=PREV_ROUND,
-                     covers=["backend/other/"]),
+                     covers=["backend/other/thing.py"]),
             _verdict(plan, "VP-JUDGED", "PASSED", round_no=PREV_ROUND),
             # 本轮已经**答过**（绿的）—— 不派发，也不复用。
             _verdict(plan, "VP-JUDGED", "PASSED", round_no=CURRENT_ROUND),
@@ -898,6 +972,7 @@ async def test_the_dispatched_count_is_what_the_round_really_dispatched(
         verification_plan=plan,
         plan_id=PLAN_ID,
         plan_dir=plan_dir,
+        project_dir=_project_dir(plan_dir),
         sub_agent_runner=_watched_runner,
         verif_repo=repo,
         round_no=CURRENT_ROUND,
@@ -1137,6 +1212,7 @@ async def test_the_judgement_runs_before_the_first_point_is_dispatched(
         verification_plan=plan,
         plan_id=PLAN_ID,
         plan_dir=plan_dir,
+        project_dir=_project_dir(plan_dir),
         sub_agent_runner=_watched_runner,
         verif_repo=repo,
         round_no=CURRENT_ROUND,

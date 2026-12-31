@@ -124,6 +124,7 @@ __all__ = [
     "covers_path_not_a_file",
     "covers_paths_for_files",
     "current_head_sha",
+    "evidence_paths",
     "instance_of_round",
     "instance_of_verdict",
     "is_shared_surface",
@@ -140,7 +141,9 @@ __all__ = [
     "read_scope_document",
     "record_round_scope",
     "release_round_instance",
+    "scope_change_set",
     "scope_file_path",
+    "scope_intersects_changes",
     "write_scope_document",
 ]
 
@@ -558,6 +561,87 @@ def covers_paths_for_files(files: Iterable[str]) -> Tuple[str, ...]:
     return _dedupe(paths)
 
 
+#: 一段自由文本里**像仓库相对路径**的片段。
+#:
+#: 两种写法都收：带斜杠的（``backend/verification.py``）与带常见扩展名的
+#: （``prompts.py``）。收进来的只是**候选** —— 真假由树的存在性判定
+#: （:func:`evidence_paths`）裁决，所以误收没有代价：树里没有这个文件就丢掉。
+_PATH_LIKE_RE = re.compile(
+    r"[A-Za-z0-9_][A-Za-z0-9_.\-]*(?:/[A-Za-z0-9_][A-Za-z0-9_.\-]*)+"
+    r"|[A-Za-z0-9_][A-Za-z0-9_\-]*\.[A-Za-z0-9]+"
+)
+
+
+def _iter_strings(value: Any) -> Iterable[str]:
+    """把任意形状的证据摊平成一串字符串。"""
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            yield from _iter_strings(item)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            yield from _iter_strings(item)
+
+
+def evidence_paths(
+    evidence: Any,
+    reasons: Any = None,
+    project_root=None,
+) -> Tuple[str, ...]:
+    """证据与理由里**引用到的仓库文件** —— 裁决"它负责哪一片"的另一半。
+
+    一条裁决的覆盖范围 = 它声明的 ``covers_paths`` ∪ **证据里引用到的路径**。
+    只看声明的那一半会漏掉一类真实情况：验证点没有声明范围（或声明得不
+    全），但它的证据里明明白白写着它读的是哪个文件 —— 那一条结论就是关于
+    那个文件的。
+
+    证据是**自由文本**（命令输出、失败摘要、模型写下的理由），所以这里做
+    的是**提取**，不是解析：找出看起来像仓库相对路径的片段，再按**树里的
+    真实存在性**裁决。没有真实性的裁决会把 ``e.g``、``AC-2.1``、``/tmp/x``
+    之类的东西当成路径，于是范围虚胖、变更集一碰就"相交"、永远不肯复用。
+
+    没有项目根（``project_root``）→ 答不了"这个文件在不在树里" → 返回空
+    元组（内核不替调用方猜树长什么样）。
+
+    :param evidence: 裁决的 ``evidence``（任何形状）。
+    :param reasons: 裁决的 ``reasons``（任何形状）。
+    :param project_root: 项目树根。**给了它**才做存在性判定。
+    """
+    if project_root is None:
+        return ()
+    try:
+        root = Path(str(project_root))
+    except (TypeError, ValueError):
+        return ()
+    try:
+        if not root.is_dir():
+            return ()
+    except OSError:
+        return ()
+
+    found: List[str] = []
+    seen: Set[str] = set()
+    for text in _iter_strings(evidence):
+        for candidate in _PATH_LIKE_RE.findall(text):
+            path = _normalise_one(candidate)
+            if not path or path in seen:
+                continue
+            if path.startswith("/") or path.startswith("~"):
+                continue
+            parts = path.split("/")
+            if any(part == ".." for part in parts):
+                continue
+            try:
+                if not (root / path).is_file():
+                    continue
+            except OSError:
+                continue
+            seen.add(path)
+            found.append(path)
+    return tuple(found)
+
+
 def parse_porcelain(text: str) -> Tuple[str, ...]:
     """解析 ``git status --porcelain`` 的输出，取出其中的文件路径。
 
@@ -608,6 +692,33 @@ def is_shared_surface(path: str) -> bool:
                 return True
         elif text == entry:
             return True
+    return False
+
+
+def scope_intersects_changes(
+    covers_paths: Sequence[str],
+    changed: Sequence[str],
+) -> bool:
+    """变更集与范围**相交**吗？
+
+    与 :func:`may_reuse` 内部那条判定**同一份**（:func:`_prefix_covers`）——
+    范围条目可以是目录也可以是文件，目录只匹配它自己加上它下面的东西。
+
+    写侧与读侧都要问"改到的这条路径落在谁的范围里"，所以这条判定只有
+    一份：问两次得到两个答案，复用判据就会与失效判据分叉。
+
+    :param covers_paths: 范围条目（目录或文件）。
+    :param changed: 变更路径。
+    """
+    covers = effective_covers_paths(covers_paths)
+    if not covers:
+        return False
+    for prefix in covers:
+        for path in changed or ():
+            if not isinstance(path, str):
+                continue
+            if _prefix_covers(prefix, path):
+                return True
     return False
 
 
@@ -837,6 +948,84 @@ def current_head_sha(repo_root) -> Optional[str]:
     return sha or None
 
 
+def _scope_change_set(
+    repo_root, prev_head_sha, head_sha,
+) -> Tuple[Tuple[str, ...], bool]:
+    """变更集，与「**问不出来了没有**」一起回答。
+
+    返回 ``(paths, known)``：
+
+    * ``known=False`` —— git 问不出来（没装 git / 不是仓库 / 超时 / 两个
+      sha 有一个是空的）：变更集**未知**；
+    * ``known=True`` —— 变更集是真的（可能是空的）。
+
+    为什么把「未知」单独拎出来：:func:`changed_files` 的空元组**只**表示
+    「什么都没变」还是「不知道变了什么」对它来说是同一件事 —— 它的调用方
+    一律按"安全侧 → 重跑"处理，所以两种读法不冲突。但**失效判定**要区分
+    它们：读不出来 → **失效**（重跑），读得出且为空 → **没失效**（复用）。
+    两种读法不能共用一个空元组，所以口径写在这里，两边各自取自己要的。
+
+    2026-12-31：这条判据是为了治「旧 FAILED 被原样复用、修好了也不重跑」
+    那个现场加的（见 :func:`scope_change_set`）。
+    """
+    if not prev_head_sha or not head_sha:
+        return (), False
+    try:
+        base = merge_base(repo_root, prev_head_sha, head_sha)
+    except GitUnavailableError:
+        # git 自己问不出来 → "不知道变了什么"。这是**唯一**保留"未知"语义
+        # 的地方；它与"知道是错的"（下面的 UnrelatedHistoryError）不混同。
+        return (), False
+    if base is None:
+        raise UnrelatedHistoryError(
+            reason=REASON_UNRELATED_HISTORY,
+            prev_head_sha=prev_head_sha,
+            head_sha=head_sha,
+            merge_base=None,
+            repo_root=str(repo_root),
+            base_ref=DEFAULT_BASE_REF,
+        )
+    diff_output = _git_output(
+        ["diff", "--no-renames", "--name-only", base, head_sha],
+        repo_root,
+    )
+    # git 问不出来 → "不知道变了什么"（**不是**"什么都没变"）。脏文件那一半
+    # 仍读得出来，所以照旧收集 —— :func:`changed_files` 的行为一个字不动
+    # （它把"问不出来"那一维自己收起来），而"不知道"这一维由 ``known``
+    # 带着走，需要区分的调用方（:func:`scope_change_set`）才看得到。
+    known = diff_output is not None
+    diff_paths = _paths_from_lines(diff_output)
+
+    # ``--no-optional-locks``：``git status`` 会去拿 index 的可选锁来刷新
+    # stat 缓存。这棵树可能有别的进程在写，替它拿锁就是干扰 —— 而这个探测
+    # 要回答的恰恰是"有没有人在改这棵树"。
+    status_output = _git_output(
+        ["--no-optional-locks", "status", "--porcelain"], repo_root
+    )
+    dirty_paths = parse_porcelain(status_output) if status_output is not None else ()
+
+    return merge_change_sets(diff_paths, dirty_paths), known
+
+
+def scope_change_set(
+    repo_root, prev_head_sha, head_sha,
+) -> Optional[Tuple[str, ...]]:
+    """变更集 —— **答不出来时是 ``None``**（"不知道"），答得出但没变时是空元组。
+
+    与 :func:`changed_files` 的差别只有一处，但那一处是**判据**：
+
+    * ``changed_files`` 答不出来时返回空元组，它的调用方一律按"安全侧 →
+      重跑"处理 —— 两种读法不冲突；
+    * 这里答不出来时返回 ``None``，因为**失效判定**要区分"什么都没变"
+      （→ 结论还有效，继续复用）与"不知道变了什么"（→ **失效**，重跑）。
+
+    两种 commit **没有共同祖先**时抛 :class:`UnrelatedHistoryError` ——
+    与 :func:`changed_files` 同一份口径（血统不对不是"不知道"，是**错误**）。
+    """
+    changed, known = _scope_change_set(repo_root, prev_head_sha, head_sha)
+    return changed if known else None
+
+
 def changed_files(repo_root, prev_head_sha, head_sha) -> Tuple[str, ...]:
     """本轮变更集：两个 commit 之间的 diff ∪ 工作区的脏文件。
 
@@ -859,42 +1048,14 @@ def changed_files(repo_root, prev_head_sha, head_sha) -> Tuple[str, ...]:
         失败，它会把整棵树比一遍，于是变更集变成"每个文件都改了"。返回
         空元组的话，每个调用方都会把它读成"安全侧 → 全量重跑"，错误就
         这样潜伏下去。所以这里抛，强制每个调用点做选择。
+
+    2026-12-31：这个函数现在只是 :func:`_scope_change_set` 的一份包装 ——
+    变更集怎么算**只有那一份**，这里只是把它丢掉的"问不出来"那一维收起来
+    （空元组 = 不知道），好让需要区分"没变"与"不知道"的调用方去用
+    :func:`scope_change_set`。
     """
-    if not prev_head_sha or not head_sha:
-        return ()
-
-    try:
-        base = merge_base(repo_root, prev_head_sha, head_sha)
-    except GitUnavailableError:
-        # git 自己问不出来 → "不知道变了什么"。这是**唯一**保留"未知"语义
-        # 的地方；它与"知道是错的"（上面的 UnrelatedHistoryError）不混同。
-        return ()
-
-    if base is None:
-        raise UnrelatedHistoryError(
-            reason=REASON_UNRELATED_HISTORY,
-            prev_head_sha=prev_head_sha,
-            head_sha=head_sha,
-            merge_base=None,
-            repo_root=str(repo_root),
-            base_ref=DEFAULT_BASE_REF,
-        )
-
-    diff_output = _git_output(
-        ["diff", "--no-renames", "--name-only", base, head_sha],
-        repo_root,
-    )
-    diff_paths = _paths_from_lines(diff_output)
-
-    # ``--no-optional-locks``:``git status`` 会去拿 index 的可选锁来刷新
-    # stat 缓存。这棵树可能有别的进程在写，替它拿锁就是干扰 —— 而这个探测
-    # 要回答的恰恰是"有没有人在改这棵树"。
-    status_output = _git_output(
-        ["--no-optional-locks", "status", "--porcelain"], repo_root
-    )
-    dirty_paths = parse_porcelain(status_output) if status_output is not None else ()
-
-    return merge_change_sets(diff_paths, dirty_paths)
+    changed, _known = _scope_change_set(repo_root, prev_head_sha, head_sha)
+    return changed
 
 
 def _read_document(path: Path) -> Dict[str, Any]:
