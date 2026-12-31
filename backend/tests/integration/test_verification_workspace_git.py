@@ -601,27 +601,33 @@ def test_materialise_falls_back_when_git_cow_cannot_clone(
     assert registered == [str(workspace.path)]
 
 
-def test_materialise_falls_back_when_the_source_checkout_is_dirty(
+def test_materialise_stashes_a_dirty_source_for_the_clone(
     tmp_path: Path,
     upstream_repo: Path,
     workspace_root: Path,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ):
-    """A dirty source checkout is a refusal, and plain git does not mind.
+    """A dirty source is put aside for the clone and put back after.
 
-    ``git-cow`` clones the *files* of the checkout it is called from,
-    so it refuses a checkout with uncommitted changes to tracked
-    files: only a clean source has files that equal its ``HEAD``.  The
-    repository under verification is the operator's own checkout, so
-    this is the ordinary case, not an exotic one — and refusing it
-    would cost the plan its workspace over a file the operator has not
-    committed yet.
+    ``git-cow`` clones the *files* of the checkout it runs in, so it
+    refuses a checkout with uncommitted changes to tracked files — and
+    the repository under verification is the operator's own checkout,
+    which is dirty whenever the operator is working.
+
+    So the operator's work is stashed for the clone and restored after
+    it, and the new worktree keeps the clean checkout of the baseline
+    commit: a worktree carrying somebody's uncommitted work is not the
+    tree the review approved.
     """
     binary = _git_cow_binary()
     if binary is None:
         pytest.skip("git-cow is not installed on this machine")
     monkeypatch.setenv(GIT_COW_BIN_ENV, binary)
-    (upstream_repo / "README.md").write_text("a change nobody committed\n", encoding="utf-8")
+    caplog.set_level(logging.INFO)
+    (upstream_repo / "README.md").write_text(
+        "a change nobody committed\n", encoding="utf-8"
+    )
     frozen = _frozen_baseline(upstream_repo)
     baseline = Baseline(
         repo_dir=upstream_repo,
@@ -632,14 +638,65 @@ def test_materialise_falls_back_when_the_source_checkout_is_dirty(
 
     workspace = ensure_workspace("p1", baseline)
 
-    assert workspace.path.is_dir()
+    # The copy-on-write clone was the one that ran.
+    assert any("copy-on-write" in record.getMessage() for record in caplog.records)
+    # The worktree is the clean checkout of the baseline commit.
     assert _git(workspace.path, "rev-parse", "HEAD") == frozen["commit_sha"]
-    assert (
-        _git(workspace.path, "rev-parse", "--abbrev-ref", "HEAD")
-        == "fix/p1-verification"
-    )
-    # The operator's uncommitted change is not in the workspace.
     assert _git(workspace.path, "status", "--porcelain") == ""
+    assert (
+        "nobody committed"
+        not in (workspace.path / "README.md").read_text(encoding="utf-8")
+    )
+    # The operator's change is back where it was.
+    assert (
+        upstream_repo / "README.md"
+    ).read_text(encoding="utf-8") == "a change nobody committed\n"
+    # Unstaged, exactly as it was: the staged set is empty and the
+    # worktree carries the change.  (``git status --porcelain`` would
+    # say the same thing, but its first column is whitespace and the
+    # helper above strips it.)
+    assert _git(upstream_repo, "diff", "--cached", "--name-only") == ""
+    assert _git(upstream_repo, "diff", "--name-only") == "README.md"
+    # And the stash was popped, not left behind.
+    assert _git(upstream_repo, "stash", "list") == ""
+
+
+def test_materialise_restores_the_staged_state_of_a_dirty_source(
+    tmp_path: Path,
+    upstream_repo: Path,
+    workspace_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A staged change comes back staged, not as an unstaged one.
+
+    The operator's work is put back exactly as it was.  A pop without
+    ``--index`` restores the files but not the staging, and the
+    operator's next ``git commit`` would then commit nothing — a
+    silent change to their work.
+    """
+    binary = _git_cow_binary()
+    if binary is None:
+        pytest.skip("git-cow is not installed on this machine")
+    monkeypatch.setenv(GIT_COW_BIN_ENV, binary)
+    (upstream_repo / "README.md").write_text(
+        "a staged change\n", encoding="utf-8"
+    )
+    _git(upstream_repo, "add", "README.md")
+    frozen = _frozen_baseline(upstream_repo)
+    baseline = Baseline(
+        repo_dir=upstream_repo,
+        ref=frozen["ref"],
+        commit_sha=frozen["commit_sha"],
+        pr_number=frozen["pr_number"],
+    )
+
+    workspace = ensure_workspace("p1", baseline)
+
+    assert _git(workspace.path, "status", "--porcelain") == ""
+    # Staged again, exactly as it was before the clone.
+    assert _git(upstream_repo, "diff", "--cached", "--name-only") == "README.md"
+    assert _git(upstream_repo, "diff", "--name-only") == ""
+    assert _git(upstream_repo, "stash", "list") == ""
 
 
 # ---------------------------------------------------------------------------
