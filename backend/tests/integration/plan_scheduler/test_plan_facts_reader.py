@@ -497,9 +497,16 @@ def test_the_verification_fact_is_read_off_the_row(
     round nobody can read about is ``None`` — and a plan nobody can read
     about is grouped the way it was before the fact existed.
 
-    The heartbeat is part of the answer: a row that says it is running
-    and has not beaten for an hour belongs to a thread that died, and a
-    dead thread holds nothing.
+    The round's **status** is the whole of the answer.  The row's stamp
+    is not part of it: the stamp is written when a verdict lands and when
+    the round's progress state changes, and it is not refreshed by the
+    tick of a round that is still working — so a long round leaves an
+    old stamp behind while it is very much alive, and judging the card
+    by that stamp turned a working plan red in the middle of its round.
+
+    The stamp's freshness is still asked — by the capacity ledger, which
+    has to be able to give a slot back — and that question is asked by
+    ``_verification_is_running``, not by this fact.
     """
     db = db_factory()
     conn = db.connect()
@@ -510,7 +517,7 @@ def test_the_verification_fact_is_read_off_the_row(
         _routing(conn, "p-failed", "verification_failed")
         _routing(conn, "p-pending", "verification")
         _routing(conn, "p-parked", "verification")
-        _routing(conn, "p-dead-thread", "verification_running")
+        _routing(conn, "p-old-row", "verification_running")
         _routing(conn, "p-no-row", "verification")
 
         _verification(conn, "p-running", "running")
@@ -520,7 +527,7 @@ def test_the_verification_fact_is_read_off_the_row(
         _verification(conn, "p-parked", "waiting_for_quota")
         _verification(
             conn,
-            "p-dead-thread",
+            "p-old-row",
             "running",
             updated_at=_iso(-3600.0),
         )
@@ -535,9 +542,10 @@ def test_the_verification_fact_is_read_off_the_row(
         # not over: they move by themselves.
         assert by_id["p-pending"]["verification_running"] is None
         assert by_id["p-parked"]["verification_running"] is None
-        # A row that says it is running but has not beaten for an hour
-        # belongs to a thread that died.
-        assert by_id["p-dead-thread"]["verification_running"] is False
+        # A row that says it is running IS running, however old it is: the
+        # status is the authority, and the stamp is written when a verdict
+        # lands rather than on every tick of a working round.
+        assert by_id["p-old-row"]["verification_running"] is True
         # No verification row at all: nothing is known.
         assert by_id["p-no-row"]["verification_running"] is None
     finally:

@@ -345,7 +345,6 @@ _PLAN_FACTS_COLUMNS = (
     "project_dir",
     "completed_at",
     "verification_status",
-    "verification_updated_at",
 )
 
 #: The columns of ``plan_execution`` this module reads to find the
@@ -942,9 +941,15 @@ class PlanFactsReader:
         read at all is treated the same way, because a reader that
         cannot read the heartbeat cannot claim the thread is alive.
 
-        This is the test the capacity ledger uses, and the card's own
-        grouping uses it too, so the two cannot disagree about what is
-        working.
+        This is the test the **capacity ledger** uses: it answers "does
+        this plan still hold a slot?".  A slot nobody can release is
+        worse than a slot that is given back one tick early, so the
+        freshness rule belongs here.
+
+        The card's own grouping does **not** use this test — it asks
+        the round's status instead (:meth:`_verification_round_fact`).
+        A card is a picture of the work, and a slot is a resource, and
+        the two questions do not have the same answer at every moment.
         """
         if row is None:
             return False
@@ -956,25 +961,39 @@ class PlanFactsReader:
     def _verification_round_fact(
         self,
         status: Any,
-        updated_at: Any,
     ) -> Optional[bool]:
         """Is this plan's verification round running right now?
 
         Three answers, and the third one is the one that matters most:
 
-        * ``True`` — the round is in flight and its heartbeat is fresh.
-          This is the same test the capacity ledger uses
-          (:meth:`_verification_is_running`), so the card and the ledger
-          cannot disagree about what is working;
+        * ``True`` — the round is in flight: the row says it is running.
+          The **status is the authority**.  The card's grouping asks
+          whether the round is running, and the round's own status is
+          what answers it;
         * ``False`` — the round is **over**: it reached a terminal
-          verdict, or it said it was running and its thread died behind
-          it.  The plan will not start another round by itself, so the
-          operator is the one who has to deal with it;
+          verdict.  The plan will not start another round by itself, so
+          the operator is the one who has to deal with it;
         * ``None`` — nobody knows: there is no verification row, or the
           row says something that is neither in flight nor over (a
           round that has not started, a round parked for quota, a word
           nobody knows).  ``None`` says nothing about the round, so the
           plan is grouped the way it was before this fact existed.
+
+        The row's **age** is not an input here, and it used to be one.
+        ``plan_verification.updated_at`` is written when a verdict lands
+        and when the round's progress state changes — it is **not** a
+        heartbeat, so a round that takes twenty minutes to answer a
+        single verification point leaves an hour-old row behind while
+        it is very much alive.  Judging the card by that stamp turned a
+        working plan red in the middle of its round.
+
+        The stamp still has a job, and the job is not this one: the
+        **capacity ledger** asks whether the plan still holds a slot,
+        and that question is asked by :meth:`_verification_is_running`,
+        which keeps the freshness rule.  A round that really died is
+        declared dead by the watchdog, which writes the terminal status
+        — so the card learns about a dead round from the status, the
+        same way it learns about a round that finished.
         """
         word = str(status or "").strip().lower()
         if not word:
@@ -983,8 +1002,8 @@ class PlanFactsReader:
             return False
         if word != _RUNNING_VERIFICATION_STATUS:
             return None
-        # It says it is running; the heartbeat says whether it still is.
-        return not self._is_stale(updated_at)
+        # It says it is running, and the status is the authority.
+        return True
 
     def _is_stale(self, updated_at: Any) -> bool:
         """Return whether the verification row is too old to believe.
@@ -1080,8 +1099,7 @@ class PlanFactsReader:
                    MAX(e.started_at) AS started_at,
                    MAX(e.project_dir) AS project_dir,
                    r.last_updated AS completed_at,
-                   MAX(v.verification_status) AS verification_status,
-                   MAX(v.updated_at) AS verification_updated_at
+                   MAX(v.verification_status) AS verification_status
               FROM plan_routing r
               LEFT JOIN plan_execution e ON e.plan_id = r.plan_id
               LEFT JOIN plan_verification v ON v.plan_id = r.plan_id
@@ -1114,11 +1132,15 @@ class PlanFactsReader:
                     # Whether the plan's verification round is running
                     # right now.  It is the card's own grouping fact, and
                     # it is read from the row the same read the card's
-                    # other facts come from — so a card cannot show a
-                    # round as running and the ledger as idle.
+                    # other facts come from.  The round's **status** is
+                    # what answers it — the row's age is not part of the
+                    # answer, because the row's stamp is written when a
+                    # verdict lands and not on every tick of a working
+                    # round.  The ledger's own question — "does this plan
+                    # still hold a slot?" — is asked elsewhere, by
+                    # ``_verification_is_running``.
                     "verification_running": self._verification_round_fact(
                         row["verification_status"],
-                        row["verification_updated_at"],
                     ),
                 }
             )
