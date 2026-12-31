@@ -311,6 +311,114 @@ def test_a_command_that_cd_s_resolves_against_that_directory(
     assert [g.path for g in gaps] == ["frontend-app/tests/x.spec.ts"]
 
 
+# ---------------------------------------------------------------------------
+# The directory a command moves into
+# ---------------------------------------------------------------------------
+
+
+def test_the_directory_a_command_moves_into_is_not_a_candidate(
+    repo: Path,
+) -> None:
+    """``cd backend/app && pytest tests/test_x.py`` — the directory the
+    command moves into is where it RUNS, not a path the task produces.
+
+    Counting it as a candidate reported it twice — once as itself and once
+    joined onto the directory it names — and the second spelling,
+    ``backend/app/backend/app``, exists nowhere.  A legal task was
+    refused with a gap on a path no one ever wrote.
+    """
+    app = repo / "backend" / "app"
+    (app / "tests").mkdir(parents=True)
+    (app / "tests" / "test_x.py").write_text("# x\n", encoding="utf-8")
+
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/app/agent.py"],
+        test_command="cd backend/app && pytest tests/test_x.py",
+    ))
+
+    assert gaps == [], f"the cd target was judged a candidate: {gaps!r}"
+
+
+def test_a_cd_target_with_a_trailing_slash_names_the_same_directory(
+    repo: Path,
+) -> None:
+    """``cd backend/ && pytest tests/test_chart.py`` — the trailing slash
+    does not make it a different directory."""
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/tests/test_chart.py"],
+        test_command="cd backend/ && pytest tests/test_chart.py",
+    ))
+
+    assert gaps == []
+
+
+def test_a_cd_target_spelled_with_a_dot_slash_names_the_same_directory(
+    repo: Path,
+) -> None:
+    """``cd ./backend && pytest tests/test_chart.py`` — ``./backend`` and
+    ``backend`` are one directory, and the path under it is one path."""
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/tests/test_chart.py"],
+        test_command="cd ./backend && pytest tests/test_chart.py",
+    ))
+
+    assert gaps == []
+
+
+def test_a_cd_into_the_project_root_resolves_to_the_checkout_root(
+    repo: Path,
+) -> None:
+    """``cd . && pytest backend/tests/test_chart.py`` — ``.`` is the
+    project root, so the path is the one the declaration names."""
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/tests/test_chart.py"],
+        test_command="cd . && pytest backend/tests/test_chart.py",
+    ))
+
+    assert gaps == []
+
+
+def test_a_path_under_a_cd_ed_directory_is_still_reported_when_uncovered(
+    repo: Path,
+) -> None:
+    """The negative control: dropping the cd target must not silence a
+    real gap.  The path the command names is reported — once, under the
+    directory it resolves against."""
+    (repo / "backend" / "app").mkdir(parents=True)
+
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/agent.py"],
+        test_command="cd backend/app && pytest tests/test_x.py",
+    ))
+
+    assert [g.path for g in gaps] == ["backend/app/tests/test_x.py"]
+
+
+def test_a_glob_is_covered_by_a_file_claim_inside_the_directory_it_names(
+    repo: Path,
+) -> None:
+    """``pytest tests/*.py`` names a directory, and a declaration that
+    reaches INTO that directory covers it — the same criterion the plain
+    directory branch applies."""
+    gaps = _gaps(repo, _task(
+        files_to_modify=["tests/test_new.py"],
+        test_command="pytest tests/*.py",
+    ))
+
+    assert gaps == []
+
+
+def test_a_cd_without_a_target_leaves_the_next_path_alone(repo: Path) -> None:
+    """``cd && tests/run.sh`` — a ``cd`` with no target has no target to
+    drop, so the path that follows it is still read."""
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/agent.py"],
+        test_command="cd && tests/run.sh",
+    ))
+
+    assert [g.path for g in gaps] == ["tests/run.sh"]
+
+
 def test_a_runtime_path_is_never_a_deliverable(repo: Path) -> None:
     """The runtime's own directories are not the task's output."""
     gaps = _gaps(repo, _task(

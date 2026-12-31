@@ -36,6 +36,9 @@ can stand behind:
 * a token that is not a project-relative path is not a candidate at all —
   a flag, a URL, an absolute path, a variable reference, the program text
   of ``python -c``;
+* the directory a command moves into (``cd X``) is where the command RUNS,
+  not a path the task produces — so it is not a candidate, and the paths
+  that follow it resolve against it;
 * a path the runtime owns (``plans/``, ``tmp/``, a virtualenv, a cache
   directory) is never a deliverable — the same exclusion the
   undeclared-write gate applies;
@@ -162,6 +165,11 @@ _CD_PREFIX_RE = re.compile(r"^\s*cd\s+(?P<dir>[^\s;&|]+)")
 #: Flags whose argument is a program, not a path.
 _PROGRAM_FLAGS = ("-c", "--command")
 
+#: The token that stands for a shell separator (``&&``, ``;``, ``|`` …).
+#: It is not a path and never a candidate — it only marks where one
+#: segment of a command ends and the next begins.
+_SEPARATOR = "\x00separator"
+
 
 def _tokenize(command: str) -> List[str]:
     """Split a command into words, dropping the quotes.
@@ -169,6 +177,12 @@ def _tokenize(command: str) -> List[str]:
     A quoted run stays ONE word, so ``python -c "a; b"`` is two words and
     not three — and the word that carries the program text is rejected by
     the path filter below anyway.
+
+    A shell separator (``&&``, ``;``, ``|`` …) becomes the
+    :data:`_SEPARATOR` token instead of disappearing.  The words after it
+    are a new SEGMENT, and a segment can carry its own ``cd`` — so the
+    boundary has to survive tokenization for the ``cd`` rule to know
+    which word is the target.
     """
     words: List[str] = []
     current: List[str] = []
@@ -183,10 +197,16 @@ def _tokenize(command: str) -> List[str]:
         if char in ("'", '"'):
             quote = char
             continue
-        if char in " \t\r\n&|;<>()":
+        if char in " \t\r\n":
             if current:
                 words.append("".join(current))
                 current = []
+            continue
+        if char in "&|;<>()":
+            if current:
+                words.append("".join(current))
+                current = []
+            words.append(_SEPARATOR)
             continue
         current.append(char)
     if current:
@@ -201,6 +221,11 @@ def _command_base(command: str) -> Optional[str]:
     subdirectory, and ``None`` means the command changed into a directory
     this rule cannot place (an absolute path, a traversal) — the command
     is then skipped rather than judged against the wrong root.
+
+    The directory is normalised the same way every other path in the
+    framework is: ``cd ./backend`` and ``cd backend`` name the SAME
+    directory, and ``cd .`` names the project root.  A base that keeps its
+    ``./`` would make every path under it miss the claim that names it.
     """
     match = _CD_PREFIX_RE.match(command or "")
     if not match:
@@ -212,7 +237,12 @@ def _command_base(command: str) -> Optional[str]:
         return None
     if ".." in target.split("/"):
         return None
-    return target.strip("/")
+    base = file_claims.normalize_path(target).rstrip("/")
+    if base in ("", "."):
+        # ``cd .`` — the project root, which is what an absent prefix
+        # already means.
+        return ""
+    return base
 
 
 def _has_known_suffix(token: str) -> bool:
@@ -262,12 +292,49 @@ def _as_candidate(token: str) -> Optional[str]:
     return token
 
 
+def _without_cd_targets(words: List[str]) -> List[str]:
+    """The words of a command without the directory each ``cd`` moves into.
+
+    A ``cd`` target is where the command RUNS, not a path the task
+    produces — and it is spelled against the checkout root, so counting it
+    as a candidate reports it twice: once as itself and once joined onto
+    the directory it names (``cd backend/app`` would be judged as
+    ``backend/app/backend/app``, a path that exists nowhere).
+
+    A ``cd`` with no target (``cd && pytest …``) has no target to drop,
+    so the word after it stays a word.
+    """
+    kept: List[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word == _SEPARATOR:
+            kept.append(word)
+            index += 1
+            continue
+        if word == "cd":
+            index += 1
+            # ``cd`` takes its flags before its target (``cd -P dir``).
+            while index < len(words) and words[index].startswith("-"):
+                index += 1
+            if index < len(words) and words[index] != _SEPARATOR:
+                # The target itself — the directory the command runs in.
+                index += 1
+            continue
+        kept.append(word)
+        index += 1
+    return kept
+
+
 def _candidate_paths(command: str) -> List[str]:
     """The project-relative path tokens a command names."""
-    words = _tokenize(command)
+    words = _without_cd_targets(_tokenize(command))
     candidates: List[str] = []
     skip_next = False
     for word in words:
+        if word == _SEPARATOR:
+            # The boundary between two segments of the command: not a word.
+            continue
         if skip_next:
             skip_next = False
             continue
@@ -453,6 +520,11 @@ def declared_coverage_gaps(
                 continue
             for candidate in _candidate_paths(command):
                 relative = f"{base}/{candidate}" if base else candidate
+                # The path a command names, spelled the way the framework
+                # spells every path: ``./backend/x.py`` and
+                # ``backend/x.py`` are one file, and a claim that names it
+                # has to be recognised as naming it.
+                relative = file_claims.normalize_path(relative)
                 gap = _gap_for(
                     root, claims, relative, candidate, command, task_id,
                 )
@@ -484,7 +556,10 @@ def _gap_for(
         directory = _static_dir(relative)
         if directory is None:
             return None
-        if file_claims.any_covers(claims, directory):
+        # The same criterion the plain-directory branch uses: a claim that
+        # reaches INTO the directory covers it, because a glob says where
+        # the task works, not which member of the set it writes.
+        if _covers_directory(claims, directory):
             return None
         suggestion = _suggestion_for_directory(directory)
         return CoverageGap(
