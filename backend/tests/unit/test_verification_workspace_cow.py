@@ -46,7 +46,13 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 import verification_workspace as vw
-from verification_workspace import GIT_COW_BIN_ENV, WorkspaceConflictError
+from verification_workspace import (
+    GIT_COW_BIN_ENV,
+    WORKSPACE_ROOT_ENV,
+    Baseline,
+    WorkspaceConflictError,
+    WorkspaceMaterialisationError,
+)
 
 _BRANCH = "fix/p1-verification"
 _SHA = "a" * 40
@@ -83,9 +89,8 @@ class _Fake:
         self.worktrees: str = ""
         #: Whether the source checkout has uncommitted tracked changes.
         self.source_dirty: bool = False
-        #: The commit the top of the stash list is; ``None`` means the
-        #: list is empty.
-        self.stash_tip: Optional[str] = None
+        #: The stash list, newest first: ``(commit, message)`` pairs.
+        self.stashes: List[tuple] = []
         #: Whether ``git stash push`` fails.
         self.stash_push_fails: bool = False
         #: Whether ``git stash pop`` fails.
@@ -99,9 +104,31 @@ class _Fake:
         self.calls.append(argv)
         if argv[0] == "git":
             return self._git(argv)
-        return subprocess.CompletedProcess(
+        completed = subprocess.CompletedProcess(
             argv, self.cow_returncode, "", self.cow_stderr
         )
+        if self.cow_returncode == 0:
+            self._register_worktree(argv)
+        return completed
+
+    def _register_worktree(self, argv: List[str]) -> None:
+        """Register the worktree a successful clone made.
+
+        Git registers the worktree the clone created, and the race
+        recovery in ``ensure_workspace`` looks at that registry: it
+        reuses whatever is registered at the path.  Without this, a
+        stub that clones successfully leaves nothing registered, the
+        recovery finds nothing, and every failure is re-raised — which
+        hides the very swallowing the recovery is there to catch.
+        """
+        path = argv[-2]
+        branch = argv[argv.index("-b") + 1] if "-b" in argv else ""
+        entry = (
+            f"worktree {path}\n"
+            f"HEAD {self.branch_tip or '0' * 40}\n"
+            f"branch refs/heads/{branch}\n"
+        )
+        self.worktrees = f"{self.worktrees}{entry}"
 
     def _git(self, argv: List[str]) -> subprocess.CompletedProcess:
         if "worktree" in argv and "list" in argv:
@@ -117,12 +144,9 @@ class _Fake:
                     argv, 1, "", "fatal: not a valid ref"
                 )
             return subprocess.CompletedProcess(argv, 0, self.branch_tip + "\n", "")
-        if "rev-parse" in argv and "refs/stash" in argv:
-            if self.stash_tip is None:
-                return subprocess.CompletedProcess(
-                    argv, 1, "", "fatal: Needed a single revision"
-                )
-            return subprocess.CompletedProcess(argv, 0, self.stash_tip + "\n", "")
+        if "rev-parse" in argv and "--show-toplevel" in argv:
+            toplevel = argv[argv.index("-C") + 1]
+            return subprocess.CompletedProcess(argv, 0, toplevel + "\n", "")
         if "rev-parse" in argv and "--git-common-dir" in argv:
             return subprocess.CompletedProcess(argv, 0, ".git\n", "")
         if "merge-base" in argv:
@@ -135,18 +159,33 @@ class _Fake:
                 return subprocess.CompletedProcess(
                     argv, 1, "", "fatal: could not save the state"
                 )
-            self.stash_tip = "s" * 40
+            message = argv[argv.index("-m") + 1]
+            self.stashes.insert(0, (f"{len(self.stashes) + 1:040d}", message))
             if not self.stash_leaves_source_dirty:
                 self.source_dirty = False
             return subprocess.CompletedProcess(argv, 0, "Saved working directory\n", "")
-        # ``git stash pop``
+        if "list" in argv:
+            lines = [
+                f"stash@{{{index}}} {sha} On main: {message}"
+                for index, (sha, message) in enumerate(self.stashes)
+            ]
+            return subprocess.CompletedProcess(argv, 0, "\n".join(lines) + "\n", "")
+        # ``git stash pop --index <selector>``
         if self.stash_pop_fails:
             return subprocess.CompletedProcess(
                 argv, 1, "", "error: could not restore untracked files from stash"
             )
-        self.stash_tip = None
+        selector = argv[-1]
+        index = int(selector[selector.index("{") + 1 : selector.index("}")])
+        if index >= len(self.stashes):
+            return subprocess.CompletedProcess(argv, 1, "", "fatal: bad stash")
+        self.stashes.pop(index)
         self.source_dirty = True
         return subprocess.CompletedProcess(argv, 0, "Dropped refs/stash@{0}\n", "")
+
+    def push_foreign_stash(self, message: str = "somebody-else") -> None:
+        """Put another process's stash on top of the list."""
+        self.stashes.insert(0, ("f" * 40, message))
 
     def cow_calls(self, binary: str) -> List[List[str]]:
         """The argv of every ``git-cow`` call."""
@@ -391,20 +430,15 @@ def test_dirty_source_is_stashed_for_the_clone_and_put_back(
     repo, ws = _materialise(tmp_path)
 
     stash_push = fake.git_calls("stash", "push")
-    assert stash_push == [
-        [
-            "git",
-            "-C",
-            str(repo),
-            "stash",
-            "push",
-            "-m",
-            "pdt-cow-autostash-p1",
-        ]
-    ]
-    assert fake.git_calls("stash", "pop") == [
-        ["git", "-C", str(repo), "stash", "pop", "--index"]
-    ]
+    assert len(stash_push) == 1
+    assert stash_push[0][:5] == ["git", "-C", str(repo), "stash", "push"]
+    # The message names the plan and carries a token that is unique to
+    # this stash, so the entry can be found again wherever it sits.
+    message = stash_push[0][stash_push[0].index("-m") + 1]
+    assert message.startswith("pdt-cow-autostash-p1-")
+    pops = fake.git_calls("stash", "pop")
+    assert len(pops) == 1
+    assert pops[0][:5] == ["git", "-C", str(repo), "stash", "pop"]
     # The clone sits between them.
     assert fake.index_of("stash", "push") < fake.index_of("stash", "pop")
     cow_position = next(
@@ -456,6 +490,11 @@ def test_a_failed_stash_pop_is_raised(
     The operator's uncommitted work is sitting in that stash.  The
     error says which stash it is, so the operator can find it — and
     git keeps the entry when a pop fails, so nothing is lost.
+
+    The error is a :class:`WorkspaceMaterialisationError`, not a
+    :class:`WorkspaceConflictError`: the first means "this did not
+    finish", the second means "somebody else made the worktree —
+    reuse it", and only the second may be recovered from.
     """
     binary = _fake_binary(tmp_path)
     monkeypatch.setenv(GIT_COW_BIN_ENV, str(binary))
@@ -464,7 +503,7 @@ def test_a_failed_stash_pop_is_raised(
     fake.stash_pop_fails = True
     _install(monkeypatch, fake)
 
-    with pytest.raises(WorkspaceConflictError) as excinfo:
+    with pytest.raises(WorkspaceMaterialisationError) as excinfo:
         _materialise(tmp_path)
 
     message = str(excinfo.value)
@@ -523,10 +562,10 @@ def test_a_source_that_stays_dirty_falls_back_to_git_worktree_add(
     assert fake.cow_calls(str(binary)) == []
     # The operator's work goes back where it was: the stash that was
     # made is popped, not left behind.
-    assert fake.git_calls("stash", "pop") == [
-        ["git", "-C", str(repo), "stash", "pop", "--index"]
-    ]
-    assert fake.stash_tip is None
+    pops = fake.git_calls("stash", "pop")
+    assert len(pops) == 1
+    assert pops[0][:5] == ["git", "-C", str(repo), "stash", "pop"]
+    assert fake.stashes == []
 
 
 def test_a_clean_source_is_never_stashed(
@@ -550,15 +589,17 @@ def test_a_clean_source_is_never_stashed(
     assert fake.cow_calls(str(binary))
 
 
-def test_a_stash_that_is_not_ours_is_not_popped(
+def test_a_foreign_stash_pushed_during_the_clone_is_left_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """Somebody else's stash is not the one that gets popped.
 
     The stash list is shared by every worktree of a repository, so an
-    entry can land on top of ours while the clone runs.  Popping then
-    would restore somebody else's changes onto the source checkout and
-    leave ours in the list.
+    entry can land on top of ours while the clone runs.  Popping the
+    top would restore somebody else's changes onto the source
+    checkout and leave ours in the list — so the entry is found by the
+    token in its message, and popped by the selector that token
+    resolves to.
     """
     binary = _fake_binary(tmp_path)
     monkeypatch.setenv(GIT_COW_BIN_ENV, str(binary))
@@ -567,21 +608,218 @@ def test_a_stash_that_is_not_ours_is_not_popped(
     _install(monkeypatch, fake)
 
     def somebody_else_pushes_while_the_clone_runs(argv, **kwargs):
-        # Somebody else pushes a stash while the clone runs.
         if argv[0] == str(binary):
-            fake.stash_tip = "o" * 40
+            fake.push_foreign_stash()
         return fake(argv, **kwargs)
 
     monkeypatch.setattr(vw, "run_bounded", somebody_else_pushes_while_the_clone_runs)
 
-    with pytest.raises(WorkspaceConflictError) as excinfo:
+    _materialise(tmp_path)
+
+    # Ours is gone, theirs is still there.
+    assert [message for _, message in fake.stashes] == ["somebody-else"]
+    # And the pop named the entry by its selector, not the top of the
+    # list.
+    pops = fake.git_calls("stash", "pop")
+    assert len(pops) == 1
+    assert pops[0][-1].startswith("stash@{")
+
+
+def test_a_foreign_stash_pushed_before_the_entry_is_read_is_not_ours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The entry is found by its message, not by where it sits.
+
+    Another process can push a stash between our push returning and
+    the moment we look at the list.  Reading the list's top and
+    calling that "ours" would record somebody else's commit and pop
+    somebody else's changes onto the operator's checkout.
+    """
+    binary = _fake_binary(tmp_path)
+    monkeypatch.setenv(GIT_COW_BIN_ENV, str(binary))
+    fake = _Fake()
+    fake.source_dirty = True
+    _install(monkeypatch, fake)
+
+    def foreign_push_right_after_our_push(argv, **kwargs):
+        result = fake(argv, **kwargs)
+        if "stash" in argv and "push" in argv:
+            fake.push_foreign_stash()
+        return result
+
+    monkeypatch.setattr(vw, "run_bounded", foreign_push_right_after_our_push)
+
+    _materialise(tmp_path)
+
+    # Ours was popped; theirs was not touched.
+    assert [message for _, message in fake.stashes] == ["somebody-else"]
+    pops = fake.git_calls("stash", "pop")
+    assert len(pops) == 1
+    assert pops[0][-1] == "stash@{1}"
+
+
+def test_a_stash_that_is_gone_is_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A stash that somebody dropped is not silently carried on with.
+
+    The operator's uncommitted work was in that entry.  Finding no
+    entry with our token means it is gone — the call has to say so
+    rather than report a workspace as if nothing had happened.
+    """
+    binary = _fake_binary(tmp_path)
+    monkeypatch.setenv(GIT_COW_BIN_ENV, str(binary))
+    fake = _Fake()
+    fake.source_dirty = True
+    _install(monkeypatch, fake)
+
+    def somebody_else_drops_our_stash(argv, **kwargs):
+        if argv[0] == str(binary):
+            fake.stashes.clear()
+        return fake(argv, **kwargs)
+
+    monkeypatch.setattr(vw, "run_bounded", somebody_else_drops_our_stash)
+
+    with pytest.raises(WorkspaceMaterialisationError) as excinfo:
         _materialise(tmp_path)
 
-    message = str(excinfo.value)
-    assert "pdt-cow-autostash-p1" in message
-    assert "no longer the top of the stash list" in message
-    # Ours is still in the list; nothing was popped.
-    assert fake.stash_tip == "o" * 40
+    assert "no longer in the stash list" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# 7. The production entry point: ensure_workspace.
+# ---------------------------------------------------------------------------
+
+
+def test_ensure_workspace_does_not_swallow_a_failed_stash_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A worktree that was made, with the operator's work still stashed.
+
+    This is the production entry point — ``backend/routes/verification.py``
+    calls :func:`ensure_workspace` — and it recovers from a *creation*
+    conflict by reusing whatever is registered at the path.  A stash
+    that could not be put back is not a creation conflict: the
+    worktree is there, the operator's uncommitted work is in the
+    stash, and reporting success would be a lie about the operator's
+    checkout.
+
+    So the failure has to reach the caller.  It is a
+    :class:`WorkspaceMaterialisationError` — deliberately not a
+    :class:`WorkspaceConflictError`, which the recovery below swallows.
+    """
+    binary = _fake_binary(tmp_path)
+    monkeypatch.setenv(GIT_COW_BIN_ENV, str(binary))
+    monkeypatch.setenv(WORKSPACE_ROOT_ENV, str(tmp_path / "workspaces"))
+    fake = _Fake()
+    fake.source_dirty = True
+    fake.stash_pop_fails = True
+    _install(monkeypatch, fake)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    baseline = Baseline(
+        repo_dir=repo,
+        ref="refs/pull/7/head",
+        commit_sha=_SHA,
+        pr_number=7,
+    )
+
+    with pytest.raises(WorkspaceMaterialisationError) as excinfo:
+        vw.ensure_workspace("p1", baseline)
+
+    assert "pdt-cow-autostash-p1" in str(excinfo.value)
+    # The worktree was made — and the operator's work is still in the
+    # stash, which is exactly why this has to be loud.
+    assert fake.cow_calls(str(binary))
+    assert fake.stashes, "the operator's work was not left in the stash"
+    # The worktree *is* registered, which is the precondition of the
+    # swallowing: the recovery reuses whatever is registered at the
+    # path, so a registered worktree is exactly the case in which the
+    # failure used to disappear.
+    assert str(tmp_path / "workspaces" / "p1") in fake.worktrees
+
+
+def test_ensure_workspace_does_not_swallow_a_clone_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A clone that timed out is not a creation conflict either.
+
+    The worktree may be half-made by then, and the operator's stash
+    has just been put back.  Reporting success over a half-made
+    worktree is the same lie as reporting success over a lost stash.
+    """
+    binary = _fake_binary(tmp_path)
+    monkeypatch.setenv(GIT_COW_BIN_ENV, str(binary))
+    monkeypatch.setenv(WORKSPACE_ROOT_ENV, str(tmp_path / "workspaces"))
+    fake = _Fake()
+    fake.source_dirty = True
+    _install(monkeypatch, fake)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    baseline = Baseline(
+        repo_dir=repo,
+        ref="refs/pull/7/head",
+        commit_sha=_SHA,
+        pr_number=7,
+    )
+
+    def cow_times_out(argv, **kwargs):
+        if argv[0] == str(binary):
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=60)
+        return fake(argv, **kwargs)
+
+    monkeypatch.setattr(vw, "run_bounded", cow_times_out)
+
+    with pytest.raises(WorkspaceMaterialisationError) as excinfo:
+        vw.ensure_workspace("p1", baseline)
+
+    assert "timed out" in str(excinfo.value)
+    # The operator's work is back where it was.
+    assert fake.stashes == []
+
+
+def test_ensure_workspace_still_recovers_from_a_creation_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The race recovery is not lost with the swallowing removed.
+
+    Another materialisation may have won the race for this path: the
+    worktree is registered, so the caller reuses it instead of
+    failing.  That is the one conflict the recovery is for, and it
+    has to keep working.
+    """
+    binary = _fake_binary(tmp_path)
+    monkeypatch.setenv(GIT_COW_BIN_ENV, str(binary))
+    monkeypatch.setenv(WORKSPACE_ROOT_ENV, str(tmp_path / "workspaces"))
+    fake = _Fake()
+    _install(monkeypatch, fake)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    baseline = Baseline(
+        repo_dir=repo,
+        ref="refs/pull/7/head",
+        commit_sha=_SHA,
+        pr_number=7,
+    )
+
+    def the_race_is_won_by_somebody_else(argv, **kwargs):
+        if argv[0] == str(binary):
+            # The winner registered a worktree at our path, and git
+            # refused ours.
+            fake.worktrees = (
+                f"worktree {tmp_path / 'workspaces' / 'p1'}\n"
+                f"HEAD {_SHA}\n"
+                "branch refs/heads/fix/p1-verification\n"
+            )
+            return subprocess.CompletedProcess(argv, 128, "", "fatal: in use")
+        return fake(argv, **kwargs)
+
+    monkeypatch.setattr(vw, "run_bounded", the_race_is_won_by_somebody_else)
+
+    workspace = vw.ensure_workspace("p1", baseline)
+
+    assert workspace.branch == "fix/p1-verification"
+    assert workspace.base_sha == _SHA
 
 
 # ---------------------------------------------------------------------------

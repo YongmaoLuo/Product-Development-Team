@@ -58,6 +58,7 @@ from verification_workspace import (
     BaselineError,
     RefResolutionError,
     WorkspaceConflictError,
+    WorkspaceMaterialisationError,
     WorkspaceRootError,
     ensure_workspace,
     resolve_baseline,
@@ -697,6 +698,70 @@ def test_materialise_restores_the_staged_state_of_a_dirty_source(
     assert _git(upstream_repo, "diff", "--cached", "--name-only") == "README.md"
     assert _git(upstream_repo, "diff", "--name-only") == ""
     assert _git(upstream_repo, "stash", "list") == ""
+
+
+def test_ensure_workspace_does_not_swallow_a_failed_stash_restore(
+    tmp_path: Path,
+    upstream_repo: Path,
+    workspace_root: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A stash that cannot be put back reaches the caller.
+
+    This is the production entry point.  It recovers from a *creation*
+    conflict by reusing whatever is registered at the path — and a
+    stash that could not be put back is not a creation conflict: the
+    worktree is there, the operator's uncommitted work is in the
+    stash, and returning a workspace would report success over a
+    checkout that is missing somebody's work.
+
+    The trigger is a clone that touches the source checkout while it
+    runs: the operator's change is in the stash, the clone leaves the
+    file changed again, and the pop has nowhere to put it.
+    """
+    fake = tmp_path / "git-cow"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "# A fake git-cow: it makes the worktree, then touches the\n"
+        "# source checkout — so the stash cannot be put back.\n"
+        'repo=""; ws=""; sha=""; branch=""\n'
+        "while [ $# -gt 0 ]; do\n"
+        '  case "$1" in\n'
+        '    -C) repo="$2"; shift 2 ;;\n'
+        '    -b) branch="$2"; shift 2 ;;\n'
+        "    --require-cow|--) shift ;;\n"
+        "    add) shift ;;\n"
+        '    *) if [ -z "$ws" ]; then ws="$1"; else sha="$1"; fi; shift ;;\n'
+        "  esac\n"
+        "done\n"
+        'git -C "$repo" worktree add -b "$branch" "$ws" "$sha" || exit 1\n'
+        'echo "touched while the clone ran" >> "$repo/README.md"\n',
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv(GIT_COW_BIN_ENV, str(fake))
+    (upstream_repo / "README.md").write_text(
+        "the operator's uncommitted work\n", encoding="utf-8"
+    )
+    frozen = _frozen_baseline(upstream_repo)
+    baseline = Baseline(
+        repo_dir=upstream_repo,
+        ref=frozen["ref"],
+        commit_sha=frozen["commit_sha"],
+        pr_number=frozen["pr_number"],
+    )
+
+    with pytest.raises(WorkspaceMaterialisationError) as excinfo:
+        ensure_workspace("p1", baseline)
+
+    assert "pdt-cow-autostash-p1" in str(excinfo.value)
+    # The worktree was made and registered — this is the case the
+    # race-recovery used to swallow.
+    assert (workspace_root / "p1").is_dir()
+    assert str(workspace_root / "p1") in _worktree_paths(upstream_repo)
+    # The operator's work is still in the stash — which is the whole
+    # reason the call has to fail rather than report a workspace.
+    assert "pdt-cow-autostash-p1" in _git(upstream_repo, "stash", "list")
 
 
 # ---------------------------------------------------------------------------

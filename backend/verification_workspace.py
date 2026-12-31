@@ -104,9 +104,17 @@ The window between the stash and its restoration is per
 *repository*, not per plan, because ``refs/stash`` is one list for
 every worktree of a repository: two plans verifying the same
 repository would each push a stash and each pop one, and the second
-pop would take the first one's stash.  A failure to put the stash
-back is raised, never swallowed — the operator's uncommitted work
-sits in that stash, and somebody has to know.
+pop would take the first one's stash.  The entry is found by a token
+in its message rather than by where it sits in the list, so a stash
+somebody else pushed is never the one that is popped.  A failure to
+put the stash back is raised, never swallowed — the operator's
+uncommitted work sits in that stash, and somebody has to know.  It is
+raised as a :class:`WorkspaceMaterialisationError`, which is
+deliberately *not* a :class:`WorkspaceConflictError`: the race
+recovery in :func:`ensure_workspace` recovers from the latter by
+reusing whatever worktree is registered, and a checkout that still
+holds somebody's uncommitted work must not be reported as a finished
+one.
 
 The baseline has exactly one source
 -----------------------------------
@@ -155,9 +163,10 @@ import shutil
 import subprocess
 import sys
 import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from bounded_subprocess import run_bounded
 
@@ -179,6 +188,7 @@ __all__ = [
     "VerificationWorkspaceError",
     "Workspace",
     "WorkspaceConflictError",
+    "WorkspaceMaterialisationError",
     "WorkspaceRootError",
     "branch_name",
     "ensure_workspace",
@@ -232,12 +242,15 @@ _REPO_LOCKS_GUARD = threading.Lock()
 class _Stash:
     """One stash this module pushed on a source checkout.
 
-    The commit is what makes the stash *this* one: the stash list is
-    shared by every worktree of a repository, so the name alone does
-    not say which entry is ours.
+    The *token* is what makes the entry ours: the stash list is shared
+    by every worktree of a repository, so the position of an entry and
+    the name of the branch it was taken on say nothing about who put
+    it there.  The token is in the message, and the message is in the
+    list, so the entry can be found wherever it ended up.
     """
 
     message: str
+    token: str
     sha: str
 
 
@@ -448,6 +461,24 @@ class WorkspaceConflictError(VerificationWorkspaceError):
     """
 
 
+class WorkspaceMaterialisationError(VerificationWorkspaceError):
+    """Raised when the worktree was not materialised as asked.
+
+    The difference from :class:`WorkspaceConflictError` is what the
+    caller does with it.  A conflict means "somebody else already
+    made this worktree — reuse it"; this means "the materialisation
+    did not finish, and something is not where it was": the operator's
+    uncommitted work may still be sitting in a stash, or a clone that
+    timed out may have left a half-made worktree registered.
+    Reporting success over either would be a lie about the operator's
+    checkout.
+
+    It is deliberately *not* a :class:`WorkspaceConflictError`: the
+    race-recovery in :func:`ensure_workspace` swallows that one, and
+    it must not swallow this.
+    """
+
+
 @dataclass(frozen=True)
 class Baseline:
     """The frozen baseline a verification run works from.
@@ -626,6 +657,15 @@ def ensure_workspace(plan_id: str, baseline: Baseline) -> Workspace:
         except WorkspaceConflictError:
             # Another materialisation may have won the race for this
             # path.  The registry decides, not the error.
+            #
+            # Only a *creation* conflict is recoverable this way: the
+            # failures that happen once the worktree exists — the
+            # operator's stash not put back, a clone that timed out —
+            # are raised as :class:`WorkspaceMaterialisationError`,
+            # which is not a :class:`WorkspaceConflictError` and so is
+            # never swallowed here.  Reporting success over a
+            # checkout that still holds somebody's uncommitted work
+            # would be a lie about the operator's tree.
             if _registered_worktree(repo_dir, ws_path) is None:
                 raise
         entry = _registered_worktree(repo_dir, ws_path)
@@ -1128,16 +1168,35 @@ def _source_is_dirty(repo_dir: Path) -> bool:
     return bool((completed.stdout or "").strip())
 
 
-def _stash_tip(repo_dir: Path) -> Optional[str]:
-    """The commit the top of the stash list is, or ``None``.
+def _find_stash(repo_dir: Path, token: str) -> Optional[Tuple[str, str]]:
+    """Find the stash this module pushed, by its token.
 
-    ``None`` means there is no stash at all — ``refs/stash`` does not
-    exist until something is pushed onto it.
+    Returns ``(selector, sha)`` — the reflog selector (``stash@{1}``)
+    and the commit — of the entry whose message carries ``token``, or
+    ``None`` when the list holds no such entry.
+
+    The *message* is what identifies the entry, not its position: the
+    list is shared by every worktree of the repository, and another
+    process can push onto it at any moment.  An entry that was found
+    by position may be somebody else's, and popping that would put
+    somebody else's changes onto the operator's checkout.
     """
-    completed = _run_git(repo_dir, ["rev-parse", "--verify", "refs/stash"])
+    completed = _run_git(repo_dir, ["stash", "list", "--format=%gd %H %gs"])
     if completed.returncode != 0:
         return None
-    return (completed.stdout or "").strip() or None
+    for line in (completed.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # ``%gd`` is the selector, ``%H`` the commit, ``%gs`` the
+        # subject — and the subject carries spaces ("On main: ...").
+        parts = line.split(maxsplit=2)
+        if len(parts) < 3:
+            continue
+        selector, sha, subject = parts
+        if token in subject:
+            return selector, sha
+    return None
 
 
 def _stash_source_changes(repo_dir: Path, ws_path: Path) -> Optional[_Stash]:
@@ -1152,9 +1211,11 @@ def _stash_source_changes(repo_dir: Path, ws_path: Path) -> Optional[_Stash]:
     Only tracked changes are stashed — no ``-u`` — because untracked
     files do not stop ``git-cow`` and do not need stashing.
 
+    The message carries a token that is unique to this stash, so the
+    entry can be found again later wherever it sits in the list.
+
     Returns the stash that was pushed, or ``None`` when nothing was
-    stashed: the source was clean, or the push failed.  The two are
-    told apart by asking whether the source is still dirty.
+    stashed: the push failed, or git found nothing to save.
 
     Args:
         repo_dir: The checkout whose changes are stashed.
@@ -1164,17 +1225,25 @@ def _stash_source_changes(repo_dir: Path, ws_path: Path) -> Optional[_Stash]:
     Returns:
         The stash to restore afterwards, or ``None``.
     """
-    before = _stash_tip(repo_dir)
-    message = f"pdt-cow-autostash-{ws_path.name}"
+    token = uuid.uuid4().hex[:12]
+    message = f"pdt-cow-autostash-{ws_path.name}-{token}"
     completed = _run_git(repo_dir, ["stash", "push", "-m", message])
-    after = _stash_tip(repo_dir)
-    if after is None or after == before:
+    found = _find_stash(repo_dir, token)
+    if found is None:
         # Git answers "No local changes to save" and leaves the list
-        # alone.  Nothing was stashed, so nothing has to be restored —
-        # and the tip we may have read before the push is still
-        # somebody else's stash, which must not be popped.
+        # alone, or the push failed and made no entry.  Nothing was
+        # stashed, so nothing has to be restored — and the entry that
+        # may be on top is somebody else's, which must not be popped.
+        if completed.returncode != 0:
+            logger.warning(
+                "git stash push failed for %s (%s); the source checkout "
+                "stays as it is",
+                repo_dir,
+                _git_error(completed),
+            )
         return None
-    stash = _Stash(message=message, sha=after)
+    sha = found[1]
+    stash = _Stash(message=message, token=token, sha=sha)
     if completed.returncode != 0:
         # The push reported a failure and still made an entry.  Put it
         # back before giving up, so the operator's work is where it
@@ -1198,28 +1267,48 @@ def _restore_stash(repo_dir: Path, stash: _Stash) -> None:
     a silent change to their work, which is exactly what "put it
     back" must not mean.
 
-    The stash is checked against the top of the list first: if
-    somebody else pushed a stash while the clone was running, ours
-    is not the one a plain ``pop`` would take, and popping it would
-    restore somebody else's changes onto the source checkout.
+    The entry is found by its token, so an entry that somebody else
+    pushed in the meantime is neither popped nor mistaken for ours.
+    What is left is the gap between the list and the pop: a push in
+    that gap moves the selector, and the pop would take the wrong
+    entry.  The window is one subprocess, and the pop is checked
+    afterwards: if our commit is still in the list, the wrong entry
+    was taken and that is raised rather than left behind.
     """
-    tip = _stash_tip(repo_dir)
-    if tip != stash.sha:
-        raise WorkspaceConflictError(
+    found = _find_stash(repo_dir, stash.token)
+    if found is None:
+        raise WorkspaceMaterialisationError(
             f"the stash {stash.message!r} this module pushed on {repo_dir} is "
-            "no longer the top of the stash list — another stash was pushed "
-            f"while the verification worktree was being created (the top is "
-            f"now {tip or 'nothing'}). The stash is still in `git stash list`; "
-            "restore it by hand."
+            "no longer in the stash list — somebody dropped it while the "
+            "verification worktree was being created. The operator's "
+            "uncommitted work may be in the stash's reflog; restore it by "
+            "hand."
         )
-    completed = _run_git(repo_dir, ["stash", "pop", "--index"])
+    selector, sha = found
+    if sha != stash.sha:
+        raise WorkspaceMaterialisationError(
+            f"the stash {stash.message!r} this module pushed on {repo_dir} "
+            "now points at a different commit — somebody replaced it while "
+            "the verification worktree was being created. It is still in "
+            "`git stash list`; restore it by hand."
+        )
+    completed = _run_git(repo_dir, ["stash", "pop", "--index", selector])
     if completed.returncode != 0:
-        raise WorkspaceConflictError(
+        raise WorkspaceMaterialisationError(
             f"git stash pop failed for the stash {stash.message!r} on "
             f"{repo_dir}: {_git_error(completed)}. The stash was not dropped "
             "— it is still in `git stash list`, so the operator's "
             "uncommitted work was not lost; the working tree may carry "
             "conflict markers."
+        )
+    remaining = _find_stash(repo_dir, stash.token)
+    if remaining is not None and remaining[1] == stash.sha:
+        raise WorkspaceMaterialisationError(
+            f"git stash pop took the wrong entry: the stash "
+            f"{stash.message!r} this module pushed on {repo_dir} is still in "
+            "the list, so somebody else's changes were applied to the "
+            "source checkout. Both entries are in `git stash list`; undo "
+            "the wrong one with `git stash apply <commit>`."
         )
 
 
@@ -1234,7 +1323,11 @@ def _run_git_cow(
 
     A timeout is *not* a fallback: the clone may be half-made when the
     process is killed, and a second ``worktree add`` on top of a
-    half-made worktree is worse than a loud failure.
+    half-made worktree is worse than a loud failure.  It is also not
+    a :class:`WorkspaceConflictError`: the worktree may be registered
+    by then, and the caller recovers from a conflict by reusing
+    whatever is registered — which here would be a half-made
+    worktree reported as a finished one.
     """
     try:
         return run_bounded(
@@ -1244,9 +1337,9 @@ def _run_git_cow(
             timeout=_GIT_TIMEOUT_SECONDS,
         )
     except subprocess.TimeoutExpired as exc:
-        raise WorkspaceConflictError(
+        raise WorkspaceMaterialisationError(
             f"git-cow {' '.join(args)} timed out after {_GIT_TIMEOUT_SECONDS}s "
-            f"in {repo_dir}"
+            f"in {repo_dir}; the worktree may be half-made"
         ) from exc
 
 
@@ -1349,7 +1442,9 @@ def _create_worktree(repo_dir: Path, ws_path: Path, git_args: List[str]) -> None
             if stash is not None:
                 try:
                     _restore_stash(repo_dir, stash)
-                except WorkspaceConflictError as restore_error:
+                except WorkspaceMaterialisationError as restore_error:
+                    # The operator's work is the more urgent failure:
+                    # it says the stash could not be put back.
                     raise restore_error from exc
             raise
         if stash is not None:
