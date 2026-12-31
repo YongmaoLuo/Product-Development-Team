@@ -175,6 +175,11 @@ class TaskWorkspace:
     head: str = ""
     #: The paths the copy changed, relative to the project tree.
     changed_paths: List[str] = field(default_factory=list)
+    #: The patch that carried those paths into the project tree.
+    #: Kept so that a landing can be UNDONE: if the checkpoint commit
+    #: that should have recorded the landing is refused, the project
+    #: tree has to go back to what it was before.
+    patch: str = ""
 
     def destroy(self) -> None:
         """Delete the copy.  Never raises."""
@@ -793,6 +798,7 @@ def workspace_patch(
         )
     paths = [line for line in names.splitlines() if line.strip()]
     workspace.changed_paths = paths
+    workspace.patch = patch
     return patch, paths
 
 
@@ -881,9 +887,24 @@ def _apply_patch(project: Path, patch: str, paths: List[str]) -> Tuple[bool, str
     the same file, and the answer is a failed attempt: the next
     attempt gets a fresh copy of the project as it is NOW.
     """
+    return _run_git_apply(project, patch, paths, reverse=False)
+
+
+def _run_git_apply(
+    project: Path,
+    patch: str,
+    paths: List[str],
+    *,
+    reverse: bool,
+) -> Tuple[bool, str]:
+    """Run ``git apply`` on ``patch`` in ``project``; forward or reverse."""
+    args = ["git", "apply"]
+    if reverse:
+        args.append("--reverse")
+    args.append("-")
     try:
         proc = subprocess.run(
-            ["git", "apply", "-"],
+            args,
             cwd=str(project),
             input=patch,
             capture_output=True,
@@ -896,6 +917,44 @@ def _apply_patch(project: Path, patch: str, paths: List[str]) -> Tuple[bool, str
         detail = (proc.stderr or proc.stdout or "").strip()
         return False, detail or f"git apply exited {proc.returncode}"
     return True, ""
+
+
+def revert_workspace_patch(
+    project_dir,
+    patch: str,
+    paths: List[str],
+    *,
+    lock_file: Optional[Path] = None,
+) -> Tuple[bool, str]:
+    """Undo a landing: put the project tree back the way it was.
+
+    The landing applies a patch to the project tree's working tree.
+    When the checkpoint commit that should have recorded that landing
+    is refused — the repository's own commit-message rule rejects the
+    message — the landed files would be ORPHANED: the project tree
+    would hold a change set that no commit records and that no later
+    commit picks up, because the later commit stages only its own
+    paths.
+
+    So the landing is undone.  ``git apply --reverse`` is the exact
+    inverse of the forward application, because the forward one was
+    checked against this very tree: a file the patch created is
+    removed again, a file the patch deleted is put back, and a file
+    the patch changed goes back to what it was.
+
+    **Serialised**, like the landing it undoes: the project tree is
+    one tree, and a revert that ran under another attempt's landing
+    would undo the wrong thing.
+
+    Returns ``(ok, detail)``.  ``ok`` is ``False`` when the revert
+    could not be applied — the project tree is then left as it is,
+    which is reported rather than swallowed.
+    """
+    if not patch:
+        return False, "there is no patch to revert"
+    project = Path(project_dir)
+    with landing_scope(lock_file):
+        return _run_git_apply(project, patch, paths, reverse=True)
 
 
 def default_workspace_root(plan_dir, project_dir) -> Path:

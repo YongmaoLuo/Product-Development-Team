@@ -761,3 +761,150 @@ def test_a_tool_without_a_graceful_shutdown_still_stops_the_writing(
             child.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
+
+
+# ---------------------------------------------------------------------------
+# 9. The SHA written back is THIS task's commit
+# ---------------------------------------------------------------------------
+
+
+def test_the_written_back_sha_is_the_commit_this_task_made(
+    repo: Path, plan_dir: Path, fake_git_cow: Path,
+):
+    """The row names this task's commit, not a sibling's.
+
+    Two attempts of one layer commit into the SAME project tree, so the
+    tree's HEAD is shared state.  If the SHA is read after the lock is
+    released, a sibling that committed in between owns the HEAD — and
+    this task's row would name the sibling's commit as its own.
+
+    The race is made deterministic here: the sibling is told to commit
+    as soon as this task's commit returns, and this task's read of
+    HEAD waits for the sibling to be done.  So WITHOUT the lock around
+    the read the sibling always wins and the row names the wrong
+    commit; WITH it the sibling cannot commit until the read is over,
+    and the row names this task's own.
+    """
+    agent = _make_agent(repo, plan_dir)
+    task_a = _make_task("task-ws-a", [DECLARED_A])
+    task_b = _make_task("task-ws-b", [DECLARED_B])
+
+    class _RacingGitManager:
+        """A git manager whose HEAD a sibling can move."""
+
+        def __init__(self) -> None:
+            self.head = ""
+            self.a_committed = threading.Event()
+            self.b_committed = threading.Event()
+            self._guard = threading.Lock()
+
+        def commit(self, message: str) -> None:
+            with self._guard:
+                self.head = message
+            if "[task-task-ws-a]" in message:
+                self.a_committed.set()
+            else:
+                self.b_committed.set()
+
+        def commit_staged(self, message: str, paths=None) -> None:
+            self.commit(message)
+
+        def rev_parse(self, ref: str = "HEAD") -> str:
+            # Wait for the sibling to be done — IF it is allowed to
+            # commit at all.  Under the lock it is not, and this wait
+            # times out; without the lock it is, and the wait returns
+            # at once.
+            self.b_committed.wait(timeout=2.0)
+            with self._guard:
+                return self.head
+
+    racing = _RacingGitManager()
+    agent.git_manager = racing
+    agent.rollback_manager = MagicMock()
+    agent.rollback_manager.create_task_commit.side_effect = (
+        lambda **kwargs: f"[task-{kwargs['task_id']}] checkpoint commit"
+    )
+    written: list[tuple[str, str]] = []
+    agent.task_manager.update_task_commit_sha = (
+        lambda task_id, sha: written.append((task_id, sha))
+    )
+
+    def _sibling() -> None:
+        racing.a_committed.wait(timeout=10.0)
+        agent._commit_task_changes(task_b, [DECLARED_B])
+
+    threads = [
+        threading.Thread(target=lambda: agent._commit_task_changes(task_a, [DECLARED_A])),
+        threading.Thread(target=_sibling),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30.0)
+    for thread in threads:
+        assert not thread.is_alive(), "the commit threads did not finish"
+
+    mine = [sha for task_id, sha in written if task_id == task_a.id]
+    assert mine, (
+        "the task's commit SHA was never written back: "
+        f"written={written!r}"
+    )
+    assert "[task-task-ws-a]" in mine[0], (
+        "the row names a sibling's commit: "
+        f"{mine[0]!r} (written={written!r})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 10. A refused checkpoint commit does not orphan the landing
+# ---------------------------------------------------------------------------
+
+
+def test_a_refused_checkpoint_commit_leaves_the_project_tree_unchanged(
+    repo: Path, plan_dir: Path, fake_git_cow: Path,
+):
+    """A landing whose checkpoint commit is refused is undone.
+
+    The landing applies the attempt's change set to the project tree;
+    the checkpoint commit records it.  When the commit is refused, the
+    change set would be ORPHANED: the tree would hold a change set
+    that no commit records and that no later commit picks up either,
+    because the later commit stages only its own paths.
+
+    So the landing is undone, and the project tree goes back to what
+    it was before the attempt.
+    """
+    agent = _make_agent(repo, plan_dir)
+    task = _make_task(f"repair-ws-{uuid.uuid4().hex[:8]}", [DECLARED_A])
+
+    def _fake_query(*_args, **_kwargs) -> str:
+        _write_in_attempt_tree(agent, DECLARED_A, "updated\n")
+        return "Done.\nTEST_RESULT: PASSED"
+
+    agent.coding_tool.query.side_effect = _fake_query
+    # The repository's own commit-message rule refuses the message.
+    agent._commit_message_violation = MagicMock(
+        return_value="the message names a model"
+    )
+
+    agent._execute_task_with_retry(task, max_retries=1)
+
+    assert _log(repo) == ["base"], (
+        "the refused commit still wrote a commit into the project tree: "
+        f"{_log(repo)!r}"
+    )
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert status.stdout.strip() == "", (
+        "the refused commit left the landed change set in the project "
+        f"tree: {status.stdout!r}"
+    )
+    assert (repo / DECLARED_A).read_text(encoding="utf-8") == "original\n", (
+        "the landing was not undone: the project tree still holds the "
+        "attempt's change"
+    )
