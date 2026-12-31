@@ -11034,17 +11034,24 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     # is still defined for legacy callers but no longer
                     # called here.
                     self.task_manager.update_task_status(task.id, "completed")
-                    # The boundary: the task is done, so say so.  The
-                    # fact is what writes the row.
-                    self._record_task_boundary(FACT_TASK_COMPLETED, task)
-                    # Same-id loop guard bookkeeping: count how many
-                    # times each task_id has completed in this session
-                    # so the dispatcher can detect re-execution of an
-                    # already-completed task.
-                    self._session_task_completed_counts[task.id] = (
-                        self._session_task_completed_counts.get(task.id, 0) + 1
-                    )
-                    self.retry_manager.reset_state(task.id)
+                    # The boundary, the same-id bookkeeping and the retry
+                    # reset are written AFTER the checkpoint commit has
+                    # been decided — see the commit block below.  They
+                    # are all claims that the task is DONE, and a
+                    # checkpoint commit the repository's own rule
+                    # refuses leaves the attempt with nothing
+                    # delivered: the landing is undone and no commit
+                    # records it.  A "task_completed" fact written for
+                    # it would tell the restart audit the task produced
+                    # something, and the same-id counter would restore
+                    # "completed" from the session — so neither may be
+                    # claimed before the commit says so.
+                    #
+                    # The status write stays HERE, ahead of the commit:
+                    # its order relative to the commit-SHA writeback is
+                    # the one the write contract pins
+                    # (``update_task_status(completed)`` then
+                    # ``update_task_commit_sha``).
 
                     # Commit with task checkpoint format.
                     #
@@ -11296,6 +11303,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                 )
                             )
                             if not revert_ok:
+                                failure_reason = (
+                                    "the checkpoint commit was refused and "
+                                    "the change set it recorded could not "
+                                    f"be undone ({revert_detail})"
+                                )
                                 if self.logger:
                                     self.logger.error(
                                         "task_workspace_land_revert_failed",
@@ -11314,6 +11326,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                         },
                                     )
                             else:
+                                failure_reason = (
+                                    "the checkpoint commit was refused, so "
+                                    "the attempt's change set was undone and "
+                                    "nothing was delivered"
+                                )
                                 if self.logger:
                                     self.logger.error(
                                         "task_workspace_land_reverted",
@@ -11327,8 +11344,59 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                         task_id=task.id,
                                         data={"paths": landed_paths[:20]},
                                     )
+                            # The attempt delivered NOTHING: its change
+                            # set is in no commit, and — unless the
+                            # revert itself failed — in no tree either.
+                            # So the task did not complete, and the
+                            # verdict has to say so.  A row that says
+                            # "completed" with no commit and no files is
+                            # exactly the empty-diff case the restart
+                            # audit reads as "this task produced
+                            # nothing", except that nothing would ever
+                            # run it again.
+                            #
+                            # The completion write above is undone by
+                            # this failure write, no completion fact is
+                            # written, and the attempt reports failure.
+                            self.task_manager.record_task_failure(
+                                task.id, failure_reason,
+                            )
+                            if self.logger:
+                                self.logger.error(
+                                    "task_checkpoint_commit_refused",
+                                    (
+                                        f"Task [{task.id}]: the attempt's "
+                                        f"checkpoint commit was refused, so "
+                                        f"the attempt delivered nothing and "
+                                        f"is reported as failed: "
+                                        f"{failure_reason}"
+                                    ),
+                                    task_id=task.id,
+                                    data={
+                                        "reason": failure_reason[:500],
+                                        "paths": landed_paths[:20],
+                                    },
+                                )
+                            return False
                         else:
                             print("Changes committed.")
+                    # The task is done — and only now is that true.  The
+                    # commit above is what makes it true: the change set
+                    # is either in a commit of the project tree or it is
+                    # nowhere at all, and the second case returns failure
+                    # above without ever reaching this point.
+                    #
+                    # The boundary: the task is done, so say so.  The
+                    # fact is what writes the row.
+                    self._record_task_boundary(FACT_TASK_COMPLETED, task)
+                    # Same-id loop guard bookkeeping: count how many
+                    # times each task_id has completed in this session
+                    # so the dispatcher can detect re-execution of an
+                    # already-completed task.
+                    self._session_task_completed_counts[task.id] = (
+                        self._session_task_completed_counts.get(task.id, 0) + 1
+                    )
+                    self.retry_manager.reset_state(task.id)
                     duration = int(time.monotonic() - task_start_time)
                     if self.logger:
                         self.logger.info("task_completed",
@@ -13303,13 +13371,30 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         # caller has to repeat it.
         violation = self._commit_message_violation(commit_message)
         if violation is not None:
+            # 2026-12-31 — the message has to say what actually happens
+            # to the change set, and that depends on the path.  Without
+            # a private workspace the change set is in the project
+            # tree's working tree, where it stays and the next commit
+            # picks it up.  WITH one, the change set was LANDED into the
+            # project tree and the caller undoes that landing, so the
+            # tree is left as it was before the attempt.  Saying "the
+            # changes stay in the working tree" on that path describes
+            # something that no longer happens.
+            landed = bool(commit_paths)
             if self.logger:
                 self.logger.error(
                     "task_commit_message_rejected",
                     (
                         f"Refused to create the checkpoint commit for task "
                         f"[{task.id}]: the repository's commit-message rule "
-                        f"rejects it. The changes stay in the working tree."
+                        f"rejects it. "
+                        + (
+                            "The change set that was landed is undone, so "
+                            "the project tree is left as it was before the "
+                            "attempt."
+                            if landed
+                            else "The changes stay in the working tree."
+                        )
                     ),
                     task_id=task.id,
                     data={"violation": violation[:1000]},

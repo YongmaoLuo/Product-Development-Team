@@ -1240,6 +1240,11 @@ and this project adheres to
   with the `[task-<id>]` checkpoint commit and the `commit_sha` writeback
   kept; on failure or timeout the copy is removed, the project tree is
   untouched, and the attempt's processes are stopped. The pre-flight always
+  runs on a clean copy, so a dirty tree can no longer make it skip a task
+  that was never done. Where the copy cannot be made — git-cow is not
+  installed, the copy fails, or the tree is not a repository — the attempt
+  runs in the project tree exactly as it did before, with a warning; a
+  missing optimisation does not fail a run.
 - **A task's `commit_sha` names its own commit again
   (`backend/agent.py`).**
   The project tree's HEAD is shared state: two attempts of one layer
@@ -1249,12 +1254,10 @@ and this project adheres to
   commit that produced it. A checkpoint commit the repository's own
   commit-message rule refuses no longer leaves its change set behind in
   the tree either: the landing is undone, so the project tree goes back
-  to what it was before the attempt.
-  runs on a clean copy, so a dirty tree can no longer make it skip a task
-  that was never done. Where the copy cannot be made — git-cow is not
-  installed, the copy fails, or the tree is not a repository — the attempt
-  runs in the project tree exactly as it did before, with a warning; a
-  missing optimisation does not fail a run.
+  to what it was before the attempt. Such an attempt now reports failure
+  instead of completion — the row is not left saying `completed`, no
+  completion fact is written for it, and the attempt returns failure —
+  so no row claims a delivery that no commit records.
 - **A task that committed its own deliverable is no longer read as a task
   that produced nothing (`backend/agent.py`).**
   A sub-agent that commits its own deliverable leaves the working tree

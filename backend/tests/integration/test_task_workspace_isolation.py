@@ -126,6 +126,19 @@ def fake_git_cow(tmp_path: Path, monkeypatch) -> Path:
     return script
 
 
+def _events(logger, level: str, event: str) -> list:
+    """Every call to ``logger.<level>`` whose FIRST argument is ``event``.
+
+    The executor names its log events by their first argument
+    (``logger.info("task_completed", ...)``), so that is what identifies
+    one.
+    """
+    return [
+        call for call in getattr(logger, level).call_args_list
+        if call.args and call.args[0] == event
+    ]
+
+
 @pytest.fixture()
 def repo(tmp_path: Path) -> Path:
     """A tiny git repository holding one committed, declared file."""
@@ -863,7 +876,8 @@ def test_the_written_back_sha_is_the_commit_this_task_made(
 def test_a_refused_checkpoint_commit_leaves_the_project_tree_unchanged(
     repo: Path, plan_dir: Path, fake_git_cow: Path,
 ):
-    """A landing whose checkpoint commit is refused is undone.
+    """A landing whose checkpoint commit is refused is undone, and the
+    attempt reports FAILURE.
 
     The landing applies the attempt's change set to the project tree;
     the checkpoint commit records it.  When the commit is refused, the
@@ -873,9 +887,39 @@ def test_a_refused_checkpoint_commit_leaves_the_project_tree_unchanged(
 
     So the landing is undone, and the project tree goes back to what
     it was before the attempt.
+
+    And the attempt delivered NOTHING, so it says so.  A row that
+    says "completed" with no commit and no files is exactly the
+    empty-diff case the restart audit reads as "this task produced
+    nothing" — except that nothing would ever run it again, because
+    the completion fact and the session counter both claim the task
+    is done.
     """
+    from agent import FACT_TASK_COMPLETED
+
     agent = _make_agent(repo, plan_dir)
     task = _make_task(f"repair-ws-{uuid.uuid4().hex[:8]}", [DECLARED_A])
+
+    # The row's status, as the agent wrote it.  ``update_task_status``
+    # and ``record_task_failure`` are the two writers of the status and
+    # the LAST one to run is the row's status — the executor writes the
+    # row through one path (the comment at the write says so), so the
+    # order of these calls IS the row's state.
+    row: dict[str, str] = {}
+
+    def _write_status(_task_id, status, *_args, **_kwargs):
+        row["status"] = status
+
+    def _write_failure(_task_id, error, *_args, **_kwargs):
+        row["status"] = "failed"
+        row["failure_reason"] = error
+
+    agent.task_manager.update_task_status.side_effect = _write_status
+    agent.task_manager.record_task_failure.side_effect = _write_failure
+    # The completion fact is what the restart audit reads to decide
+    # whether this task produced anything, so its absence is part of
+    # the verdict.
+    agent._record_task_boundary = MagicMock()
 
     def _fake_query(*_args, **_kwargs) -> str:
         _write_in_attempt_tree(agent, DECLARED_A, "updated\n")
@@ -887,7 +931,36 @@ def test_a_refused_checkpoint_commit_leaves_the_project_tree_unchanged(
         return_value="the message names a model"
     )
 
-    agent._execute_task_with_retry(task, max_retries=1)
+    ok = agent._execute_task_with_retry(task, max_retries=1)
+
+    assert ok is False, (
+        "the attempt reported success although its checkpoint commit was "
+        "refused and its change set was undone — it delivered nothing"
+    )
+    assert row.get("status") == "failed", (
+        "the refused attempt did not record a failure, so the row still "
+        f"claims a delivery no commit records: {row!r}"
+    )
+    assert "refused" in row.get("failure_reason", ""), (
+        "the recorded failure does not name the refused commit: "
+        f"{row!r}"
+    )
+    assert not _events(agent.logger, "info", "task_completed"), (
+        "the refused attempt logged a completion: "
+        f"{_events(agent.logger, 'info', 'task_completed')!r}"
+    )
+    assert not [
+        call for call in agent._record_task_boundary.call_args_list
+        if call.args and call.args[0] == FACT_TASK_COMPLETED
+    ], (
+        "the refused attempt wrote a completion fact — the restart audit "
+        "reads that fact as 'this task produced something'"
+    )
+    assert not agent._session_task_completed_counts, (
+        "the refused attempt counted as a completion in this session — a "
+        "later run would restore 'completed' from that counter and never "
+        f"run the task again: {agent._session_task_completed_counts!r}"
+    )
 
     assert _log(repo) == ["base"], (
         "the refused commit still wrote a commit into the project tree: "
@@ -907,4 +980,70 @@ def test_a_refused_checkpoint_commit_leaves_the_project_tree_unchanged(
     assert (repo / DECLARED_A).read_text(encoding="utf-8") == "original\n", (
         "the landing was not undone: the project tree still holds the "
         "attempt's change"
+    )
+
+
+def test_a_refused_checkpoint_commit_that_cannot_be_undone_still_fails(
+    repo: Path, plan_dir: Path, fake_git_cow: Path,
+):
+    """A landing that CANNOT be undone is still a failed attempt.
+
+    The revert is the undo of the landing.  When it fails — a sibling
+    touched the same file, say — the project tree keeps the change
+    set, and that is worth saying out loud.  But the attempt still
+    delivered nothing that any commit records, so it still fails: the
+    row must not say "completed", and the attempt must not report
+    success.
+    """
+    agent = _make_agent(repo, plan_dir)
+    task = _make_task(f"repair-ws-{uuid.uuid4().hex[:8]}", [DECLARED_A])
+
+    row: dict[str, str] = {}
+
+    def _write_status(_task_id, status, *_args, **_kwargs):
+        row["status"] = status
+
+    def _write_failure(_task_id, error, *_args, **_kwargs):
+        row["status"] = "failed"
+        row["failure_reason"] = error
+
+    agent.task_manager.update_task_status.side_effect = _write_status
+    agent.task_manager.record_task_failure.side_effect = _write_failure
+
+    def _fake_query(*_args, **_kwargs) -> str:
+        _write_in_attempt_tree(agent, DECLARED_A, "updated\n")
+        return "Done.\nTEST_RESULT: PASSED"
+
+    agent.coding_tool.query.side_effect = _fake_query
+    agent._commit_message_violation = MagicMock(
+        return_value="the message names a model"
+    )
+    # The undo of the landing fails.
+    agent._revert_landed_workspace = MagicMock(
+        return_value=(False, "the patch does not apply")
+    )
+
+    ok = agent._execute_task_with_retry(task, max_retries=1)
+
+    assert ok is False, (
+        "the attempt reported success although its checkpoint commit was "
+        "refused and its change set could not be undone"
+    )
+    assert row.get("status") == "failed", (
+        "the attempt whose landing could not be undone did not record a "
+        f"failure: {row!r}"
+    )
+    assert "could not be undone" in row.get("failure_reason", ""), (
+        "the recorded failure does not say the landing could not be "
+        f"undone: {row!r}"
+    )
+    assert _events(agent.logger, "error", "task_workspace_land_revert_failed"), (
+        "the failure to undo the landing was not logged"
+    )
+    assert _events(agent.logger, "error", "task_checkpoint_commit_refused"), (
+        "the refused commit was not logged as a failure"
+    )
+    assert not _events(agent.logger, "info", "task_completed"), (
+        "the attempt logged a completion: "
+        f"{_events(agent.logger, 'info', 'task_completed')!r}"
     )
