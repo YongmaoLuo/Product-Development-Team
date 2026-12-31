@@ -1191,6 +1191,40 @@ and this project adheres to
   produced no work keeps an empty `commit_sha` and gets no invented
   commit: a checkpoint commit that records nothing would put output
   evidence on a row that has no deliverable.
+- **A plan's verification worktree is now a copy-on-write clone, and a
+  stash that cannot be put back is a failure rather than a success
+  (`backend/verification_workspace.py`).**
+  Every new plan wrote out a full checkout of the repository under
+  verification: `git worktree add` writes every file of the tree again,
+  and a verification workspace of a large repository costs hundreds of
+  gigabytes per plan. Where the filesystem supports it — APFS on macOS,
+  reflinks on Linux — the same linked worktree is now made by *cloning*
+  the files with `git-cow`, so the blocks are shared with the source
+  until somebody writes.
+  **The result is the same worktree.** The same branch, at the same
+  commit, registered the same way, so the reuse and stale-registration
+  rules cannot tell the two apart. `git-cow` is a third-party tool and
+  stays optional: when it is not installed, when it cannot clone, or
+  when it declines the job, plain `git worktree add` does the work and
+  the flow is exactly as it was.
+  **A dirty source is put aside for the clone.** `git-cow` clones the
+  files of the checkout it runs in, so it refuses a checkout with
+  uncommitted changes to tracked files — and the repository under
+  verification is the operator's own checkout, which is dirty whenever
+  the operator is working. The tracked changes are stashed, the clone is
+  made from the clean source, and the stash is put back afterwards; the
+  new worktree keeps the clean checkout of the baseline commit, because
+  a worktree carrying somebody's uncommitted work is not the tree the
+  review approved.
+  **And a failure to put it back is now a failure.** The stash is
+  identified by a token in its message rather than by where it sits in
+  the list, so a stash somebody else pushed is never the one that is
+  popped. A stash that cannot be put back, and a clone that timed out,
+  are raised as a new `WorkspaceMaterialisationError` — deliberately not
+  a `WorkspaceConflictError`, which the caller recovers from by
+  reusing whatever worktree is registered. Reporting a workspace over a
+  checkout that still holds the operator's uncommitted work was a
+  success that was not one.
 
 - **The infra terminal belongs to the round that wrote it, and a settled
   `retry_more` gives the point its budget back

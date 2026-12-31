@@ -852,6 +852,26 @@
   **本次 attempt 什么都没提交时，什么都不写。** 没有产出的任务 `commit_sha`
   仍然为空，也不会被造出一条提交：一条什么都不记录的 checkpoint commit，等于
   给一行没有交付物的任务盖上「有产出」的章。
+- **计划的验证 worktree 现在是写时复制克隆；stash 放不回去就是失败，不再是成功
+  （`backend/verification_workspace.py`）。**
+  每建一个 plan 都要把被验证的仓库整个检出一遍：`git worktree add` 把树里的每个
+  文件重写一遍，大仓库的验证工作区一个 plan 就要几百 G。文件系统支持的地方 ——
+  macOS 的 APFS、Linux 的 reflink —— 同一个 linked worktree 现在由 `git-cow`
+  **克隆**出来，block 与源共享，直到有人写入为止。
+  **结果还是同一个 worktree。** 同样的分支、同样的 commit、同样的注册方式，
+  所以复用与陈旧注册的规则分辨不出两者的差别。`git-cow` 是第三方工具，仍然是
+  可选的：没装、不能克隆、或者它拒绝这活儿的时候，一律回到 `git worktree add`，
+  流程与从前一模一样。
+  **源脏的时候先把它放到一边。** `git-cow` 克隆的是它所处 checkout 的文件，所以
+  它拒绝「有未提交 tracked 改动」的 checkout —— 而被验证的仓库就是操作者自己的
+  checkout，操作者干活时它多半是脏的。于是把 tracked 改动 stash 起来、用干净的
+  源做克隆、事后把 stash 放回去；新 worktree 保持 base_sha 的干净检出，因为
+  带着别人未提交工作的 worktree 不是审核批准过的那棵树。
+  **而且放不回去现在就是失败。** stash 靠消息里的 token 认领，而不是靠它在列表里
+  的位置，所以别人 push 的 stash 永远不会被弹出来。stash 放不回去、克隆超时，都
+  改抛新的 `WorkspaceMaterialisationError` —— 刻意不是 `WorkspaceConflictError`：
+  后者会被调用方「复用已注册的 worktree」地兜住。在一个还留着操作者未提交工作的
+  checkout 上报成功，那本来就不是成功。
 
 - **infra 终态属于写下它的那一轮；而落定的 `retry_more` 真的把预算还回来
   （`backend/verification_agent.py`、`backend/verification_loop.py`、
