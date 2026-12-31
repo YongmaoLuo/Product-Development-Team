@@ -139,8 +139,26 @@ def main(argv=None) -> int:
 
 
 def _resolve(cwd: str, path: str) -> str:
+    """The path to hand to the broker.
+
+    An ABSOLUTE path is sent as it is.  A RELATIVE path is sent as it
+    is too — that is the broker's own language: it canonicalises a
+    relative target against the project's directory, which is exactly
+    the directory the lock keys are relative to.
+
+    Resolving a relative path against the CALLER's working directory
+    instead would be wrong in the one case that matters here: a task
+    attempt runs in a private copy of the project, so the caller's
+    directory is the copy, and the copy's absolute path is not a path
+    the broker knows.  The broker would key that lock by an absolute
+    path, and the executor's lock on the same file — keyed by the
+    project-relative path — would be a different lock, so the two would
+    stop excluding each other.
+    """
     p = Path(path)
-    return str(p if p.is_absolute() else Path(cwd) / p)
+    if p.is_absolute():
+        return str(p)
+    return path
 
 
 if __name__ == "__main__":  # pragma: no cover - exercised via subprocess
