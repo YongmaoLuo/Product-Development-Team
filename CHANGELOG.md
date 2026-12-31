@@ -446,6 +446,16 @@ and this project adheres to
   `repair_misses_failed_vps`; it does not generate a third batch on its
   own. A change set that cannot be computed is treated as "no news" — the
   round runs, because "cannot tell" is not "nothing changed".
+  **A re-judged round is not a new miss.** The re-judgement does not advance
+  that counter: a round that goes back to repair generation because the batch
+  missed the failing points does not, by itself, count as the second miss.
+  The first miss goes back to repair generation; only the second consecutive
+  one asks a human.
+  **A failing point whose scope cannot be determined counts as in scope.** A
+  point that declares no `covers_paths` and whose evidence names no repository
+  file cannot be judged "untouched", so it stays in the comparison: the round
+  runs instead of the loop claiming the batch missed it.
+
 
 - **A generated command must carry the port it is tunable on, and a check over
   a large collection must be splittable
@@ -480,7 +490,6 @@ and this project adheres to
   a fourth rule — shard the collection, run the shards concurrently, aggregate
   the exit codes. A serial sweep that needs 15+ minutes is a design that was
   never split, not a long command.
-||||||| parent of 3d787595 (fix(verification): a conclusion whose code moved under it is invalidated)
 
 - **The verdict history lives in its own table now, so an append no longer
   rewrites the whole thing under the write lock
@@ -5229,10 +5238,10 @@ half the readers never see.*
     (`c8acd284f0ee46ca0c9cb868a982f23e37bcd428b422f77bf555eb8e98235624`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3650`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3676`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3759`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3785`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

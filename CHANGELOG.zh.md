@@ -327,6 +327,13 @@
   停止理由是 `repair_misses_failed_vps`；它不再自己生成第三批。变更集算不
   出来时按「没有新消息」处理 —— 照常验证，因为「答不出来」不是「什么都没
   变」。
+  **重判的那一轮不算又一次打偏。** 重判本身不推进那个计数：因为这批修复
+  没碰到失败点而回到「生成修复任务」的这一轮，**它自己**不构成第二次打偏 ——
+  第一次打偏回到修复生成，**连着第二次**才发问。
+  **范围不可知的失败点按「有交集」处理。** 既没有声明 `covers_paths`、
+  证据里也指不出仓库文件的失败点，判不出「没被碰过」，于是它留在比对的
+  范围里：循环照常跑这一轮，而不是宣称这批修复打偏了。
+
 
 - **生成的命令必须把「可调的那个端口」写在命令里，对大集合的检查必须能拆开
   （`backend/verification_agent.py`、`backend/verification_subagent.py`、
@@ -350,7 +357,6 @@
   要求这类检查写明分片边界与并发度（并汇总每一片的退出码），或者拆成多条有界
   的检查；验证子 agent 的时间预算块也多了第四条规则 —— 分片、并发跑、汇总退出
   码。一条要跑十几分钟以上的串行扫描是「设计没拆」，不是「长命令」。
-||||||| parent of 3d787595 (fix(verification): a conclusion whose code moved under it is invalidated)
 
 - **裁决历史搬进自己的表了 —— 追加一条不再在写锁里把整份历史重写一遍
   （`backend/state_machine/db/schema.py`、
@@ -3672,11 +3678,11 @@
     sha256（`c8acd284f0ee46ca0c9cb868a982f23e37bcd428b422f77bf555eb8e98235624`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3650`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3676`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3759`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3785`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

@@ -3229,8 +3229,34 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 最新一条按本 gate 的配对写法记为 `5ebdd731 → 75462406d427`，与现钉值一致；
     # 前移后的全值是
     # `75462406d427a64bfa106ca75796022f55e7352126697123c56f6e9426eaad40`。
+    # 2026-12-31（review 打回修复：重判的一轮不算新一轮，范围不可知的失败 VP 不丢）：
+    # 本次改动落在 `backend/verification_loop.py` —— 两个缺陷都在代码里看得见。
+    #
+    # 一、**「按住计数器」来不及。** `check_cycle_conditions` 自己就把同指纹失败计数
+    # +1，并且**在同一次调用里**读阈值判 stuck（阈值 3）；调用方等它返回之后再恢复
+    # 计数，已经晚了一步：某个失败点已连败 2 轮（count=2）时，第一次「修复批次与失败
+    # VP 无交集」的 miss 就把计数推到 3，当场 stuck → 写 triage 判词 → `repair_tasks: []`
+    # → 停链等 HITL —— 要的却是「第一次回修复生成，连续第二次才 HITL」。现在改成
+    # **给它一个不改计数的入口**（`advance_failure_counters=False`），计数不动 ⇒ 第一次
+    # miss 不 stuck、不进 triage、照常返回修复任务。
+    #
+    # 二、**范围不可知的失败 VP 被静默丢掉。** `_failed_vp_coverage` 遇到既无
+    # `covers_paths`、又无法从证据里提出仓库文件的失败条目时直接丢弃，于是「报告里有
+    # 1 条有范围 + 1 条无范围」只剩下有范围的那条，剩下的无交集就被判 miss → 跳过
+    # 验证 → 可能 HITL。这与该函数自己的 docstring（「答不出来的一律当作有交集」）和
+    # 「与**所有**失败 VP 无交集才告警」都不符。现在范围不可知的失败 VP 被**保留**，
+    # `_repair_batch_misses_failed_vps` 只要遇到**任意**一条范围不可知的失败 VP 就
+    # 返回 None（照常走验证轮）。
+    #
+    # 按本 gate 的既定流程把冻结基线前移到当前工作区字节的哈希（`shasum -a 256
+    # backend/verification_loop.py` 的实测输出，也是本记录里最后一个 sha256）：
+    # 改动该文件的提交清单因此新增两条（由 52 条增至 `共 54 条` —— 两条是
+    # `0919c9eb`（结论所依据的代码变了就失效）与 `6913ac39`（重判的一轮不算新一轮）；
+    # 它们的提交号在写这段记录时**已经可知**，所以账本这一次跟得上），最新一条按本
+    # gate 的配对写法记为 `6913ac39 → fa81711c01c6`，与现钉值一致；前移后的全值是
+    # `fa81711c01c684a507612596e6a531c563a10b9191d19be04a665b2e9a8a2ae3`。
     "backend/verification_loop.py": (
-        "75462406d427a64bfa106ca75796022f55e7352126697123c56f6e9426eaad40"
+        "fa81711c01c684a507612596e6a531c563a10b9191d19be04a665b2e9a8a2ae3"
     ),
 }
 
@@ -4408,6 +4434,14 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    # 2026-12-31：最新一条是改 `backend/verification_loop.py` 的那个提交 ——
+    # 重判的一轮不算新一轮（见钉值旁那段记录）。它的提交号在写这段记录时
+    # **已经可知**（记录写在提交之后），所以账本这一次跟得上。
+    "6913ac39",
+    # 2026-12-31：最新一条是改 `backend/verification_loop.py` 的那个提交 ——
+    # 结论所依据的代码变了就失效（见钉值旁那段记录）。它的提交号在写这段记录时
+    # **已经可知**（记录写在提交之后），所以账本这一次跟得上。
+    "0919c9eb",
     # 2026-12-30：最新一条是改 `backend/verification_loop.py` 的那个提交 ——
     # infra 终态只写这一轮没收住的点，而落定的 `retry_more` 真的还预算（见钉值旁
     # 那段记录）。它的提交号在写这段记录时**已经可知**（记录写在提交之后），所以账本
