@@ -126,7 +126,12 @@ def checkout(tmp_path: Path) -> Path:
 
 
 def _tasks_payload() -> Dict[str, Any]:
-    """一份模型会给出、而且能通过导入闸门的任务清单。"""
+    """一份模型会给出、而且能通过导入闸门的任务清单。
+
+    ``pytest`` 走的是 ``sys.executable``（真正带着 pytest 的那个解释器），
+    而不是 PATH 上裸的 ``pytest``：生成期的环境探针会真的把这条命令跑一遍，
+    跑的就是执行者的环境 —— 那里没有那个裸二进制。
+    """
     return {
         "requirement": "add a daily grouped bar chart to the reporting view",
         "tasks": [
@@ -138,14 +143,14 @@ def _tasks_payload() -> Dict[str, Any]:
                     "backend/chart.py",
                     "backend/tests/test_chart.py",
                 ],
-                "test_command": "pytest -q backend/tests/test_chart.py",
+                "test_command": f"{sys.executable} -m pytest -q backend/tests/test_chart.py",
             },
             {
                 "id": "T2",
                 "title": "wire the renderer into the view",
                 "description": "## 目标\nmount the renderer",
                 "files_to_modify": ["backend/reporting_view.py"],
-                "test_command": "pytest -q",
+                "test_command": f"{sys.executable} -m pytest -q",
                 "depends_on": ["T1"],
             },
         ],

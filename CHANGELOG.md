@@ -1285,6 +1285,55 @@ and this project adheres to
   instead of completion — the row is not left saying `completed`, no
   completion fact is written for it, and the attempt returns failure —
   so no row claims a delivery that no commit records.
+- **A task list whose test command cannot run in the executor's
+  environment is refused at generation time
+  (`backend/task_command_probe.py`, `backend/tasks_generator.py`).**
+  A task's completion verdict is the cross-verification of the
+  subagent's `TEST_RESULT` claim and the exit code of its
+  `test_command`, so that second signal only means something when the
+  command can run at all. A plan whose command needs a module the
+  executor's interpreter does not carry was structurally perfect and
+  environmentally impossible — and every gate at generation time asked
+  a *structural* question (is the shape right, is the workspace
+  declared, is the task runnable), so nobody asked the operational one
+  until the executor did, one retry at a time.
+  **The probe answers it before the executor does.** Each command runs
+  once, in the executor's own environment, in the task's own
+  `project_dir`. The verdict is about the ENVIRONMENT, not about the
+  work: at generation time the feature does not exist yet, so a plain
+  non-zero exit, a timeout and an artifact the plan has not written yet
+  are all normal, and none of them refuses the list. Only a signature
+  that names the environment refuses it — a module the interpreter
+  cannot find that this plan does not create itself, a binary the shell
+  cannot find, a file that cannot be executed — and the reasons travel
+  in the error payload the routes already hand out (`error_type`:
+  `task_probe_env_failure`).
+  **A signature is a runtime error line, not a phrase in the output.**
+  The failing test of an unimplemented feature quotes the
+  environment's own words — "Permission denied", "command not found" —
+  and a probe that read those words as an environment defect would
+  refuse the very plans it exists to let through. So the module error
+  has to be the line the interpreter wrote it on — its traceback line,
+  or the line it writes for a module `-m` could not find
+  (`/usr/bin/python3: No module named x`) — `command not found` has to
+  come on a shell's line, `Permission denied` has to come in the
+  operating system's shape, and a command that **succeeded** is never a
+  finding whatever it printed. A missing path is the environment's only
+  when it is an absolute path or a bare program name the shell was
+  asked to execute: a data file the plan has not produced, a script it
+  has not written, a relative path inside the repository (the
+  repository is the plan's) and a file the command only hands to
+  another program are the plan's own business. A wrapper does not
+  change that — `env`, `nohup`, `timeout` and `xargs` run a program,
+  so a program they could not run is the environment's.
+  **All three doors get it.** The probe sits at the end of the shared
+  pipeline, so the generated lane, the fast lane's import and the fast
+  lane's revise are all covered; a hook in one route would have left
+  the other two able to ship a plan whose commands cannot run.
+  The probe is on by default and can be turned off with
+  `PDT_TASK_GEN_PROBE=0`; `PDT_TASK_GEN_PROBE_TIMEOUT` (60s per
+  command) and `PDT_TASK_GEN_PROBE_BUDGET` (180s for the whole probe)
+  bound it, and a budget that runs out is a warning, never a refusal.
 - **A task that committed its own deliverable is no longer read as a task
   that produced nothing (`backend/agent.py`).**
   A sub-agent that commits its own deliverable leaves the working tree
