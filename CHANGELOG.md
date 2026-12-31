@@ -1095,6 +1095,32 @@ and this project adheres to
   nothing to answer.
 
 ### 判定语义变更
+- **A task that committed its own deliverable is no longer read as a task
+  that produced nothing (`backend/agent.py`).**
+  A sub-agent that commits its own deliverable leaves the working tree
+  clean, so the executor skips its own checkpoint commit — and with it the
+  `commit_sha` writeback that commit used to carry. The SHA is then read
+  back from the history by the one criterion the writeback and the
+  empty-diff gate share: the commit subject has to START with
+  `[task-<id>]`. A sub-agent does not always write that subject —
+  `implement the feature` is a perfectly good subject and it carries no
+  task tag — so the history held no commit the task could name, the row
+  kept an empty `commit_sha`, and the restart audit read a delivered task
+  as `completed_empty`: a task that produced nothing, dispatched again,
+  once per restart.
+  **The completion path now writes one checkpoint commit of its own.**
+  When the attempt did commit something and no `[task-<id>]` commit is in
+  the history, the executor writes ONE commit that carries the tag, is
+  tree-equal to HEAD (it RECORDS the work, it changes nothing), and names
+  the commit it stands for. The sub-agent's own commit is still not this
+  task's commit: its SHA is never written back as the task's `commit_sha`,
+  and the criterion itself — prefix, case-insensitive, subject only — is
+  unchanged.
+  **Nothing is written when the attempt committed nothing.** A task that
+  produced no work keeps an empty `commit_sha` and gets no invented
+  commit: a checkpoint commit that records nothing would put output
+  evidence on a row that has no deliverable.
+
 - **The infra terminal belongs to the round that wrote it, and a settled
   `retry_more` gives the point its budget back
   (`backend/verification_agent.py`, `backend/verification_loop.py`,

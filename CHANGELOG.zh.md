@@ -785,6 +785,25 @@
   计划详情页与只读端点照样看得到，库里没有决策行、没有消息、也没有答案可给。
 
 ### 判定语义变更
+- **自己提交了交付物的任务，不再被读成「什么都没产出」的任务
+  （`backend/agent.py`）。**
+  子代理自己提交交付物时，工作树是干净的，于是执行器跳过自己的 checkpoint
+  commit —— 连同那个 commit 原本携带的 `commit_sha` 回写一起跳过。那条 SHA
+  随后按 writeback 与空 diff 闸门共用的唯一判据从历史里读回：提交主题必须
+  以 `[task-<id>]` **开头**。子代理不一定写得出那个主题 ——
+  `implement the feature` 完全是个好主题，而它不带任何任务标签 —— 于是历史里
+  没有这个任务能点名的提交，这一行的 `commit_sha` 留空，重启审计把一个已经
+  交付的任务读成 `completed_empty`：什么都没产出，于是又派一次，每次重启一次。
+  **完成路径现在会自己写一条 checkpoint commit。** 当本次 attempt 确实提交过
+  东西、而历史里又没有 `[task-<id>]` 提交时，执行器写**一条**带标签的提交：
+  它的 tree 与 HEAD 相同（它只**记录**这份工作，本身不改动任何东西），并在
+  message 里点名它所代表的那条提交。子代理自己那条提交仍然不是这个任务的提交：
+  它的 SHA 绝不会被当作该任务的 `commit_sha` 回写；判据本身（前缀、大小写不敏感、
+  只认 subject）一个字没改。
+  **本次 attempt 什么都没提交时，什么都不写。** 没有产出的任务 `commit_sha`
+  仍然为空，也不会被造出一条提交：一条什么都不记录的 checkpoint commit，等于
+  给一行没有交付物的任务盖上「有产出」的章。
+
 - **infra 终态属于写下它的那一轮；而落定的 `retry_more` 真的把预算还回来
   （`backend/verification_agent.py`、`backend/verification_loop.py`、
   `backend/verification/infra_retry.py`）。**
