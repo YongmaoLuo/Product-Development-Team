@@ -649,3 +649,313 @@ def test_the_reap_takes_the_larger_of_the_two_cursors(
         "the persisted cursor is further along than the sidecar — the "
         f"larger one wins (after_seq={seen!r})"
     )
+
+
+# ---------------------------------------------------------------------------
+# 6. The round's report survives a live pump that took it
+# ---------------------------------------------------------------------------
+#
+# 2027-01-01.  The live pump ticks while the child is still running, and
+# a tick that lands between "the child wrote its report" and "the child
+# exited" takes the report with it: the pump that runs after the exit
+# reads nothing, because the cursor says the report is applied.
+#
+# The round then reads as "measured nothing" — and a post-repair round
+# that reads that way fails the whole plan.
+
+#: The report the round measured — recognisable at a glance.
+ROUND_REPORT: Dict[str, Any] = {
+    "overall_status": "FAILED",
+    "verification_points": [{"vp_id": "VP-001", "status": "FAILED"}],
+}
+
+
+def _report_fact(
+    plan_dir: Path, seq: int, report: Dict[str, Any], *, round_number: int = 1,
+) -> None:
+    """The round's report, as the child writes it."""
+    _emit(
+        plan_dir, seq, worker.FACT_ROUND_REPORT,
+        plan_id=PLAN_ID,
+        round=round_number,
+        report={"report": report},
+    )
+
+
+class _RacingProcess:
+    """A child that is alive for the first poll and gone by the second.
+
+    The live pump's tick falls between those two polls — the window the
+    race lives in: the report is on disk, the child is still running,
+    and the pump takes the report.
+    """
+
+    def __init__(self) -> None:
+        self._polls = 0
+
+    def poll(self) -> Optional[int]:
+        self._polls += 1
+        return None if self._polls == 1 else 0
+
+
+def _stub_the_round(monkeypatch: Any, handle: Any) -> None:
+    """Make the round's child and its bookkeeping harmless.
+
+    The **pumps are not stubbed**: the race is a property of the pump,
+    so the pump has to be the real one.  Only the interval changes — a
+    zero interval puts the tick on every poll, where the production
+    interval of five seconds makes it a matter of luck.
+    """
+    monkeypatch.setattr(
+        routes_verification, "spawn_verification_worker",
+        lambda *a, **k: handle,
+    )
+    real_wait = routes_verification.wait_verification_worker
+
+    def _wait(handle_: Any, *, budget_seconds: Any = None, **kwargs: Any) -> Any:
+        return real_wait(
+            handle_, budget_seconds=budget_seconds, pump_interval_seconds=0.0,
+        )
+
+    monkeypatch.setattr(routes_verification, "wait_verification_worker", _wait)
+    monkeypatch.setattr(
+        routes_verification, "_release_worker_sandbox", lambda handle: None,
+    )
+    import executor_runtime  # noqa: PLC0415 — local import on purpose
+    monkeypatch.setattr(executor_runtime, "wait_and_record", lambda handle: None)
+
+
+def _stub_the_round_without_the_live_pump(monkeypatch: Any, handle: Any) -> None:
+    """The round's child, without the live pump.
+
+    This is the parent that **lost the handle** — a restart — whose
+    round's facts the cursor has already passed.  The live pump never
+    ran, so there is no copy of the report on the handle, and the fact
+    file is the only witness the round has left.
+    """
+    monkeypatch.setattr(
+        routes_verification, "spawn_verification_worker",
+        lambda *a, **k: handle,
+    )
+    monkeypatch.setattr(
+        routes_verification, "wait_verification_worker",
+        lambda handle, budget_seconds=None: 0,
+    )
+    monkeypatch.setattr(
+        routes_verification, "_release_worker_sandbox", lambda handle: None,
+    )
+    import executor_runtime  # noqa: PLC0415 — local import on purpose
+    monkeypatch.setattr(executor_runtime, "wait_and_record", lambda handle: None)
+
+
+def test_the_round_report_survives_a_live_pump_that_took_it(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """The report the live pump took must still reach the parent.
+
+    This goes through the production entry point
+    (``routes.verification.run_verification_round_in_child``): a case
+    that called the pump directly would be green whether or not the
+    round was wired to it.
+    """
+    plan_dir = _plan_dir(tmp_path)
+    db_path = _state(tmp_path)
+    _open_state(monkeypatch, db_path)
+
+    # The child wrote its report and is still running.
+    _report_fact(plan_dir, 1, ROUND_REPORT)
+
+    handle = _FakeHandle(plan_dir)
+    handle.process = _RacingProcess()
+    _stub_the_round(monkeypatch, handle)
+
+    # What the pump after the exit found.
+    payloads: List[Any] = []
+    real_pump = routes_verification.pump_verification_facts
+
+    def _spy(plan_id: str, directory: Any, *, after_seq: int = 0):
+        applied, last_seq, payload = real_pump(
+            plan_id, directory, after_seq=after_seq,
+        )
+        payloads.append(payload)
+        return applied, last_seq, payload
+
+    monkeypatch.setattr(routes_verification, "pump_verification_facts", _spy)
+
+    outcome = routes_verification.run_verification_round_in_child(
+        PLAN_ID, plan_dir, plan_dir.parent,
+        round_number=1, token="tok", epoch=1,
+    )
+
+    assert outcome.get("status") == "round_finished", f"got {outcome!r}"
+    assert getattr(handle, "fact_seq_applied", 0) == 1, (
+        "the live pump must have applied the report fact — it is the "
+        "pump that took it (cursor="
+        f"{getattr(handle, 'fact_seq_applied', 0)!r})"
+    )
+    assert payloads == [None], (
+        "the race must actually happen — the pump after the exit has to "
+        f"find nothing, or this case proves nothing (got {payloads!r})"
+    )
+    assert outcome.get("report") == ROUND_REPORT, (
+        "the round measured something — the report has to reach the "
+        "parent whatever the pump did with it (got "
+        f"{outcome.get('report')!r})"
+    )
+
+
+def test_the_live_pump_keeps_the_round_report_on_the_handle(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """The live pump must not swallow the round's report.
+
+    The report is a fact like any other, and the live pump applies
+    facts — so the pump that runs after the exit finds nothing, and the
+    round reads as "measured nothing".  The pump keeps its copy of the
+    report on the handle, where the round can still reach it.
+    """
+    plan_dir = _plan_dir(tmp_path)
+    db_path = _state(tmp_path)
+    _open_state(monkeypatch, db_path)
+
+    _report_fact(plan_dir, 1, ROUND_REPORT)
+    handle = _FakeHandle(plan_dir)
+
+    applied, last_seq = routes_verification._live_pump_facts(handle)
+
+    assert applied == 1, (
+        f"the live pump must apply the report fact — got {applied}"
+    )
+    assert last_seq == 1
+    assert getattr(handle, "round_report", None) == ROUND_REPORT, (
+        "the live pump must keep the report it consumed — the pump after "
+        "the exit will not find it again"
+    )
+
+
+def test_the_round_falls_back_to_the_handle_when_the_file_offers_nothing(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """The handle's copy of the report is the parent's own word.
+
+    The fact file is the **last** resort; this case says the handle's
+    copy answers when the file has nothing left to offer — a plan
+    directory that was trimmed, a fact file that was rotated away.
+    """
+    plan_dir = _plan_dir(tmp_path)
+    db_path = _state(tmp_path)
+    _open_state(monkeypatch, db_path)
+
+    _report_fact(plan_dir, 1, ROUND_REPORT)
+
+    handle = _FakeHandle(plan_dir)
+    handle.process = _RacingProcess()
+    _stub_the_round(monkeypatch, handle)
+
+    monkeypatch.setattr(
+        routes_verification, "_last_round_report_fact",
+        lambda plan_dir, **kwargs: None,
+    )
+
+    outcome = routes_verification.run_verification_round_in_child(
+        PLAN_ID, plan_dir, plan_dir.parent,
+        round_number=1, token="tok", epoch=1,
+    )
+
+    assert outcome.get("status") == "round_finished", f"got {outcome!r}"
+    assert outcome.get("report") == ROUND_REPORT, (
+        "the handle carried the report — the round has to answer with it "
+        f"(got {outcome.get('report')!r})"
+    )
+
+
+def test_the_round_reads_the_report_off_the_fact_file_when_the_handle_is_gone(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """A parent that lost the handle still gets the report.
+
+    The cursor says what has been **applied**, not what has been
+    **written** — and a restart that lost the handle has no copy of the
+    report to fall back on.  The fact file still has it.
+    """
+    plan_dir = _plan_dir(tmp_path)
+    db_path = _state(tmp_path)
+    _open_state(monkeypatch, db_path)
+
+    _report_fact(plan_dir, 1, ROUND_REPORT)
+
+    # The round's facts start at 1 and the cursor has passed them: the
+    # pump finds nothing, and the handle carries no report.
+    handle = _FakeHandle(plan_dir, fact_seq_start=1)
+    _stub_the_round_without_the_live_pump(monkeypatch, handle)
+
+    outcome = routes_verification.run_verification_round_in_child(
+        PLAN_ID, plan_dir, plan_dir.parent,
+        round_number=1, token="tok", epoch=1,
+    )
+
+    assert outcome.get("status") == "round_finished", f"got {outcome!r}"
+    assert outcome.get("report") == ROUND_REPORT, (
+        "the report is still on disk — the cursor says what was applied, "
+        f"not what was written (got {outcome.get('report')!r})"
+    )
+
+
+def test_the_last_resort_answers_with_this_rounds_report(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """The fact file accumulates over the whole plan.
+
+    An earlier round's report is not this round's answer — the round
+    number is what tells them apart, and the last resort has to answer
+    with the round that asked.
+    """
+    plan_dir = _plan_dir(tmp_path)
+    db_path = _state(tmp_path)
+    _open_state(monkeypatch, db_path)
+
+    _report_fact(plan_dir, 1, {"overall_status": "PASSED"}, round_number=1)
+    _report_fact(plan_dir, 2, {"overall_status": "FAILED"}, round_number=2)
+
+    # The cursor has passed both reports, so the pump finds nothing.
+    handle = _FakeHandle(plan_dir, fact_seq_start=2)
+    _stub_the_round_without_the_live_pump(monkeypatch, handle)
+
+    outcome = routes_verification.run_verification_round_in_child(
+        PLAN_ID, plan_dir, plan_dir.parent,
+        round_number=1, token="tok", epoch=1,
+    )
+
+    assert outcome.get("report") == {"overall_status": "PASSED"}, (
+        "the round must answer with ITS OWN report — an earlier round's "
+        f"report is not this round's answer (got {outcome.get('report')!r})"
+    )
+
+
+def test_a_round_that_measured_nothing_still_reports_nothing(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """The guard the fix must not weaken.
+
+    A round that really wrote no report measured nothing, and the parent
+    has to say so: the post-repair callback answers that with a crash
+    verdict, and a round that measured nothing deserves it.
+    """
+    plan_dir = _plan_dir(tmp_path)
+    db_path = _state(tmp_path)
+    _open_state(monkeypatch, db_path)
+
+    handle = _FakeHandle(plan_dir)
+    handle.process = _RacingProcess()
+    _stub_the_round(monkeypatch, handle)
+
+    outcome = routes_verification.run_verification_round_in_child(
+        PLAN_ID, plan_dir, plan_dir.parent,
+        round_number=1, token="tok", epoch=1,
+    )
+
+    assert outcome.get("status") == "round_finished", f"got {outcome!r}"
+    assert outcome.get("report") is None, (
+        "a round that wrote no report measured nothing — the fix must not "
+        f"invent one (got {outcome.get('report')!r})"
+    )

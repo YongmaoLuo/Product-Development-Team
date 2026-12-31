@@ -8739,6 +8739,68 @@ FACT_PUMP_CURSOR_FILENAME = "verification_fact_pump_cursor.json"
 LIVE_PUMP_INTERVAL_SECONDS = 5.0
 
 
+def _round_report_from_payload(payload: Any) -> Optional[Dict[str, Any]]:
+    """The round's report out of a fact's ``report`` field.
+
+    The fact carries the report **wrapped**: ``{"report": <the report>}``,
+    and the engine runner's fact carries a ``judgment`` beside it.  The
+    report is what is inside — this is where the wrapper comes off, so
+    that every reader of a round's report reads the same thing.
+    """
+    if not isinstance(payload, dict):
+        return None
+    return payload.get("report")
+
+
+def _last_round_report_fact(
+    plan_dir: Any, *, round_number: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """The round's own report, read back off the fact file.
+
+    The **last** resort.  The handle carried the report, and the fact
+    file still has it: a round that measured something has written its
+    report down, and a plan whose cursor has moved past that fact can
+    still read it.  The cursor says what has been **applied**, not what
+    has been **written**.
+
+    Only **this round's** report counts.  The fact file accumulates over
+    the whole plan, so an earlier round's report is not this round's
+    answer — the round number is what tells them apart, and the last
+    one of them is the round's own latest word.
+
+    ``None`` when this round wrote no report — a round that really
+    measured nothing must still be caught by the guard.
+    """
+    import executor_facts
+    import verification_worker as _worker
+
+    try:
+        rows = executor_facts.read_facts(plan_dir)
+    except Exception:  # noqa: BLE001 — a fact file that cannot be read says nothing
+        _server.logger.exception(
+            "[verification] the fact file could not be read for the "
+            "round's report plan_dir=%s", plan_dir,
+        )
+        return None
+
+    found: Optional[Dict[str, Any]] = None
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("kind") or "") != _worker.FACT_ROUND_REPORT:
+            continue
+        if round_number is not None:
+            try:
+                if int(row.get("round")) != int(round_number):
+                    continue
+            except (TypeError, ValueError):
+                continue
+        candidate = _round_report_from_payload(row.get("report"))
+        if candidate is not None:
+            found = candidate
+    return found
+
+
 def _live_pump_facts(handle: Any) -> Tuple[int, int]:
     """Apply the facts the worker has written so far — without waiting for it.
 
@@ -8773,6 +8835,22 @@ def _live_pump_facts(handle: Any) -> Tuple[int, int]:
     try:
         handle.fact_seq_applied = last_seq
         handle.fact_offset_applied = new_offset
+        # 2027-01-01: the live pump must not **swallow** the round's
+        # report.
+        #
+        # The report is a fact like any other, and the live pump applies
+        # facts — so a tick that lands between "the child wrote its
+        # report" and "the child exited" consumes the report and then
+        # forgets it.  The pump that runs after the exit reads nothing
+        # (the cursor says the report is applied), and the round reads
+        # as "measured nothing" — a round that measured everything and
+        # lost its paper on the way out.
+        #
+        # So the report is kept on the handle, and the pump that runs
+        # after the exit falls back to it.  A tick that carried no
+        # report does not erase the one that did.
+        if _report is not None:
+            handle.round_report = _round_report_from_payload(_report)
     except Exception:  # noqa: BLE001 — a handle that cannot carry it is not fatal
         pass
     return applied, last_seq
@@ -9583,7 +9661,18 @@ def run_verification_round_in_child(
             plan_dir, plan_id, "facts_pumped",
             applied=applied, last_seq=last_seq,
         )
-        report = payload.get("report") if isinstance(payload, dict) else None
+        report = _round_report_from_payload(payload)
+        if report is None:
+            # 2027-01-01: the live pump may have consumed the round's
+            # report already — the tick that landed between the child's
+            # write and its exit.  The handle kept it.
+            report = getattr(handle, "round_report", None)
+        if report is None:
+            # The last resort: the report is still on disk, whatever the
+            # cursor says.
+            report = _last_round_report_fact(
+                plan_dir, round_number=round_number,
+            )
 
         status = "round_finished"
         quota_exhaustion: Optional[Dict[str, Any]] = None
