@@ -2918,13 +2918,20 @@ def _shell_decl(**overrides) -> ServiceDeclaration:
     plane), the program last.  The running process only carries the
     program — so the *whole line* can never match it, which is exactly
     why the leftover used to look like a stranger.
+
+    The line **spells its port** (``--port 3000``).  That is deliberate:
+    a command that does not spell its port cannot be relocated at all
+    (2026-12-30 — the rewrite is literal, so a copy of such a command
+    binds the declared port again), and the tests that use this helper
+    are about **who may be signalled**, not about the relocation's own
+    rules.  A declaration whose command cannot move has its own test.
     """
     base = dict(
         name="api",
         port=3000,
         start_cmd=(
             "source venv/bin/activate && export PDT_PLANS_DIR=/old/plans "
-            "&& exec python -m api.server"
+            "&& exec python -m api.server --port 3000"
         ),
         cwd=".",
     )
@@ -2949,7 +2956,7 @@ def _ledger_with_holder(
     owner_token: str = "",
     start_cmd: str = (
         "source venv/bin/activate && export PDT_PLANS_DIR=/old/plans "
-        "&& exec python -m api.server"
+        "&& exec python -m api.server --port 3000"
     ),
 ) -> None:
     """Write the ledger an earlier round of this plan would have left.
@@ -7963,3 +7970,483 @@ def test_workspace_leftover_reclaim_stops_with_that_anchor(
             except Exception:  # noqa: BLE001 - cleanup only
                 pass
         _force_cleanup(holder.pid)
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-30 — the relocation that could not work, and the holder that was
+# this round's own instance all along
+# ---------------------------------------------------------------------------
+#
+# The incident (plan ``20261214-Perpetual-Selection``, 2026-12-30 22:23):
+#
+#   * the declaration said ``npm run dev`` and the port lived in the npm
+#     script, so the command carried **no port literal** -- and a
+#     relocation rewrites the command **literally**.  Every attempt
+#     therefore started a copy that could only bind the declared port
+#     again: three processes, three EADDRINUSE, and an error that said
+#     nothing about the real cause;
+#   * the holder of the declared port was the ``next-server`` **this
+#     round had just started** -- Next renames the process, so the
+#     command-line match could not see it, and the round treated its own
+#     copy as a stranger and relocated around it.
+#
+# The two tests below are the two halves of that.  Each has a negative
+# control beside it: the shape that must keep working.
+
+
+def _port_less_decl(**overrides) -> ServiceDeclaration:
+    """The declaration production wrote: the port lives in the npm script.
+
+    ``npm run dev`` runs ``next dev -p 3000``, so the *declared* command
+    carries no port literal -- and a literal rewrite cannot move it.
+    """
+    base = dict(
+        name="web", port=3000, start_cmd="npm run dev", cwd=".",
+        health_url="http://127.0.0.1:3000/stock-selection",
+    )
+    base.update(overrides)
+    return ServiceDeclaration(**base)
+
+
+def test_a_declaration_without_a_port_literal_is_never_started_elsewhere(
+    project, monkeypatch,
+):
+    """A relocation that cannot change the command does not spawn anything.
+
+    The 2026-12-30 incident: three relocations, three copies that could
+    only bind the declared port again, three EADDRINUSE.  The question
+    "does moving the port change the command?" is asked **before** the
+    spawn, and the answer "no" ends the relocation there.
+    """
+    started = []
+
+    def _start(decl, project_dir, timeout_seconds=None):
+        started.append((decl.name, decl.port))
+        return sm.ServiceRuntime(
+            name=decl.name, port=decl.port, pid=1, origin="spawned",
+            ready=True, start_cmd=decl.start_cmd,
+        )
+
+    monkeypatch.setattr(sm, "start_service", _start)
+    monkeypatch.setattr(
+        sm, "probe_port",
+        lambda p: _probe(p, ["/usr/bin/postgres"], start_epoch=1e12),
+    )
+    monkeypatch.setattr(sm, "allocate_free_port", lambda: 38921)
+
+    result = sm.ensure_services(project, {"web": _port_less_decl()})
+
+    assert started == [], (
+        f"nothing may be started: the command cannot be moved, so every "
+        f"copy would bind the declared port again; started {started!r}"
+    )
+    runtime = result.runtimes["web"]
+    assert runtime.ready is False
+    assert runtime.origin == "failed"
+    assert runtime.unusable is True, (
+        "the runtime names the declared port, which is somebody else's; it "
+        "must say so in a field"
+    )
+    assert runtime.candidate_ports == [], (
+        f"no port was ever tried, so none may be listed; "
+        f"{runtime.candidate_ports!r}"
+    )
+    assert "no port literal" in runtime.detail, runtime.detail
+    assert "npx next dev -p 3000" in runtime.detail, (
+        f"the detail must say what to change; got {runtime.detail!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    "start_cmd, expected",
+    [
+        ("npx next dev -p 3000", "npx next dev -p 38921"),
+        ("next dev --port 3000", "next dev --port 38921"),
+    ],
+)
+def test_a_declaration_with_a_port_literal_is_still_relocated(
+    project, monkeypatch, start_cmd, expected,
+):
+    """The negative control for the fast-fail.
+
+    A command that **spells** its port is moved by the rewrite, so the
+    relocation goes ahead exactly as it always did -- the fast-fail must
+    not turn into "no service is ever relocated".
+    """
+    captured = {}
+
+    def _start(decl, project_dir, timeout_seconds=None):
+        captured["start_cmd"] = decl.start_cmd
+        captured["port"] = decl.port
+        return sm.ServiceRuntime(
+            name=decl.name, port=decl.port, pid=1, origin="spawned",
+            ready=True, start_cmd=decl.start_cmd,
+        )
+
+    monkeypatch.setattr(sm, "start_service", _start)
+    monkeypatch.setattr(
+        sm, "probe_port",
+        lambda p: _probe(p, ["/usr/bin/postgres"], start_epoch=1e12),
+    )
+    monkeypatch.setattr(sm, "allocate_free_port", lambda: 38921)
+
+    decl = _decl(name="web", start_cmd=start_cmd)
+    result = sm.ensure_services(project, {"web": decl})
+
+    assert captured.get("start_cmd") == expected, (
+        f"the command must be rewritten onto the free port; got "
+        f"{captured!r}"
+    )
+    assert captured.get("port") == 38921
+    runtime = result.runtimes["web"]
+    assert runtime.ready is True
+    assert runtime.port == 38921
+    assert runtime.declared_port == 3000
+    assert runtime.unusable is False
+
+
+def _own_round_world(tmp_path: Path, *, owner_token: str = "round-token"):
+    """The world of 2026-12-30: a plan whose ledger names our own instance.
+
+    The ledger entry is the one the round wrote when it started the
+    service: the pid it spawned (48591), the group that pid leads, and
+    the round's own owner token.
+    """
+    project = tmp_path / "project"
+    project.mkdir()
+    plan_dir = tmp_path / "plans" / "20261214-Perpetual-Selection"
+    plan_dir.mkdir(parents=True)
+    sm.register_service_owner(plan_dir, owner_token, current=True)
+    runtime = sm.ServiceRuntime(
+        name="web", port=3000, pid=48591, pgid=48591, start_epoch=1.0,
+        start_cmd="npm run dev", cwd=".", origin="spawned", ready=False,
+        owner_token=owner_token,
+    )
+    _write_ledger(
+        plan_dir, [runtime.to_dict()], project_dir=project,
+    )
+    return project, plan_dir
+
+
+def _next_server_probe(port: int = 3000, holder_pid: int = 48593):
+    """The probe of 2026-12-30: ``next-server`` holds the declared port.
+
+    Next rewrites the process title, so the command line names neither
+    ``npm`` nor ``next dev`` -- the declaration cannot be matched against
+    it.
+    """
+    return PortProbe(
+        port=port, listening=True, pids=[holder_pid],
+        cmdlines=["next-server (v15.5.20)"],
+        process_start_epoch=1.0,
+    )
+
+
+def test_this_rounds_own_renamed_instance_is_replaced_not_relocated(
+    tmp_path, monkeypatch,
+):
+    """The holder of the declared port is **ours**: the group says so.
+
+    The ledger names the pid the round spawned (48591) and the group it
+    leads; the holder on the port is a member of that group -- it is the
+    ``next-server`` the round's own ``npm run dev`` started.  A member of
+    that group is a descendant of ours whatever it calls itself, so the
+    holder is ours, and it is ours to stop when it is not serving.
+
+    The declared port comes back to this round instead of being given
+    away, and the round does **not** relocate.
+    """
+    project, plan_dir = _own_round_world(tmp_path)
+    stopped, started, relocated = [], [], []
+
+    def _stop(runtime, decl=None, **kwargs):
+        stopped.append((runtime.pid, runtime.pgid))
+        return {
+            "name": runtime.name, "port": runtime.port, "killed": [],
+            "signalled": ["stub"], "port_free": True, "detail": "stub",
+        }
+
+    def _start(decl, project_dir, timeout_seconds=None):
+        started.append(decl.port)
+        return sm.ServiceRuntime(
+            name=decl.name, port=decl.port, pid=5151, pgid=5151,
+            start_cmd=decl.start_cmd, cwd=decl.cwd,
+            origin="spawned", ready=True, detail="stub",
+        )
+
+    def _relocate(*args, **kwargs):
+        relocated.append(args)
+        raise AssertionError("our own instance must never be relocated around")
+
+    monkeypatch.setattr(sm, "stop_service", _stop)
+    monkeypatch.setattr(sm, "start_service", _start)
+    monkeypatch.setattr(sm, "_relocate_service", _relocate)
+    monkeypatch.setattr(sm, "probe_port", lambda p: _next_server_probe())
+    # The group the round led: the holder is a member of it.
+    monkeypatch.setattr(sm, "_process_group_of", lambda pid: 48591)
+    monkeypatch.setattr(sm, "_process_start_epoch", lambda pid: 1.0)
+    # It is listening, but it is not serving: the health URL answered 500.
+    monkeypatch.setattr(sm, "_service_is_answering", lambda decl: False)
+
+    result = sm.ensure_services(
+        project, {"web": _port_less_decl()}, plan_dir=plan_dir,
+        plan_id=plan_dir.name,
+    )
+
+    assert relocated == [], "the round must not relocate around its own copy"
+    assert stopped == [(48591, 48591)], (
+        f"the instance the round started is the one to stop; stopped "
+        f"{stopped!r}"
+    )
+    assert started == [3000], (
+        f"this round's copy must take the DECLARED port; started {started!r}"
+    )
+    runtime = result.runtimes["web"]
+    assert runtime.port == 3000
+    assert runtime.declared_port == 3000
+    assert runtime.ready is True
+    assert runtime.reclaimed is True
+    assert "this round's own instance" in runtime.reclaim_reason
+
+
+def test_a_holder_outside_our_group_is_still_never_killed(
+    tmp_path, monkeypatch,
+):
+    """The negative control for the recognition.
+
+    The ledger names our own instance, but the process on the port is in
+    **another** group: it is a stranger that happens to sit on the port
+    we declared.  It is neither signalled nor adopted, and the round
+    gets out of its way -- exactly as it did before.
+    """
+    project, plan_dir = _own_round_world(tmp_path)
+    stopped, started = [], []
+
+    def _stop(runtime, decl=None, **kwargs):
+        stopped.append(runtime.pid)
+        return {"port_free": True}
+
+    def _start(decl, project_dir, timeout_seconds=None):
+        started.append(decl.port)
+        return sm.ServiceRuntime(
+            name=decl.name, port=decl.port, pid=5151, pgid=5151,
+            start_cmd=decl.start_cmd, cwd=decl.cwd,
+            origin="spawned", ready=True, detail="stub",
+        )
+
+    monkeypatch.setattr(sm, "stop_service", _stop)
+    monkeypatch.setattr(sm, "start_service", _start)
+    monkeypatch.setattr(
+        sm, "probe_port",
+        lambda p: _probe(p, ["/usr/bin/postgres"], start_epoch=1e12),
+    )
+    # The holder is in a group of its own -- not the one the round led.
+    monkeypatch.setattr(sm, "_process_group_of", lambda pid: 99999)
+    monkeypatch.setattr(sm, "_process_start_epoch", lambda pid: 1.0)
+    monkeypatch.setattr(sm, "_service_is_answering", lambda decl: False)
+    monkeypatch.setattr(sm, "allocate_free_port", lambda: 38921)
+
+    result = sm.ensure_services(
+        project, {"web": _decl(name="web", start_cmd="npx next dev -p 3000")},
+        plan_dir=plan_dir, plan_id=plan_dir.name,
+    )
+
+    assert stopped == [], "a stranger must never be signalled"
+    assert started == [38921], (
+        f"the round gets out of the way instead; started {started!r}"
+    )
+    runtime = result.runtimes["web"]
+    assert runtime.port == 38921
+    assert runtime.declared_port == 3000
+
+
+def test_another_rounds_instance_is_still_never_killed(
+    tmp_path, monkeypatch,
+):
+    """The negative control for the ownership half of the recognition.
+
+    The holder is in the group our ledger recorded, but the round that
+    recorded it is **not** the round that is starting services right now.
+    That instance is in use, and this round does not take it.
+    """
+    project, plan_dir = _own_round_world(tmp_path, owner_token="other-round")
+    sm.register_service_owner(plan_dir, "this-round", current=True)
+    stopped, started = [], []
+
+    def _stop(runtime, decl=None, **kwargs):
+        stopped.append(runtime.pid)
+        return {"port_free": True}
+
+    def _start(decl, project_dir, timeout_seconds=None):
+        started.append(decl.port)
+        return sm.ServiceRuntime(
+            name=decl.name, port=decl.port, pid=5151, pgid=5151,
+            start_cmd=decl.start_cmd, cwd=decl.cwd,
+            origin="spawned", ready=True, detail="stub",
+        )
+
+    monkeypatch.setattr(sm, "stop_service", _stop)
+    monkeypatch.setattr(sm, "start_service", _start)
+    monkeypatch.setattr(sm, "probe_port", lambda p: _next_server_probe())
+    monkeypatch.setattr(sm, "_process_group_of", lambda pid: 48591)
+    monkeypatch.setattr(sm, "_process_start_epoch", lambda pid: 1.0)
+    monkeypatch.setattr(sm, "_service_is_answering", lambda decl: False)
+    monkeypatch.setattr(sm, "allocate_free_port", lambda: 38921)
+
+    result = sm.ensure_services(
+        project, {"web": _decl(name="web", start_cmd="npx next dev -p 3000")},
+        plan_dir=plan_dir, plan_id=plan_dir.name,
+    )
+
+    assert stopped == [], "another round's instance is not ours to stop"
+    assert started == [38921], (
+        f"the round gets out of the way instead; started {started!r}"
+    )
+    runtime = result.runtimes["web"]
+    assert runtime.port == 38921
+
+
+def test_an_own_instance_that_is_serving_is_not_replaced(
+    tmp_path, monkeypatch,
+):
+    """The other side of the gate: an instance of ours that **serves**.
+
+    The ledger names it, the group says it is ours, and the health URL
+    answers 200 — so the round has the service it asked for.  A serving
+    instance is in use, and it is not replaced: the rule that protects a
+    live round's service from being taken away still stands.
+    """
+    project, plan_dir = _own_round_world(tmp_path)
+    stopped, started = [], []
+
+    def _stop(runtime, decl=None, **kwargs):
+        stopped.append((runtime.pid, runtime.pgid))
+        return {"port_free": True}
+
+    def _start(decl, project_dir, timeout_seconds=None):
+        started.append(decl.port)
+        return sm.ServiceRuntime(
+            name=decl.name, port=decl.port, pid=5151, pgid=5151,
+            start_cmd=decl.start_cmd, cwd=decl.cwd,
+            origin="spawned", ready=True, detail="stub",
+        )
+
+    monkeypatch.setattr(sm, "stop_service", _stop)
+    monkeypatch.setattr(sm, "start_service", _start)
+    monkeypatch.setattr(sm, "probe_port", lambda p: _next_server_probe())
+    monkeypatch.setattr(sm, "_process_group_of", lambda pid: 48591)
+    monkeypatch.setattr(sm, "_process_start_epoch", lambda pid: 1.0)
+    # The health URL answers 200: the instance is serving.
+    monkeypatch.setattr(sm, "_service_is_answering", lambda decl: True)
+    monkeypatch.setattr(sm, "allocate_free_port", lambda: 38921)
+
+    decl = _decl(
+        name="web", start_cmd="npx next dev -p 3000",
+        health_url="http://127.0.0.1:3000/stock-selection",
+    )
+    result = sm.ensure_services(
+        project, {"web": decl}, plan_dir=plan_dir, plan_id=plan_dir.name,
+    )
+
+    assert stopped == [], "a serving instance of ours is in use"
+    assert started == [38921], (
+        f"the round gets out of the way instead; started {started!r}"
+    )
+    assert result.runtimes["web"].port == 38921
+
+
+def test_an_own_renamed_instance_without_a_health_url_is_replaced(
+    tmp_path, monkeypatch,
+):
+    """The same shape, on a declaration that has no health URL.
+
+    Without one the module has no HTTP question to ask, so the gate
+    falls back to the question the identity gate answered: does the
+    holder run our program?  A ``next-server`` does not — Next rewrote
+    the title — so this is our instance and it is not the service we
+    asked for, and it is replaced.
+    """
+    project, plan_dir = _own_round_world(tmp_path)
+    stopped, started = [], []
+
+    def _stop(runtime, decl=None, **kwargs):
+        stopped.append((runtime.pid, runtime.pgid))
+        return {"port_free": True}
+
+    def _start(decl, project_dir, timeout_seconds=None):
+        started.append(decl.port)
+        return sm.ServiceRuntime(
+            name=decl.name, port=decl.port, pid=5151, pgid=5151,
+            start_cmd=decl.start_cmd, cwd=decl.cwd,
+            origin="spawned", ready=True, detail="stub",
+        )
+
+    monkeypatch.setattr(sm, "stop_service", _stop)
+    monkeypatch.setattr(sm, "start_service", _start)
+    monkeypatch.setattr(sm, "probe_port", lambda p: _next_server_probe())
+    monkeypatch.setattr(sm, "_process_group_of", lambda pid: 48591)
+    monkeypatch.setattr(sm, "_process_start_epoch", lambda pid: 1.0)
+    monkeypatch.setattr(sm, "allocate_free_port", lambda: 38921)
+
+    decl = _decl(name="web", start_cmd="npm run dev")
+    result = sm.ensure_services(
+        project, {"web": decl}, plan_dir=plan_dir, plan_id=plan_dir.name,
+    )
+
+    assert stopped == [(48591, 48591)], (
+        f"our own instance, not serving, is the one to stop; stopped "
+        f"{stopped!r}"
+    )
+    assert started == [3000], (
+        f"this round's copy must take the DECLARED port; started {started!r}"
+    )
+    assert result.runtimes["web"].port == 3000
+
+
+def test_a_recycled_pid_is_not_taken_for_our_own_instance(
+    tmp_path, monkeypatch,
+):
+    """The anchor still guards the recognition.
+
+    The ledger names a pid and a group, and the holder is in that group
+    — but the process behind the recorded pid started at a **different**
+    time than the round recorded, so the number was recycled and the
+    group it leads is somebody else's.  Nothing is signalled: a stranger
+    is worse than an orphan.
+    """
+    project, plan_dir = _own_round_world(tmp_path)
+    stopped, started = [], []
+
+    def _stop(runtime, decl=None, **kwargs):
+        stopped.append(runtime.pid)
+        return {"port_free": True}
+
+    def _start(decl, project_dir, timeout_seconds=None):
+        started.append(decl.port)
+        return sm.ServiceRuntime(
+            name=decl.name, port=decl.port, pid=5151, pgid=5151,
+            start_cmd=decl.start_cmd, cwd=decl.cwd,
+            origin="spawned", ready=True, detail="stub",
+        )
+
+    monkeypatch.setattr(sm, "stop_service", _stop)
+    monkeypatch.setattr(sm, "start_service", _start)
+    monkeypatch.setattr(sm, "probe_port", lambda p: _next_server_probe())
+    monkeypatch.setattr(sm, "_process_group_of", lambda pid: 48591)
+    # The recorded pid started at 1.0; this one started an hour later.
+    monkeypatch.setattr(
+        sm, "_process_start_epoch", lambda pid: 3600.0 if pid == 48591 else 1.0,
+    )
+    monkeypatch.setattr(sm, "_service_is_answering", lambda decl: False)
+    monkeypatch.setattr(sm, "allocate_free_port", lambda: 38921)
+
+    result = sm.ensure_services(
+        project, {"web": _decl(name="web", start_cmd="npx next dev -p 3000")},
+        plan_dir=plan_dir, plan_id=plan_dir.name,
+    )
+
+    assert stopped == [], "a recycled pid is not ours to signal"
+    assert started == [38921], (
+        f"the round gets out of the way instead; started {started!r}"
+    )
+    assert result.runtimes["web"].port == 38921
