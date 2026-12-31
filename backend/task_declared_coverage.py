@@ -38,7 +38,12 @@ can stand behind:
   of ``python -c``;
 * the directory a command moves into (``cd X``) is where the command RUNS,
   not a path the task produces — so it is not a candidate, and the paths
-  that follow it resolve against it;
+  that follow it resolve against the directory it named;
+* a ``cd`` this rule cannot place (an absolute path, a home reference,
+  ``cd -``, a ``..`` above the project root) does NOT void the command:
+  the paths before it keep their verdict, and the paths after it are not
+  judged at all — this rule cannot say what a relative path names from
+  a directory it does not know;
 * a path the runtime owns (``plans/``, ``tmp/``, a virtualenv, a cache
   directory) is never a deliverable — the same exclusion the
   undeclared-write gate applies;
@@ -61,7 +66,7 @@ import glob as _glob
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Callable, List, Optional, Sequence
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import file_claims
 from task import is_no_file_changes, is_unknown_modifications
@@ -158,10 +163,6 @@ _READ_ONLY_BASENAMES = frozenset({
     "cargo.toml", "tsconfig.json", "makefile", "dockerfile", ".gitignore",
 })
 
-#: ``cd X`` at the head of a command — the directory its relative
-#: arguments resolve against.
-_CD_PREFIX_RE = re.compile(r"^\s*cd\s+(?P<dir>[^\s;&|]+)")
-
 #: Flags whose argument is a program, not a path.
 _PROGRAM_FLAGS = ("-c", "--command")
 
@@ -169,6 +170,16 @@ _PROGRAM_FLAGS = ("-c", "--command")
 #: It is not a path and never a candidate — it only marks where one
 #: segment of a command ends and the next begins.
 _SEPARATOR = "\x00separator"
+
+#: The tokens that stand for a parenthesis.  A subshell is a SCOPE: the
+#: directory it moves into is its own, and the shell is where it was
+#: when the parenthesis closes.
+_OPEN = "\x00open"
+_CLOSE = "\x00close"
+
+#: An assignment in front of a command (``FOO=1 cd backend``).  The shell
+#: runs the command with the variable set, and the command still moves.
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
 def _tokenize(command: str) -> List[str]:
@@ -202,47 +213,28 @@ def _tokenize(command: str) -> List[str]:
                 words.append("".join(current))
                 current = []
             continue
-        if char in "&|;<>()":
+        if char in "&|;<>":
             if current:
                 words.append("".join(current))
                 current = []
             words.append(_SEPARATOR)
             continue
+        if char == "(":
+            if current:
+                words.append("".join(current))
+                current = []
+            words.append(_OPEN)
+            continue
+        if char == ")":
+            if current:
+                words.append("".join(current))
+                current = []
+            words.append(_CLOSE)
+            continue
         current.append(char)
     if current:
         words.append("".join(current))
     return words
-
-
-def _command_base(command: str) -> Optional[str]:
-    """The project-relative directory a command's paths resolve against.
-
-    ``""`` means the project root, ``"frontend-app"`` means that
-    subdirectory, and ``None`` means the command changed into a directory
-    this rule cannot place (an absolute path, a traversal) — the command
-    is then skipped rather than judged against the wrong root.
-
-    The directory is normalised the same way every other path in the
-    framework is: ``cd ./backend`` and ``cd backend`` name the SAME
-    directory, and ``cd .`` names the project root.  A base that keeps its
-    ``./`` would make every path under it miss the claim that names it.
-    """
-    match = _CD_PREFIX_RE.match(command or "")
-    if not match:
-        return ""
-    target = match.group("dir").strip().strip("'\"")
-    if not target:
-        return None
-    if target.startswith("/") or target.startswith("~"):
-        return None
-    if ".." in target.split("/"):
-        return None
-    base = file_claims.normalize_path(target).rstrip("/")
-    if base in ("", "."):
-        # ``cd .`` — the project root, which is what an absent prefix
-        # already means.
-        return ""
-    return base
 
 
 def _has_known_suffix(token: str) -> bool:
@@ -292,52 +284,80 @@ def _as_candidate(token: str) -> Optional[str]:
     return token
 
 
-def _without_cd_targets(words: List[str]) -> List[str]:
-    """The words of a command without the directory each ``cd`` moves into.
+def _cd_target(words: List[str]) -> Tuple[Optional[str], List[str]]:
+    """The directory a ``cd`` moves into, and the words that follow it.
 
-    A ``cd`` target is where the command RUNS, not a path the task
-    produces — and it is spelled against the checkout root, so counting it
-    as a candidate reports it twice: once as itself and once joined onto
-    the directory it names (``cd backend/app`` would be judged as
-    ``backend/app/backend/app``, a path that exists nowhere).
+    ``cd`` takes flags before its target (``cd -P dir``), and a flag
+    says HOW the shell resolves the directory, not which directory it
+    is — so the flags are skipped and the first word that is left is the
+    target.  Reading ``-P`` as the directory produced a path like
+    ``-P/tests/test_x.py``.
 
-    A ``cd`` with no target (``cd && pytest …``) has no target to drop,
-    so the word after it stays a word.
+    ``--`` ends the flags, and a lone ``-`` is the previous directory
+    (``cd -``) — which this rule cannot place, so it is named as it is
+    and the caller decides what to do with it.
+
+    ``None`` for the directory means the ``cd`` has no target at all, so
+    nothing moves.
     """
-    kept: List[str] = []
     index = 0
     while index < len(words):
         word = words[index]
-        if word == _SEPARATOR:
-            kept.append(word)
+        if word == "--":
             index += 1
-            continue
-        if word == "cd":
-            index += 1
-            # ``cd`` takes its flags before its target (``cd -P dir``).
-            while index < len(words) and words[index].startswith("-"):
-                index += 1
-            if index < len(words) and words[index] != _SEPARATOR:
-                # The target itself — the directory the command runs in.
-                index += 1
-            continue
-        kept.append(word)
+            break
+        if word == "-":
+            return "-", words[index + 1:]
+        if not word.startswith("-"):
+            break
         index += 1
-    return kept
+    if index >= len(words):
+        return None, []
+    return words[index], words[index + 1:]
 
 
-def _candidate_paths(command: str) -> List[str]:
-    """The project-relative path tokens a command names."""
-    words = _without_cd_targets(_tokenize(command))
+def _place(base: Optional[str], target: str) -> Optional[str]:
+    """The directory a ``cd`` moves into, or ``None`` when it cannot be placed.
+
+    The target is relative to the directory the shell is in, so it is
+    joined onto the running base and the ``..`` segments are resolved
+    against it — ``cd ..`` out of ``backend`` is the project root, and
+    ``cd ../frontend-app`` out of it is ``frontend-app``.
+
+    ``None`` means the destination is outside this rule's reach: an
+    absolute path, a home reference, ``cd -`` (the previous directory is
+    not knowable here), or a ``..`` that would climb above the project
+    root.  A ``cd`` this rule cannot place does NOT void the command:
+    the paths before it keep their verdict, and the ones after it are
+    not judged at all — this rule cannot say what a relative path names
+    from a directory it does not know.
+    """
+    if base is None:
+        return None
+    if target.startswith("/") or target.startswith("~"):
+        return None
+    if target == "-":
+        # ``cd -`` is the previous directory.
+        return None
+    parts = [part for part in base.split("/") if part] if base else []
+    for part in target.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                # Above the project root: not placeable.
+                return None
+            parts.pop()
+            continue
+        parts.append(part)
+    return "/".join(parts)
+
+
+def _candidates_in(words: List[str]) -> List[str]:
+    """The project-relative path tokens in one segment of a command."""
     candidates: List[str] = []
     skip_next = False
     for word in words:
-        if word == _SEPARATOR:
-            # The boundary between two segments of the command: not a word,
-            # and the end of a flag's argument — ``-c`` with no program
-            # must not swallow the first word of the next segment.
-            skip_next = False
-            continue
         if skip_next:
             skip_next = False
             continue
@@ -349,6 +369,91 @@ def _candidate_paths(command: str) -> List[str]:
         if candidate is not None:
             candidates.append(candidate)
     return candidates
+
+
+def _segment_paths(
+    words: List[str], base: Optional[str]
+) -> Tuple[Optional[str], List[Tuple[str, str]]]:
+    """The base a segment leaves behind, and the paths it names.
+
+    A segment may open with an assignment (``FOO=1 cd backend``): the
+    shell runs the command with the variable set, and the command still
+    moves.
+
+    A segment whose base is unknown — the shell moved somewhere this
+    rule cannot place — is not judged: this rule cannot say what a
+    relative path names from a directory it does not know.
+    """
+    index = 0
+    while index < len(words) and _ASSIGNMENT_RE.match(words[index]):
+        index += 1
+    if index < len(words) and words[index] == "cd":
+        target, rest = _cd_target(words[index + 1:])
+        if target is not None:
+            # A destination this rule cannot place leaves the base
+            # unknown: the paths before it keep their verdict and the
+            # ones after it are not judged.  It does not void the
+            # command — that lost real gaps.
+            base = _place(base, target)
+        words = rest
+    if base is None:
+        return base, []
+    return base, [(base, candidate) for candidate in _candidates_in(words)]
+
+
+def _command_paths(command: str) -> List[Tuple[str, str]]:
+    """The (directory, path) pairs a command names.
+
+    The directory is the project-relative directory the path resolves
+    against — the RUNNING base of the command: the directory the shell is
+    in when that word runs.  A ``cd`` in one segment sets it for the
+    segments that follow, exactly as a shell does.
+
+    The running base is what a command that arrives with a prefix needs.
+    The pipeline sends ``source <venv> && <cmd>`` (the venv injection in
+    ``tasks_generator._rewrite_cmd``), so the ``cd`` is in the SECOND
+    segment and not at the head of the command; reading the base off the
+    head alone resolved the paths against the checkout root and produced
+    both a false gap and a missed one.
+
+    A parenthesis is a scope: the directory a subshell moves into is its
+    own, and the shell is where it was when the parenthesis closes.
+
+    A ``cd`` this rule cannot place does not void the command.  It leaves
+    the base unknown, the paths before it keep their verdict, and the
+    paths after it are not judged — this rule cannot say what a relative
+    path names from a directory it does not know.
+    """
+    pairs: List[Tuple[str, str]] = []
+    base: Optional[str] = ""
+    scopes: List[Optional[str]] = []
+    segment: List[str] = []
+
+    def flush() -> None:
+        """Judge the segment collected so far, and keep what it says."""
+        nonlocal base
+        base, found = _segment_paths(segment, base)
+        pairs.extend(found)
+        segment.clear()
+
+    for token in _tokenize(command):
+        if token == _OPEN:
+            flush()
+            # A subshell: the directory it moves into is its own.
+            scopes.append(base)
+            continue
+        if token == _CLOSE:
+            flush()
+            if scopes:
+                # The subshell ends: the shell is where it was.
+                base = scopes.pop()
+            continue
+        if token == _SEPARATOR:
+            flush()
+            continue
+        segment.append(token)
+    flush()
+    return pairs
 
 
 # ---------------------------------------------------------------------------
@@ -518,10 +623,7 @@ def declared_coverage_gaps(
         ]
         task_id = str(_field(task, "id") or "")
         for command in commands_of(task):
-            base = _command_base(command)
-            if base is None:
-                continue
-            for candidate in _candidate_paths(command):
+            for base, candidate in _command_paths(command):
                 relative = f"{base}/{candidate}" if base else candidate
                 # The path a command names, spelled the way the framework
                 # spells every path: ``./backend/x.py`` and

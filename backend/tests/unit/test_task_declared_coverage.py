@@ -432,6 +432,184 @@ def test_a_flag_without_its_program_does_not_swallow_the_next_segment(
     assert [g.path for g in gaps] == ["out/result.json"]
 
 
+# ---------------------------------------------------------------------------
+# The directory the command runs in, when the command arrives with a prefix
+# ---------------------------------------------------------------------------
+
+
+#: The command the pipeline really sends: the venv injection
+#: (``tasks_generator._rewrite_cmd``) puts ``source <venv> && `` in front of
+#: the task's own command, and both doors run ``validate_workspace`` before
+#: ``harden_for_execution`` — so the ``cd`` is in the SECOND segment.
+PREFIXED_COMMAND = (
+    "source /proj/venv1/bin/activate && cd backend && "
+    "pytest tests/test_chart.py"
+)
+
+
+def test_a_cd_behind_a_prefix_resolves_the_paths_under_it(repo: Path) -> None:
+    """``source <venv> && cd backend && pytest tests/test_chart.py`` — the
+    path is ``backend/tests/test_chart.py``, because that is where the
+    command runs.
+
+    Reading the directory off the head of the command alone resolved the
+    path against the checkout root and reported a gap on
+    ``tests/test_chart.py`` — a false alarm on a legal task.
+    """
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/tests/"],
+        test_command=PREFIXED_COMMAND,
+    ))
+
+    assert gaps == [], f"the prefixed command produced {gaps!r}"
+
+
+def test_a_cd_behind_a_prefix_is_not_hidden_by_a_claim_on_the_wrong_root(
+    repo: Path,
+) -> None:
+    """The negative control for the same command: the declaration has to
+    name the directory the command runs in.
+
+    A claim on ``tests/`` covers a file at ``tests/test_chart.py``; the
+    command runs in ``backend/``, so the file it names is
+    ``backend/tests/test_chart.py`` and the claim does not cover it.  The
+    gap has to name the file the command really writes.
+    """
+    gaps = _gaps(repo, _task(
+        files_to_modify=["tests/"],
+        test_command=PREFIXED_COMMAND,
+    ))
+
+    assert [g.path for g in gaps] == ["backend/tests/test_chart.py"]
+
+
+@pytest.mark.parametrize("cd_form", ["cd -P backend", "cd -- backend"])
+def test_a_cd_flag_is_not_the_directory(repo: Path, cd_form: str) -> None:
+    """``cd -P backend`` / ``cd -- backend`` — the flag says how the shell
+    resolves the directory, not which directory it is.
+
+    Reading the flag as the directory produced a path like
+    ``-P/tests/test_chart.py``, which exists nowhere.
+    """
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/tests/"],
+        test_command=f"{cd_form} && pytest tests/test_chart.py",
+    ))
+
+    assert gaps == [], f"{cd_form!r} produced {gaps!r}"
+
+
+# ---------------------------------------------------------------------------
+# A cd this rule cannot place must not void the command
+# ---------------------------------------------------------------------------
+
+
+def test_a_cd_back_to_the_root_does_not_void_the_paths_before_it(
+    repo: Path,
+) -> None:
+    """``cd backend && pytest tests/test_chart.py && cd ..`` — the path
+    the command named is still reported.
+
+    A ``cd`` this rule cannot place used to void the WHOLE command: the
+    paths already resolved were discarded and the ones after it were
+    never judged, so a task whose command names an undeclared path was
+    let through — the incident this rule was written for.
+    """
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/agent.py"],
+        test_command="cd backend && pytest tests/test_chart.py && cd ..",
+    ))
+
+    assert [g.path for g in gaps] == ["backend/tests/test_chart.py"]
+
+
+def test_a_cd_up_one_level_resolves_against_the_running_base(
+    repo: Path,
+) -> None:
+    """``cd backend && cd ../ && pytest tests/test_chart.py`` — ``..`` out
+    of ``backend`` is the project root, so the path is the one the
+    declaration would have to name."""
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/agent.py"],
+        test_command="cd backend && cd ../ && pytest tests/test_chart.py",
+    ))
+
+    assert [g.path for g in gaps] == ["tests/test_chart.py"]
+
+
+def test_a_cd_up_and_across_resolves_against_the_running_base(
+    repo: Path,
+) -> None:
+    """``cd backend && cd ../frontend-app && npx vitest run
+    tests/x.spec.ts`` — the directory is ``frontend-app``, and the path
+    under it is the one the declaration would have to name."""
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/agent.py"],
+        test_command=(
+            "cd backend && cd ../frontend-app && npx vitest run "
+            "tests/x.spec.ts"
+        ),
+    ))
+
+    assert [g.path for g in gaps] == ["frontend-app/tests/x.spec.ts"]
+
+
+# ---------------------------------------------------------------------------
+# A subshell is a scope
+# ---------------------------------------------------------------------------
+
+
+def test_a_subshell_does_not_move_the_shell_that_ran_it(repo: Path) -> None:
+    """``(cd backend && pytest tests/test_chart.py) && pytest
+    tests/test_other.py`` — the subshell's ``cd`` is its own; the second
+    pytest runs at the root.
+
+    The directory used to leak past the closing parenthesis, and the
+    path the command really named at the root was never judged.
+    """
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/tests/"],
+        test_command=(
+            "(cd backend && pytest tests/test_chart.py) && "
+            "pytest tests/test_other.py"
+        ),
+    ))
+
+    assert [g.path for g in gaps] == ["tests/test_other.py"]
+
+
+# ---------------------------------------------------------------------------
+# The forms a cd hides behind
+# ---------------------------------------------------------------------------
+
+
+def test_an_assignment_in_front_of_a_cd_does_not_hide_it(repo: Path) -> None:
+    """``FOO=1 cd backend && pytest tests/test_chart.py`` — the shell runs
+    the command with the variable set, and the command still moves."""
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/tests/"],
+        test_command="FOO=1 cd backend && pytest tests/test_chart.py",
+    ))
+
+    assert gaps == [], f"the assignment hid the cd: {gaps!r}"
+
+
+def test_a_cd_to_the_previous_directory_is_not_a_false_gap(repo: Path) -> None:
+    """``cd backend && cd - && pytest backend/tests/test_chart.py`` — the
+    previous directory is not knowable here, so the paths after it are
+    not judged rather than judged against the wrong root.
+
+    Reading ``-`` as a flag left the base where it was and produced
+    ``backend/backend/tests/test_chart.py``.
+    """
+    gaps = _gaps(repo, _task(
+        files_to_modify=["backend/tests/"],
+        test_command="cd backend && cd - && pytest backend/tests/test_chart.py",
+    ))
+
+    assert gaps == [], f"the cd to the previous directory produced {gaps!r}"
+
+
 def test_a_runtime_path_is_never_a_deliverable(repo: Path) -> None:
     """The runtime's own directories are not the task's output."""
     gaps = _gaps(repo, _task(
