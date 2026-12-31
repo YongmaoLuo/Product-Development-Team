@@ -225,7 +225,7 @@ VERIFICATION_PLAN_SYSTEM_PROMPT = """你是一位资深测试架构师。你的�
     {
       "name": "api",
       "port": 8080,
-      "start_cmd": "source venv/bin/activate && python -m myapp.server",
+      "start_cmd": "source venv/bin/activate && python -m myapp.server --port 8080",
       "cwd": ".",
       "health_url": "http://127.0.0.1:8080/health",
       "ready_timeout_seconds": 60,
@@ -308,6 +308,18 @@ VP 开始之前，把这些服务**统一启动一次**，然后让所有 VP 请
 - `start_cmd` 必须是一条**在当前项目根目录下可直接执行**的完整命令（含
   venv 激活前缀，见下文"环境激活规范"）。`cwd` 必须是项目内的相对路径。
 - `health_url` 可选；给了就会用它做就绪判定（HTTP 200），否则退化为 TCP 可达。
+- **`start_cmd` 必须把端口写成字面量（硬规则，2026-12-30）。**
+  `start_cmd` 里**必须字面出现**该服务声明的 `port`（`-p 3000` /
+  `--port 3000` / `--port=3000` / `:3000` 都可以）。系统「让路」靠的就是
+  **对命令里的端口字面量做替换**：端口被别人占着时，系统把命令里那个字面量
+  换成另一个空闲端口再起。命令里没有端口字面量 → 替换是空操作 → 起出来的
+  还是那个被占的端口 → `EADDRINUSE` → 整轮失败。
+  - ❌ `npm run dev`（端口藏在 `package.json` 的 `"dev": "next dev -p 3000"` 里）
+  - ❌ `bash scripts/start.sh`（脚本里把端口写死了）
+  - ✅ `./node_modules/.bin/next dev -p 3000`
+  - ✅ `source venv/bin/activate && python -m myapp.server --port 8080`
+  上游脚本把端口写死时，**改成直接调用它的入口并显式传参**，不要包一层脚本。
+  `health_url` 非空时同样：它必须指向那个端口（`http://127.0.0.1:3000/...`）。
 - `reap_on_exit` 默认 `true`——the workflow结束时系统会回收自己启动的服务进程。
   只有确实需要长期常驻、跨轮次保留的服务才写 `false`。
 - **不依赖任何常驻服务的计划**（纯单测/代码审查类）可以完全没有 `services`
@@ -317,6 +329,8 @@ VP 开始之前，把这些服务**统一启动一次**，然后让所有 VP 请
   指向那个新端口。所以你**不需要**为端口冲突做任何特殊处理，只要老老实实
   用占位符引用服务，冲突时系统自己会让开。子 agent 也会拿到一组
   `PDT_SVC_<NAME>_URL` / `_PORT` / `_HOST` 环境变量，脚本里可以直接读。
+  **但让路的前提是 `start_cmd` 里有端口字面量** —— 见上面那条硬规则；
+  命令里没有端口（`npm run dev`），让路就是空操作，端口一被占就整轮失败。
 
 **两阶段结构（2026-09-16，必须遵守）**：
 
@@ -515,6 +529,33 @@ e2e 套件」这类天然覆盖整目录的关卡验证点，也**逐个列出**
 - `source_task_ids` 是**可选**的：只在你能明确对应到任务时填那些任务的 id
   （提示词里的"本次任务清单"段列出了 id、标题与要改的文件）。它不再是范围的
   唯一来源。
+
+**大集合检查必须可拆 / 并行（2026-12-30，必须遵守）**：
+
+一条验证点如果要**逐项检查一个大集合**（几百个提交的区间、成批文件、
+批量数据、整套用例），**不得**把 `expected_result` 钉死成**一条串行全量
+命令**。串行扫 400 个提交实测要 39m54s —— 那不是「命令太长」，是**设计没拆**；
+它会把整轮的时间预算吃光，而且占着机器不放。
+
+要么在 `expected_result` 里写明**可拆分 / 可并行**的命令（把区间端点、
+分片大小、并发度**当参数写出来**），要么**拆成多条有界验证点**。
+
+- ❌ 反例：`bash scripts/scan_commit_range.sh --range origin/main..HEAD`
+  —— 串行扫 ~400 个提交（实测一个进程 39m54s / 392 commits）。
+- ✅ 正例（按提交区间分片并发，**汇总每片退出码**）：
+  ```
+  git rev-list --reverse origin/main..HEAD > /tmp/all.txt
+  split -l 50 -d -a 2 /tmp/all.txt /tmp/chunk_     # 每片 50 个提交
+  pids=(); for f in /tmp/chunk_*; do
+    bash scripts/scan_commit_range.sh --range "$(head -1 $f)..$(tail -1 $f)" &
+    pids+=($!); done
+  rc=0; for p in "${pids[@]}"; do wait "$p" || rc=1; done; exit $rc
+  ```
+- ✅ 正例（把同一条命令按分片并发调多次，再汇总退出码）：
+  `... | xargs -P 4 -n 1 bash scripts/scan_commit_range.sh --range`
+  （并发度要写出来：`xargs -P 4` / `-P 8` / `-n auto`）。
+- 拆分后的每一片都必须**有界**（写明分片大小 / 并发度），不能只是把同一条
+  串行命令换个说法；**每片的退出码都要汇总**，任一片红则整条红。
 
 **已有验证点的处置（2026-10-27，必须遵守）**：
 
