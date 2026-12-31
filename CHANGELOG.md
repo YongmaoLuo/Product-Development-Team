@@ -1285,6 +1285,37 @@ and this project adheres to
   instead of completion — the row is not left saying `completed`, no
   completion fact is written for it, and the attempt returns failure —
   so no row claims a delivery that no commit records.
+- **A task list whose test command cannot run in the executor's
+  environment is refused at generation time
+  (`backend/task_command_probe.py`, `backend/tasks_generator.py`).**
+  A task's completion verdict is the cross-verification of the
+  subagent's `TEST_RESULT` claim and the exit code of its
+  `test_command`, so that second signal only means something when the
+  command can run at all. A plan whose command needs a module the
+  executor's interpreter does not carry was structurally perfect and
+  environmentally impossible — and every gate at generation time asked
+  a *structural* question (is the shape right, is the workspace
+  declared, is the task runnable), so nobody asked the operational one
+  until the executor did, one retry at a time.
+  **The probe answers it before the executor does.** Each command runs
+  once, in the executor's own environment, in the task's own
+  `project_dir`. The verdict is about the ENVIRONMENT, not about the
+  work: at generation time the feature does not exist yet, so a plain
+  non-zero exit, a timeout and an artifact the plan has not written yet
+  are all normal, and none of them refuses the list. Only a signature
+  that names the environment refuses it — a module the interpreter
+  cannot find that this plan does not create itself, a binary the shell
+  cannot find, a file that cannot be executed — and the reasons travel
+  in the error payload the routes already hand out (`error_type`:
+  `task_probe_env_failure`).
+  **All three doors get it.** The probe sits at the end of the shared
+  pipeline, so the generated lane, the fast lane's import and the fast
+  lane's revise are all covered; a hook in one route would have left
+  the other two able to ship a plan whose commands cannot run.
+  The probe is on by default and can be turned off with
+  `PDT_TASK_GEN_PROBE=0`; `PDT_TASK_GEN_PROBE_TIMEOUT` (60s per
+  command) and `PDT_TASK_GEN_PROBE_BUDGET` (180s for the whole probe)
+  bound it, and a budget that runs out is a warning, never a refusal.
 - **A task that committed its own deliverable is no longer read as a task
   that produced nothing (`backend/agent.py`).**
   A sub-agent that commits its own deliverable leaves the working tree
