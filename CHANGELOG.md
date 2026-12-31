@@ -1224,6 +1224,40 @@ and this project adheres to
   nothing to answer.
 
 ### 判定语义变更
+- **Every task attempt now runs in its own copy of the project tree
+  (`backend/agent.py`).**
+  Several tasks of one micro-layer used to run in the same worktree at the
+  same time: one task's uncommitted edits were visible to another, a
+  rollback patch reverted files a sibling task had already written, and the
+  pre-flight `test_command` could pass on a dirty tree and skip a task that
+  was never done. Each attempt now gets a private copy of the project tree
+  (`backend/task_workspace.py`, a copy-on-write clone when git-cow is
+  available); the agent's cwd, the
+  undeclared-write check, the attempt baseline, the pre-flight and the
+  attempt rollback all run inside that copy (`backend/coding_tool.py`,
+  `backend/file_lock_cli.py`, `backend/git_manager.py`). On success the
+  change is committed from the copy back into the project tree (serially)
+  with the `[task-<id>]` checkpoint commit and the `commit_sha` writeback
+  kept; on failure or timeout the copy is removed, the project tree is
+  untouched, and the attempt's processes are stopped. The pre-flight always
+  runs on a clean copy, so a dirty tree can no longer make it skip a task
+  that was never done. Where the copy cannot be made — git-cow is not
+  installed, the copy fails, or the tree is not a repository — the attempt
+  runs in the project tree exactly as it did before, with a warning; a
+  missing optimisation does not fail a run.
+- **A task's `commit_sha` names its own commit again
+  (`backend/agent.py`).**
+  The project tree's HEAD is shared state: two attempts of one layer
+  commit into the same tree, so reading HEAD after the lock was released
+  could name a sibling's commit — and that sibling's SHA was written
+  into this task's row. The SHA is now read under the same lock as the
+  commit that produced it. A checkpoint commit the repository's own
+  commit-message rule refuses no longer leaves its change set behind in
+  the tree either: the landing is undone, so the project tree goes back
+  to what it was before the attempt. Such an attempt now reports failure
+  instead of completion — the row is not left saying `completed`, no
+  completion fact is written for it, and the attempt returns failure —
+  so no row claims a delivery that no commit records.
 - **A task that committed its own deliverable is no longer read as a task
   that produced nothing (`backend/agent.py`).**
   A sub-agent that commits its own deliverable leaves the working tree

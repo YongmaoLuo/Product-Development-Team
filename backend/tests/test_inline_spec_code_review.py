@@ -348,7 +348,13 @@ def test_inline_review_passes_clean_task(project_dir, tmp_path):
 
     commit_calls: list = []
 
-    def _record_commit(t, files):
+    def _record_commit(t, files, commit_paths=None):
+        # ``commit_paths`` is the executor's answer to "which paths does
+        # this checkpoint commit carry" — ``None`` means "whatever the
+        # tree holds".  A task attempt that worked in a private copy
+        # names the paths it landed; everything else commits the tree.
+        # The stub takes it so that a change of that contract shows up
+        # here as a failure to call, not as a ``TypeError``.
         commit_calls.append((t.id, list(files)))
 
     with patch.object(agent, "_cross_verify_test_result", return_value=(True, "")), \
@@ -456,7 +462,13 @@ def test_inline_review_blocks_high_severity(project_dir, tmp_path):
     commit_calls: list = []
     failure_calls: list = []
 
-    def _record_commit(t, files):
+    def _record_commit(t, files, commit_paths=None):
+        # ``commit_paths`` is the executor's answer to "which paths does
+        # this checkpoint commit carry" — ``None`` means "whatever the
+        # tree holds".  A task attempt that worked in a private copy
+        # names the paths it landed; everything else commits the tree.
+        # The stub takes it so that a change of that contract shows up
+        # here as a failure to call, not as a ``TypeError``.
         commit_calls.append((t.id, list(files)))
 
     original_record_failure = agent.task_manager.record_task_failure
@@ -565,7 +577,13 @@ def test_inline_review_fallback_on_llm_failure(project_dir, tmp_path):
 
     commit_calls: list = []
 
-    def _record_commit(t, files):
+    def _record_commit(t, files, commit_paths=None):
+        # ``commit_paths`` is the executor's answer to "which paths does
+        # this checkpoint commit carry" — ``None`` means "whatever the
+        # tree holds".  A task attempt that worked in a private copy
+        # names the paths it landed; everything else commits the tree.
+        # The stub takes it so that a change of that contract shows up
+        # here as a failure to call, not as a ``TypeError``.
         commit_calls.append((t.id, list(files)))
 
     with patch.object(agent, "_cross_verify_test_result", return_value=(True, "")), \

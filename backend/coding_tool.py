@@ -1855,6 +1855,18 @@ def inside(x, root):
 def in_tmp_scratch(x):
     return x.startswith("/tmp/") or x.startswith("/private/tmp/") or inside(x, tmp)
 
+# The path the lock broker is asked about, RELATIVE to the sub-agent's
+# own checkout.  The broker keys its locks by project-relative path and
+# the executor acquires the same keys, so both ends have to name one
+# real file the same way.  A task attempt runs in a private COPY of the
+# project that mirrors its layout, so the relative path is the same
+# string on both sides; the absolute path is not.  Sending the absolute
+# path would give the copy a lock file of its own for a file the
+# executor already locks, and the two would stop excluding each other.
+rel=""
+if rp and pdr and inside(rp, pdr):
+    rel=os.path.normpath(os.path.relpath(rp, pdr)).replace(os.sep, "/")
+
 # A task whose deliverable is a REPORT (2026-10-19) declares no
 # files_to_modify, so the read-only refusal below blocks every Edit /
 # Write it attempts -- including the one Write that IS its entire
@@ -2067,7 +2079,7 @@ except ValueError:
 # caller always gets an answer.
 try:
     proc=subprocess.run(
-        [sys.executable, cli, "acquire", "--task", task, "--path", rp,
+        [sys.executable, cli, "acquire", "--task", task, "--path", rel,
          "--timeout", str(wait)],
         capture_output=True, text=True, timeout=wait+35)
 except Exception as exc:
@@ -2151,11 +2163,30 @@ def _ensure_guard_hook_path() -> Path:
     """Materialise the containment guard script to a stable tmpfile and
     return its path. Created lazily on first call, then cached per
     process; the write itself is atomic because other processes rewrite
-    the same path -- see :func:`_materialise_guard_script`."""
+    the same path -- see :func:`_materialise_guard_script`.
+
+    The path carries a digest of the script's own text, so two
+    DIFFERENT versions of the guard never share one file.
+
+    That matters because the tmpdir is shared by every checkout on the
+    machine: the running service publishes the version it has, and a
+    test run in another worktree publishes its own.  With one shared
+    name the last writer wins, and a reader can find a script that is
+    not the one it expects -- a complete script, but somebody else's.
+    A digest in the name gives each version its own file, so the two
+    cannot overwrite each other and a reader always finds the script
+    it asked for.
+    """
     global _GUARD_HOOK_PATH
     if _GUARD_HOOK_PATH is not None:
         return _GUARD_HOOK_PATH
-    p = Path(tempfile.gettempdir()) / "pdt_edit_write_containment_guard.py"
+    digest = hashlib.sha256(
+        _EDIT_WRITE_FORMAL_REPO_GUARD_SRC.encode("utf-8")
+    ).hexdigest()[:16]
+    p = (
+        Path(tempfile.gettempdir())
+        / f"pdt_edit_write_containment_guard-{digest}.py"
+    )
     _materialise_guard_script(p)
     _GUARD_HOOK_PATH = p
     return p
@@ -4826,6 +4857,101 @@ def _verification_query_cap_seconds() -> float:
 WORK_ROOT_ENV = "PDT_WORK_ROOT"
 
 
+# ---------------------------------------------------------------------------
+# Per-dispatch scope
+# ---------------------------------------------------------------------------
+#
+# One tool instance is shared by every task of a layer, so the working
+# directory a dispatch runs in cannot live on the instance: two tasks of
+# one layer would overwrite each other's.  It is published through a
+# context variable instead, which is per-thread and per-async-task, and
+# which a ``ContextVar`` reset can put back exactly.
+#
+# What travels in the scope:
+#
+#   * ``cwd`` — the tree the sub-agent works in.  A task attempt runs
+#     in its own private copy of the project (see ``task_workspace``),
+#     and the copy is what the sub-agent has to see.
+#   * ``lock_broker`` — the socket the Edit/Write hook talks to.  It
+#     belongs to the PROJECT, not to the copy: the broker's lock keys
+#     are project-relative, and the executor acquires its locks with
+#     project-relative paths.  A socket derived from the copy's path
+#     would name a broker that does not exist, and the guard then
+#     silently allows every edit (see ``file_lock_cli``).
+#   * ``process_holder`` — where the dispatch records its subprocess,
+#     so the caller that owns the attempt can stop THAT attempt's
+#     child and not a sibling's.
+
+class DispatchProcessHolder:
+    """The subprocess of one dispatch, for the owner of that dispatch.
+
+    The tool instance is shared, so ``tool._current_process`` names
+    whichever dispatch wrote last.  A holder is per dispatch: the
+    attempt that owns it can stop its own child without touching a
+    sibling running in parallel in the same layer.
+    """
+
+    __slots__ = ("process",)
+
+    def __init__(self) -> None:
+        self.process: Optional[subprocess.Popen] = None
+
+    def take(self) -> Optional[subprocess.Popen]:
+        """The subprocess, and forget it."""
+        proc = self.process
+        self.process = None
+        return proc
+
+
+_DISPATCH_CWD: "contextvars.ContextVar[Optional[str]]" = (
+    contextvars.ContextVar("coding_dispatch_cwd", default=None)
+)
+_DISPATCH_LOCK_BROKER: "contextvars.ContextVar[Optional[str]]" = (
+    contextvars.ContextVar("coding_dispatch_lock_broker", default=None)
+)
+_DISPATCH_PROCESS = contextvars.ContextVar(
+    "coding_dispatch_process", default=None
+)
+
+
+@contextmanager
+def dispatch_scope(
+    cwd: Optional[str] = None,
+    lock_broker: Optional[str] = None,
+    process_holder: Optional[DispatchProcessHolder] = None,
+):
+    """Publish the scope of one dispatch.
+
+    Everything is optional and everything is restored on the way out,
+    so a scope that publishes only ``cwd`` leaves the lock broker and
+    the process holder exactly as they were.
+    """
+    tokens = []
+    try:
+        if cwd is not None:
+            tokens.append((_DISPATCH_CWD, _DISPATCH_CWD.set(str(cwd))))
+        if lock_broker is not None:
+            tokens.append(
+                (
+                    _DISPATCH_LOCK_BROKER,
+                    _DISPATCH_LOCK_BROKER.set(str(lock_broker)),
+                )
+            )
+        if process_holder is not None:
+            tokens.append(
+                (_DISPATCH_PROCESS, _DISPATCH_PROCESS.set(process_holder))
+            )
+        yield
+    finally:
+        for var, token in reversed(tokens):
+            var.reset(token)
+
+
+def current_dispatch_cwd(default: Optional[str] = None) -> Optional[str]:
+    """The working directory of the dispatch in flight, if any."""
+    return _DISPATCH_CWD.get() or default
+
+
 class ClaudeCodingTool(CodingTool):
     """Claude Code CLI tool using stdin/stdout stream-json protocol.
 
@@ -5248,6 +5374,45 @@ class ClaudeCodingTool(CodingTool):
         # call re-evaluates Vendor B/Vendor A availability fresh (see
         # _run_claude_interactive below). A previous failure must never permanently
         # blacklist a provider.
+
+    # ------------------------------------------------------------------
+    # Per-dispatch scope
+    # ------------------------------------------------------------------
+
+    def _effective_cwd(self) -> str:
+        """The working directory of the dispatch in flight.
+
+        The instance's ``cwd`` is the project the tool was built for.  A
+        task attempt runs in its own private copy of that project (see
+        ``task_workspace``), and the copy is what the sub-agent has to
+        see — so the copy wins while its dispatch is in flight, and the
+        instance's own ``cwd`` is what every other caller gets.
+        """
+        return _DISPATCH_CWD.get() or self.cwd
+
+    def _effective_work_root(self) -> str:
+        """The working root published to the sub-agent's environment."""
+        cwd = self._effective_cwd()
+        if not cwd:
+            return self.work_root
+        try:
+            return str(Path(cwd).resolve())
+        except OSError:
+            return self.work_root
+
+    def _effective_lock_broker(self) -> Path:
+        """The socket the Edit/Write hook of this dispatch talks to.
+
+        The broker belongs to the **project**, not to the copy: its lock
+        keys are project-relative paths, and the executor acquires the
+        same keys.  A socket derived from the copy's own path would name
+        a broker that does not exist — and the guard treats a missing
+        socket as "no lock layer", which allows every edit.
+        """
+        override = _DISPATCH_LOCK_BROKER.get()
+        if override:
+            return Path(override)
+        return socket_path(self._effective_cwd())
 
     @staticmethod
     def _load_api_key_from_env() -> Optional[str]:
@@ -5715,8 +5880,8 @@ class ClaudeCodingTool(CodingTool):
         # checkout this tool is not running in — a worse confusion
         # than no name at all.
         env.pop(WORK_ROOT_ENV, None)
-        if self.work_root:
-            env[WORK_ROOT_ENV] = self.work_root
+        if self._effective_work_root():
+            env[WORK_ROOT_ENV] = self._effective_work_root()
 
         effective_settings_path: Optional[Path] = None
         # The ``--settings`` payload is only *assembled* here. The
@@ -5827,18 +5992,27 @@ class ClaudeCodingTool(CodingTool):
             # name in the template is dropped first — the published
             # root is this tool's root and nothing else.
             settings_data["env"].pop(WORK_ROOT_ENV, None)
-            if self.work_root:
-                settings_data["env"][WORK_ROOT_ENV] = self.work_root
-            if self.cwd:
-                settings_data["env"]["PDT_PROJECT_DIR"] = str(Path(self.cwd).resolve())
+            if self._effective_work_root():
+                settings_data["env"][WORK_ROOT_ENV] = self._effective_work_root()
+            if self._effective_cwd():
+                settings_data["env"]["PDT_PROJECT_DIR"] = str(
+                    Path(self._effective_cwd()).resolve()
+                )
                 # File-lock broker (see ``file_lock_broker``): the socket
                 # path is derived from the project dir, so the executor
                 # and every sub-agent compute the same one. The CLI path
                 # is absolute so the hook can run it under whatever
                 # ``python3`` it has — ``file_lock_cli`` is stdlib-only
                 # for exactly that reason.
+                #
+                # The socket belongs to the PROJECT even when the
+                # dispatch runs in a private copy of it: the broker's
+                # lock keys are project-relative, and the executor
+                # acquires the same keys.  Deriving it from the copy
+                # would name a broker that does not exist, and the guard
+                # then allows every edit.
                 settings_data["env"]["PDT_LOCK_BROKER"] = str(
-                    socket_path(self.cwd)
+                    self._effective_lock_broker()
                 )
                 settings_data["env"]["PDT_LOCK_CLI"] = str(
                     _THIS_DIR / "file_lock_cli.py"
@@ -7450,13 +7624,20 @@ class ClaudeCodingTool(CodingTool):
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
-                cwd=self.cwd,
+                cwd=self._effective_cwd(),
                 env=env,
                 start_new_session=True,
             )
 
             with self._process_lock:
                 self._current_process = process
+            # The dispatch's own holder, so the attempt that owns this
+            # dispatch can stop THIS child — the instance-level
+            # ``_current_process`` is shared with every sibling of the
+            # layer and names whichever dispatch wrote last.
+            holder = _DISPATCH_PROCESS.get()
+            if holder is not None:
+                holder.process = process
 
             # 2026-10-26 — the dispatch is live from here on: the child
             # exists and the read loop below is about to block on it for
