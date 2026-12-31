@@ -2257,7 +2257,7 @@
       "file": "backend/agent.py",
       "id": "exec-taskgraph",
       "label": "任务图分层",
-      "line": 1248,
+      "line": 1280,
       "stage": "execution"
     },
     {
@@ -2266,7 +2266,7 @@
       "file": "backend/agent.py",
       "id": "exec-micro",
       "label": "文件冲突微层",
-      "line": 2128,
+      "line": 2160,
       "stage": "execution"
     },
     {
@@ -2306,7 +2306,7 @@
       "file": "backend/agent.py",
       "id": "exec-completion",
       "label": "完成判据",
-      "line": 11846,
+      "line": 12077,
       "stage": "execution"
     },
     {
