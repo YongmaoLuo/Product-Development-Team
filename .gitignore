@@ -79,6 +79,21 @@ bridge.out
 # goes.
 executor.lock
 
+# The kill-event stream of a stopped service, written by accident into
+# the repository.
+#
+# `service_manager` records one kill request per line into the plan's own
+# log directory (`<plan_dir>/logs/`); an older layout put that directory
+# under `tmp/`, and a test run wrote one into `backend/tmp/`. It is
+# per-machine runtime data — process ids, ports, stack hints of a run
+# that is long over — and nothing reads it: the code reads the plan's
+# own directory today, and a missing file reads as "no events".
+#
+# It was tracked by accident, and every `git add -A` would have shipped
+# whatever the last run left in it. The directory stays on disk — only
+# the index entry goes.
+backend/tmp/
+
 # A plan artefact written into the wrong place.
 #
 # The canonical home for a plan's ``verification_plan.json`` is

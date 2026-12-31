@@ -68,6 +68,54 @@ inside the worktree without any of them changing. It reuses the
 repository layer that column already has an owner for, and adds no
 table and no column of its own.
 
+The worktree is a copy-on-write clone
+------------------------------------
+``git worktree add`` writes every file of the tree again.  A
+verification workspace is a full checkout of a repository that can
+hold hundreds of gigabytes, and those bytes are written once per plan
+for a tree nobody edits by hand.
+
+Where the filesystem supports it — APFS on macOS, reflinks on Linux —
+``git-cow`` makes the same linked worktree by *cloning* the files:
+the blocks are shared with the source until either side writes, so
+the worktree costs almost no disk.  ``git-cow`` is a third-party tool
+(MIT, github.com/roasbeef/git-cow), so it is optional: when it is not
+installed, when it refuses the job, or when the filesystem cannot
+clone, plain ``git worktree add`` does the work and the flow is
+exactly as it was.  What never changes is the *result*: the same
+branch, at the same commit, registered the same way, so the reuse and
+stale-registration logic above cannot tell the two apart.
+
+A dirty source is stashed for the clone
+---------------------------------------
+``git-cow`` clones the *files* of the checkout it runs in, so it
+refuses a checkout with uncommitted changes to tracked files — and the
+repository under verification is the operator's own checkout, which
+is dirty whenever the operator is working.  Refusing there would
+mean the copy-on-write path is never taken.
+
+So the tracked changes are stashed, the clone is made from the clean
+source, and the stash is put back afterwards.  The new worktree keeps
+the clean checkout of the baseline commit: the stash is *not* applied
+to it, because a worktree carrying somebody's uncommitted work is
+not the tree the review approved.
+
+The window between the stash and its restoration is per
+*repository*, not per plan, because ``refs/stash`` is one list for
+every worktree of a repository: two plans verifying the same
+repository would each push a stash and each pop one, and the second
+pop would take the first one's stash.  The entry is found by a token
+in its message rather than by where it sits in the list, so a stash
+somebody else pushed is never the one that is popped.  A failure to
+put the stash back is raised, never swallowed — the operator's
+uncommitted work sits in that stash, and somebody has to know.  It is
+raised as a :class:`WorkspaceMaterialisationError`, which is
+deliberately *not* a :class:`WorkspaceConflictError`: the race
+recovery in :func:`ensure_workspace` recovers from the latter by
+reusing whatever worktree is registered, and a checkout that still
+holds somebody's uncommitted work must not be reported as a finished
+one.
+
 The baseline has exactly one source
 -----------------------------------
 :func:`resolve_baseline` reads the plan state's ``verification.baseline``
@@ -108,14 +156,17 @@ pinned to agree by
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from bounded_subprocess import run_bounded
 
@@ -129,6 +180,7 @@ from framework.ids import InvalidPlanIdError, validate_plan_id
 __all__ = [
     "BRANCH_PREFIX",
     "BRANCH_SUFFIX",
+    "GIT_COW_BIN_ENV",
     "WORKSPACE_ROOT_ENV",
     "Baseline",
     "BaselineError",
@@ -136,6 +188,7 @@ __all__ = [
     "VerificationWorkspaceError",
     "Workspace",
     "WorkspaceConflictError",
+    "WorkspaceMaterialisationError",
     "WorkspaceRootError",
     "branch_name",
     "ensure_workspace",
@@ -145,6 +198,62 @@ __all__ = [
     "validate_workspace_path",
     "workspace_root",
 ]
+
+#: This module's logger.
+#:
+#: The module is a leaf that other modules import for their guards
+#: alone, so it logs under its own name and never configures the
+#: root logger.
+logger = logging.getLogger(__name__)
+
+#: Environment variable that names the ``git-cow`` binary.
+#:
+#: ``git-cow`` is a third-party tool and is not necessarily on
+#: ``PATH``; this variable is the way to point at an absolute path.
+#: Read on every call (never cached) so a test that sets it after
+#: import still gets the redirected binary — the same rule
+#: :data:`WORKSPACE_ROOT_ENV` follows.
+GIT_COW_BIN_ENV: str = "PDT_GIT_COW_BIN"
+
+#: The name ``git-cow`` is looked up under when
+#: :data:`GIT_COW_BIN_ENV` says nothing.
+_GIT_COW_BIN_NAME: str = "git-cow"
+
+#: The ``git-cow`` exit statuses that mean "it did not do the job",
+#: as opposed to "the job failed".
+#:
+#: ``3`` is the documented status for ``--require-cow`` on a
+#: filesystem that cannot clone.  ``2`` is its refusal status: the
+#: source checkout has uncommitted changes to tracked files, the
+#: destination is unusable, or ``GIT_DIR`` and its friends are set.
+#: Both happen *before* the worktree is created, so plain
+#: ``git worktree add`` can still do the job — and it has to, because
+#: a refusal is git-cow declining, not the worktree failing.
+_GIT_COW_FALLBACK_EXITS: tuple = (2, 3)
+
+#: The locks that keep one repository's stash window to one thread.
+_REPO_LOCKS: Dict[str, threading.Lock] = {}
+
+#: The guard around :data:`_REPO_LOCKS`.
+_REPO_LOCKS_GUARD = threading.Lock()
+
+
+@dataclass(frozen=True)
+class _Stash:
+    """One stash this module pushed on a source checkout.
+
+    The *token* is what makes the entry ours: the stash list is shared
+    by every worktree of a repository, so the position of an entry and
+    the name of the branch it was taken on say nothing about who put
+    it there.  The token is in the message, and the message is in the
+    list, so the entry can be found wherever it ended up.
+    """
+
+    message: str
+    token: str
+    sha: str
+
+
 
 #: Environment variable that relocates the verification workspace tree.
 #:
@@ -352,6 +461,24 @@ class WorkspaceConflictError(VerificationWorkspaceError):
     """
 
 
+class WorkspaceMaterialisationError(VerificationWorkspaceError):
+    """Raised when the worktree was not materialised as asked.
+
+    The difference from :class:`WorkspaceConflictError` is what the
+    caller does with it.  A conflict means "somebody else already
+    made this worktree — reuse it"; this means "the materialisation
+    did not finish, and something is not where it was": the operator's
+    uncommitted work may still be sitting in a stash, or a clone that
+    timed out may have left a half-made worktree registered.
+    Reporting success over either would be a lie about the operator's
+    checkout.
+
+    It is deliberately *not* a :class:`WorkspaceConflictError`: the
+    race-recovery in :func:`ensure_workspace` swallows that one, and
+    it must not swallow this.
+    """
+
+
 @dataclass(frozen=True)
 class Baseline:
     """The frozen baseline a verification run works from.
@@ -530,12 +657,21 @@ def ensure_workspace(plan_id: str, baseline: Baseline) -> Workspace:
         except WorkspaceConflictError:
             # Another materialisation may have won the race for this
             # path.  The registry decides, not the error.
+            #
+            # Only a *creation* conflict is recoverable this way: the
+            # failures that happen once the worktree exists — the
+            # operator's stash not put back, a clone that timed out —
+            # are raised as :class:`WorkspaceMaterialisationError`,
+            # which is not a :class:`WorkspaceConflictError` and so is
+            # never swallowed here.  Reporting success over a
+            # checkout that still holds somebody's uncommitted work
+            # would be a lie about the operator's tree.
             if _registered_worktree(repo_dir, ws_path) is None:
                 raise
         entry = _registered_worktree(repo_dir, ws_path)
         if entry is None:
             raise WorkspaceConflictError(
-                f"git worktree add did not register a worktree at {ws_path}"
+                f"creating the worktree at {ws_path} did not register it with git"
             )
         return _reuse(repo_dir, ws_path, branch, base_sha, entry)
 
@@ -966,6 +1102,379 @@ def _drop_stale_worktree(repo_dir: Path, entry: _WorktreeEntry) -> None:
         )
 
 
+def _git_cow_binary() -> Optional[str]:
+    """Return the ``git-cow`` binary to use, or ``None`` when there is none.
+
+    :data:`GIT_COW_BIN_ENV` wins over the name on ``PATH``; it may be
+    an absolute path, which is how a tool installed outside ``PATH``
+    (a Go installation under ``~/go/bin``, say) is used.  ``None``
+    means the tool is not installed, and the caller falls back to
+    plain ``git worktree add`` — the tool is optional, so its absence
+    is not an error.
+    """
+    candidate = os.environ.get(GIT_COW_BIN_ENV) or _GIT_COW_BIN_NAME
+    return shutil.which(candidate)
+
+
+def _repo_common_dir(repo_dir: Path) -> str:
+    """Return the shared Git directory of the repository ``repo_dir`` is in.
+
+    Every worktree of one repository shares this directory, and with
+    it the stash list: ``refs/stash`` is one list for all of them.
+    Two paths into the same repository therefore have to be told
+    apart by it, not by their own path.
+    """
+    completed = _run_git(repo_dir, ["rev-parse", "--git-common-dir"])
+    raw = (completed.stdout or "").strip()
+    if not raw:
+        return str(Path(repo_dir).expanduser().resolve())
+    common = Path(raw).expanduser()
+    if not common.is_absolute():
+        # Git prints the path relative to the directory it ran in.
+        common = Path(repo_dir) / common
+    return str(common.resolve())
+
+
+def _repo_stash_lock(repo_dir: Path) -> threading.Lock:
+    """Return the in-process lock for the repository ``repo_dir`` is in.
+
+    The stash window is per *repository*, not per plan and not per
+    worktree.  Two plans that verify the same repository would each
+    push a stash and each pop one, and the second pop would take the
+    first one's stash — restoring the wrong changes onto the source
+    checkout.  The lock is keyed by the repository's shared Git
+    directory, which is the same for every one of its worktrees.
+    """
+    key = _repo_common_dir(repo_dir)
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_LOCKS[key] = lock
+        return lock
+
+
+def _source_is_dirty(repo_dir: Path) -> bool:
+    """Whether the source checkout has uncommitted changes to tracked files.
+
+    Untracked files are left out on purpose: they do not stop
+    ``git-cow``, and stashing them would take them away from the
+    operator for no reason.  This is the same question ``git-cow``
+    asks, so the answer here and the answer there agree.
+    """
+    completed = _run_git(repo_dir, ["status", "--porcelain", "-uno"])
+    if completed.returncode != 0:
+        return False
+    return bool((completed.stdout or "").strip())
+
+
+def _find_stash(repo_dir: Path, token: str) -> Optional[Tuple[str, str]]:
+    """Find the stash this module pushed, by its token.
+
+    Returns ``(selector, sha)`` — the reflog selector (``stash@{1}``)
+    and the commit — of the entry whose message carries ``token``, or
+    ``None`` when the list holds no such entry.
+
+    The *message* is what identifies the entry, not its position: the
+    list is shared by every worktree of the repository, and another
+    process can push onto it at any moment.  An entry that was found
+    by position may be somebody else's, and popping that would put
+    somebody else's changes onto the operator's checkout.
+    """
+    completed = _run_git(repo_dir, ["stash", "list", "--format=%gd %H %gs"])
+    if completed.returncode != 0:
+        return None
+    for line in (completed.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # ``%gd`` is the selector, ``%H`` the commit, ``%gs`` the
+        # subject — and the subject carries spaces ("On main: ...").
+        parts = line.split(maxsplit=2)
+        if len(parts) < 3:
+            continue
+        selector, sha, subject = parts
+        if token in subject:
+            return selector, sha
+    return None
+
+
+def _stash_source_changes(repo_dir: Path, ws_path: Path) -> Optional[_Stash]:
+    """Push the source checkout's tracked changes onto the stash.
+
+    ``git-cow`` clones the *files* of the checkout it runs in, so it
+    refuses a checkout with uncommitted changes to tracked files: only
+    a clean source has files that equal its ``HEAD``.  The repository
+    under verification is the operator's own checkout, so this is the
+    ordinary case, not an exotic one.
+
+    Only tracked changes are stashed — no ``-u`` — because untracked
+    files do not stop ``git-cow`` and do not need stashing.
+
+    The message carries a token that is unique to this stash, so the
+    entry can be found again later wherever it sits in the list.
+
+    Returns the stash that was pushed, or ``None`` when nothing was
+    stashed: the push failed, or git found nothing to save.
+
+    Args:
+        repo_dir: The checkout whose changes are stashed.
+        ws_path: The worktree being created; it names the stash, so
+            the operator can tell whose it is.
+
+    Returns:
+        The stash to restore afterwards, or ``None``.
+    """
+    token = uuid.uuid4().hex[:12]
+    message = f"pdt-cow-autostash-{ws_path.name}-{token}"
+    completed = _run_git(repo_dir, ["stash", "push", "-m", message])
+    found = _find_stash(repo_dir, token)
+    if found is None:
+        # Git answers "No local changes to save" and leaves the list
+        # alone, or the push failed and made no entry.  Nothing was
+        # stashed, so nothing has to be restored — and the entry that
+        # may be on top is somebody else's, which must not be popped.
+        if completed.returncode != 0:
+            logger.warning(
+                "git stash push failed for %s (%s); the source checkout "
+                "stays as it is",
+                repo_dir,
+                _git_error(completed),
+            )
+        return None
+    sha = found[1]
+    stash = _Stash(message=message, token=token, sha=sha)
+    if completed.returncode != 0:
+        # The push reported a failure and still made an entry.  Put it
+        # back before giving up, so the operator's work is where it
+        # was and the stash list is as it was.
+        _restore_stash(repo_dir, stash)
+        return None
+    return stash
+
+
+def _restore_stash(repo_dir: Path, stash: _Stash) -> None:
+    """Put the source checkout's stashed changes back.
+
+    The stash is popped, not applied and dropped: one command, and git
+    keeps the entry when it fails, so nothing is lost.  A failure here
+    is raised, never swallowed — the operator's uncommitted work is
+    sitting in the stash and somebody has to know.
+
+    ``--index`` restores the staged state as well as the working
+    tree.  Without it the files come back but the staging does not,
+    and the operator's next ``git commit`` would commit nothing —
+    a silent change to their work, which is exactly what "put it
+    back" must not mean.
+
+    The entry is found by its token, so an entry that somebody else
+    pushed in the meantime is neither popped nor mistaken for ours.
+    What is left is the gap between the list and the pop: a push in
+    that gap moves the selector, and the pop would take the wrong
+    entry.  The window is one subprocess, and the pop is checked
+    afterwards: if our commit is still in the list, the wrong entry
+    was taken and that is raised rather than left behind.
+    """
+    found = _find_stash(repo_dir, stash.token)
+    if found is None:
+        raise WorkspaceMaterialisationError(
+            f"the stash {stash.message!r} this module pushed on {repo_dir} is "
+            "no longer in the stash list — somebody dropped it while the "
+            "verification worktree was being created. The operator's "
+            "uncommitted work may be in the stash's reflog; restore it by "
+            "hand."
+        )
+    selector, sha = found
+    if sha != stash.sha:
+        raise WorkspaceMaterialisationError(
+            f"the stash {stash.message!r} this module pushed on {repo_dir} "
+            "now points at a different commit — somebody replaced it while "
+            "the verification worktree was being created. It is still in "
+            "`git stash list`; restore it by hand."
+        )
+    completed = _run_git(repo_dir, ["stash", "pop", "--index", selector])
+    if completed.returncode != 0:
+        raise WorkspaceMaterialisationError(
+            f"git stash pop failed for the stash {stash.message!r} on "
+            f"{repo_dir}: {_git_error(completed)}. The stash was not dropped "
+            "— it is still in `git stash list`, so the operator's "
+            "uncommitted work was not lost; the working tree may carry "
+            "conflict markers."
+        )
+    remaining = _find_stash(repo_dir, stash.token)
+    if remaining is not None and remaining[1] == stash.sha:
+        raise WorkspaceMaterialisationError(
+            f"git stash pop took the wrong entry: the stash "
+            f"{stash.message!r} this module pushed on {repo_dir} is still in "
+            "the list, so somebody else's changes were applied to the "
+            "source checkout. Both entries are in `git stash list`; undo "
+            "the wrong one with `git stash apply <commit>`."
+        )
+
+
+def _run_git_cow(
+    binary: str, repo_dir: Path, args: List[str]
+) -> subprocess.CompletedProcess:
+    """Run ``git-cow`` inside ``repo_dir`` and return the completed process.
+
+    ``shell=False`` with an argv list, for the same reason
+    :func:`_run_git` uses one: the arguments come from the plan state,
+    and a shell would hand them a second grammar to escape into.
+
+    A timeout is *not* a fallback: the clone may be half-made when the
+    process is killed, and a second ``worktree add`` on top of a
+    half-made worktree is worse than a loud failure.  It is also not
+    a :class:`WorkspaceConflictError`: the worktree may be registered
+    by then, and the caller recovers from a conflict by reusing
+    whatever is registered — which here would be a half-made
+    worktree reported as a finished one.
+    """
+    try:
+        return run_bounded(
+            [binary, "-C", str(repo_dir), *args],
+            shell=False,
+            text=True,
+            timeout=_GIT_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise WorkspaceMaterialisationError(
+            f"git-cow {' '.join(args)} timed out after {_GIT_TIMEOUT_SECONDS}s "
+            f"in {repo_dir}; the worktree may be half-made"
+        ) from exc
+
+
+def _cow_worktree_args(git_args: List[str]) -> List[str]:
+    """Translate ``git worktree add`` arguments into ``git-cow add`` ones.
+
+    ``git-cow add`` mirrors ``git worktree add``: the same branch flag,
+    the same path, the same commit-ish.  Only the verb and
+    ``--require-cow`` are added, so the two calls ask for exactly the
+    same worktree — the flag makes git-cow *say* that it cannot clone
+    instead of quietly falling back to a byte-by-byte copy, which is
+    what lets the caller tell "no copy-on-write here" apart from "this
+    did not work".
+    """
+    return ["add", "--require-cow", *git_args[2:]]
+
+
+def _git_worktree_add(repo_dir: Path, ws_path: Path, git_args: List[str]) -> None:
+    """Create the worktree with plain ``git worktree add``."""
+    completed = _run_git(repo_dir, git_args)
+    if completed.returncode != 0:
+        raise WorkspaceConflictError(
+            f"git worktree add failed for {ws_path}: {_git_error(completed)}"
+        )
+
+
+def _create_worktree(repo_dir: Path, ws_path: Path, git_args: List[str]) -> None:
+    """Create the worktree, preferring a copy-on-write clone.
+
+    ``git_args`` is the ``git worktree add`` call this would have made.
+    The copy-on-write form asks for the same worktree, so whichever
+    one runs, the result is the same branch at the same commit,
+    registered the same way — :func:`_registered_worktree`,
+    :func:`_reuse` and :func:`_drop_stale_worktree` cannot tell them
+    apart.
+
+    ``git-cow`` is optional, and it may decline:
+
+    * it is not installed — the flow falls back to plain git;
+    * it exits ``3`` — ``--require-cow`` was given and the filesystem
+      cannot clone;
+    * it exits ``2`` — it refused: the source checkout has
+      uncommitted changes to tracked files, the destination is
+      unusable, or ``GIT_DIR`` and its friends are set.
+
+    A refusal happens before the worktree is created, and the one
+    case that can happen afterwards — ``--require-cow`` on a file the
+    filesystem cannot clone — rolls the worktree and the branch it
+    made back out first.  So plain ``git worktree add`` can still do
+    the job: git-cow is declining, not the worktree failing.  Any
+    other failure is a real failure and is raised, with git-cow's own
+    complaint attached.
+
+    A dirty source is handled before git-cow is called at all: its
+    tracked changes are stashed, the clone is made from the clean
+    source, and the stash is put back.  The new worktree keeps the
+    clean checkout of the baseline commit — the stash is *not* applied
+    to it, because a worktree that carries somebody's uncommitted
+    work is not the tree the review approved.
+    """
+    binary = _git_cow_binary()
+    if binary is None:
+        logger.warning(
+            "git-cow is not installed (looked for %r); creating the "
+            "verification worktree %s with git worktree add",
+            os.environ.get(GIT_COW_BIN_ENV) or _GIT_COW_BIN_NAME,
+            ws_path,
+        )
+        _git_worktree_add(repo_dir, ws_path, git_args)
+        return
+
+    with _repo_stash_lock(repo_dir):
+        stash = None
+        if _source_is_dirty(repo_dir):
+            stash = _stash_source_changes(repo_dir, ws_path)
+            if stash is None or _source_is_dirty(repo_dir):
+                # The stash could not be made, or it did not clean the
+                # source.  Plain git does not care about a dirty
+                # source, so it does the job.
+                if stash is not None:
+                    # The operator's work is in that stash: it goes back
+                    # where it was before anything else happens.
+                    _restore_stash(repo_dir, stash)
+                logger.warning(
+                    "the source checkout %s could not be made clean for the "
+                    "copy-on-write clone; creating the verification worktree "
+                    "%s with git worktree add",
+                    repo_dir,
+                    ws_path,
+                )
+                _git_worktree_add(repo_dir, ws_path, git_args)
+                return
+        try:
+            completed = _run_git_cow(
+                binary, repo_dir, _cow_worktree_args(git_args)
+            )
+        except BaseException as exc:
+            # The source checkout belongs to the operator; it is put
+            # back whether the clone worked or not.
+            if stash is not None:
+                try:
+                    _restore_stash(repo_dir, stash)
+                except WorkspaceMaterialisationError as restore_error:
+                    # The operator's work is the more urgent failure:
+                    # it says the stash could not be put back.
+                    raise restore_error from exc
+            raise
+        if stash is not None:
+            _restore_stash(repo_dir, stash)
+        if completed.returncode == 0:
+            logger.info(
+                "created the verification worktree %s as a copy-on-write clone: %s",
+                ws_path,
+                (completed.stdout or "").strip() or "git-cow reported no detail",
+            )
+            return
+
+        detail = (
+            (completed.stderr or completed.stdout or "").strip()
+            or f"git-cow exited with {completed.returncode}"
+        )
+        if completed.returncode in _GIT_COW_FALLBACK_EXITS:
+            logger.warning(
+                "git-cow could not create the verification worktree %s (%s); "
+                "falling back to git worktree add",
+                ws_path,
+                detail,
+            )
+            _git_worktree_add(repo_dir, ws_path, git_args)
+            return
+    raise WorkspaceConflictError(
+        f"git-cow add failed for {ws_path}: {detail}"
+    )
+
+
 def _materialise(repo_dir: Path, ws_path: Path, branch: str, base_sha: str) -> None:
     """Create the worktree at ``ws_path`` from the baseline commit."""
     ws_path.parent.mkdir(parents=True, exist_ok=True)
@@ -989,11 +1498,7 @@ def _materialise(repo_dir: Path, ws_path: Path, branch: str, base_sha: str) -> N
                 f"reviewed baseline {base_sha}; refusing to reset it"
             )
         args = ["worktree", "add", str(ws_path), branch]
-    completed = _run_git(repo_dir, args)
-    if completed.returncode != 0:
-        raise WorkspaceConflictError(
-            f"git worktree add failed for {ws_path}: {_git_error(completed)}"
-        )
+    _create_worktree(repo_dir, ws_path, args)
 
 
 def _base_workspace_root() -> Path:
