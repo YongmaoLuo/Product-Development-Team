@@ -267,3 +267,105 @@ def test_agent_success_without_binary_path_downgraded():
     result = agent._parse_agent_output({"success": True, "commands_run": ["x"]}, start=0.0)
     assert result.success is False
     assert "no binary_path" in result.diagnostics
+
+
+# ---------------------------------------------------------------------------
+# 9) pure_python has no single artefact — a missing binary_path is NOT a lie
+# ---------------------------------------------------------------------------
+#
+# 2026-01-01 (plan 20261219-pdt-read-efficiency, round 2): the rebuild
+# agent recompiled a pure-Python tree, its own re-check reported
+# ``check_binary_freshness(...) returns status=PASSED with
+# stale_pyc_files=()``, and the record still said ``success=false`` with
+# ``rebuilt_binary_path=null`` — the "no binary_path" guard had
+# downgraded an honest success.  The false failure then suppressed the
+# cache invalidation in ``verification_agent`` and blocked the round
+# (``stop_reason=binary_freshness_preflight_failed``).
+
+
+def _pure_python_stale_report() -> FreshnessReport:
+    """A stale pure-Python tree. ``binary_path`` is None BY DESIGN."""
+    return FreshnessReport(
+        kind="pure_python",
+        status="FAILED",
+        detail="3 of 120 .py files have stale .pyc",
+        evidence="stale files: a.py; b.py; c.py",
+        rebuild_command="python -m compileall -f .",
+        binary_path=None,
+        newest_source_mtime=3000.0,
+        binary_mtime=1000.0,
+        stale_pyc_files=("a.py", "b.py", "c.py"),
+    )
+
+
+def _pure_python_fresh_report() -> FreshnessReport:
+    """A fresh pure-Python tree. ``binary_path`` is None BY DESIGN."""
+    return FreshnessReport(
+        kind="pure_python",
+        status="PASSED",
+        detail="all 120 .py files have fresh .pyc siblings",
+        evidence="checked 120 .py files against __pycache__/*.pyc",
+        binary_path=None,
+        newest_source_mtime=1000.0,
+        binary_mtime=3000.0,
+        stale_pyc_files=(),
+    )
+
+
+def test_pure_python_success_without_binary_path_not_downgraded():
+    """pure_python: no binary_path to name, so no downgrade."""
+    agent = BinaryRebuildAgent(Mock(), plan_id="p", vp_id="VP-1")
+    result = agent._parse_agent_output(
+        {"success": True, "commands_run": ["python -m compileall -f ."]},
+        start=0.0,
+        kind="pure_python",
+    )
+    assert result.success is True, (
+        "pure_python has no single artefact; a missing binary_path must not "
+        "downgrade an honest success"
+    )
+    assert "no binary_path" not in result.diagnostics
+    assert result.rebuilt_binary_path is None
+
+
+def test_non_pure_python_kind_success_without_binary_path_still_downgraded():
+    """Every other kind still has one artefact — the guard still bites."""
+    agent = BinaryRebuildAgent(Mock(), plan_id="p", vp_id="VP-1")
+    result = agent._parse_agent_output(
+        {"success": True, "commands_run": ["cargo build --release"]},
+        start=0.0,
+        kind="rust_python",
+    )
+    assert result.success is False
+    assert "no binary_path" in result.diagnostics
+
+
+def test_pure_python_rebuild_via_orchestrator_succeeds_without_binary_path():
+    """Production entry: ``attempt_intelligent_rebuild`` → agent → post-check.
+
+    This is the path that failed on 2026-01-01: the agent rebuilt the
+    tree, the independent post-check passed, and the result was still
+    downgraded to ``success=False`` — which then blocked the round.
+    """
+    tool = _RecordingCodingTool(payload={
+        "success": True,
+        "binary_path": None,
+        "commands_run": ["python -m compileall -f ."],
+        "diagnostics": "recompiled the tree",
+    })
+    with patch("binary_rebuild_agent.rebuild_binary", return_value=False), \
+         patch("binary_rebuild_agent.check_binary_freshness",
+               return_value=_pure_python_fresh_report()):
+        result = attempt_intelligent_rebuild(
+            Path("/x"), _pure_python_stale_report(),
+            coding_tool=tool, plan_id="p", vp_id="VP-1",
+        )
+    assert len(tool.calls) == 1, "agent must be spawned exactly once"
+    assert result.agent_used is True
+    assert result.post_check_passed is True
+    assert result.success is True, (
+        "a pure_python rebuild that the independent post-check confirms "
+        "must not be reported as a failure"
+    )
+    assert "no binary_path" not in result.diagnostics
+    assert result.rebuilt_binary_path is None
