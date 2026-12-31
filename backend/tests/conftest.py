@@ -259,6 +259,39 @@ _install_killpg_tripwire()
 # A test that cares about caps calls ``capacity_config`` to declare its
 # own rules, which takes precedence because it sets the same env var
 # afterwards.
+# ---------------------------------------------------------------------------
+# Hermetic per-attempt workspace
+# ---------------------------------------------------------------------------
+#
+# A task attempt runs in a private copy of the project tree when
+# ``git-cow`` is installed (see ``backend/task_workspace.py``).  Whether
+# it is installed is a property of the MACHINE, and a suite that
+# inherits it is a suite whose result depends on whose machine it ran
+# on: the same test would run the attempt in a copy on a developer box
+# and in the project directory on CI.
+#
+# So the suite pins the mode.  A test that is ABOUT the isolation opts
+# in by setting the variable itself (it takes precedence, because it
+# sets the same env var afterwards) and points ``PDT_GIT_COW_BIN`` at a
+# fake ``git-cow`` so it does not need the real one either.
+#
+# The pin is SESSION-scoped, and that is not a detail: a module-scoped
+# fixture (a replay that runs the whole two-attempt story once) is
+# created BEFORE any function-scoped fixture, so a function-scoped pin
+# would not be in force while it ran — and the replay would inherit
+# whatever the machine had.
+@pytest.fixture(scope="session", autouse=True)
+def _hermetic_task_workspace():
+    """Keep the machine's ``git-cow`` out of the suite."""
+    previous = os.environ.get("PDT_TASK_WORKSPACE")
+    os.environ["PDT_TASK_WORKSPACE"] = "off"
+    yield
+    if previous is None:
+        os.environ.pop("PDT_TASK_WORKSPACE", None)
+    else:
+        os.environ["PDT_TASK_WORKSPACE"] = previous
+
+
 @pytest.fixture(autouse=True)
 def _hermetic_provider_capacity(tmp_path, monkeypatch):
     """Keep the developer's own ``provider_capacity.yaml`` out of the suite."""

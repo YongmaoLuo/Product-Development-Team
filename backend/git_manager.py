@@ -5,6 +5,8 @@ Git Manager
 Manages Git operations for version control.
 """
 
+from pathlib import Path
+
 
 class GitManager:
     """Handles Git operations."""
@@ -16,11 +18,56 @@ class GitManager:
     def commit(self, message: str):
         """
         Stage and commit all changes.
-        
+
         Args:
             message: Commit message
         """
         self.repo.git.add(A=True)
+        self.repo.index.commit(message)
+
+    def commit_staged(self, message: str, paths=None):
+        """Commit exactly ``paths``, and nothing else.
+
+        ``commit`` stages EVERYTHING (``git add -A``) before it commits,
+        so a commit records whatever else happened to be in the working
+        tree.  That is the wrong shape when the change set was put
+        there deliberately — a task attempt that landed a patch into
+        the project tree has exactly one change set to record, and a
+        sibling's leftover file must not ride along with it.
+
+        With ``paths`` the commit records those paths and nothing else:
+        the index is put back to ``HEAD``'s tree first (so a staged
+        change left by somebody else is not carried along), the paths
+        are staged (a path the patch DELETED is removed from the index
+        instead), and the commit's tree is the index as it is.  Without
+        ``paths`` nothing is staged and whatever the index holds is
+        committed as it is.
+
+        Args:
+            message: Commit message
+            paths: The paths to commit, or ``None`` to commit the index
+                as it is.
+        """
+        if paths:
+            add = []
+            remove = []
+            for path in paths:
+                absolute = Path(self.repo.working_tree_dir) / path
+                if absolute.exists() or absolute.is_symlink():
+                    add.append(path)
+                else:
+                    remove.append(path)
+            # The index is shared state.  Starting from HEAD's tree
+            # means the commit records this change set and not
+            # whatever else happened to be staged.
+            index = self.repo.index
+            index.reset(self.repo.head.commit)
+            if add:
+                index.add(add)
+            if remove:
+                index.remove(remove, working_tree=False)
+            index.commit(message)
+            return
         self.repo.index.commit(message)
     
     def get_diff(self) -> str:

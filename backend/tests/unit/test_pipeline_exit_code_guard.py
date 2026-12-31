@@ -176,6 +176,24 @@ class _StubAgent:
     _preflight_test_command_skip = AutonomousAgent._preflight_test_command_skip
     _clean_test_command = AutonomousAgent._clean_test_command
     _looks_like_audit_task = AutonomousAgent._looks_like_audit_task
+    # The pre-flight resolves the tree it runs the command in through
+    # ``_attempt_project_dir``: the attempt's own private copy while one
+    # is active, and the project tree otherwise.  A stand-in that binds
+    # the pre-flight unbound has to carry that resolution with it —
+    # without it the real method raises ``AttributeError`` and the
+    # pre-flight's verdict never gets computed.
+    _active_workspace = AutonomousAgent._active_workspace
+    _attempt_project_dir = AutonomousAgent._attempt_project_dir
+    _task_project_dir = AutonomousAgent._task_project_dir
+    # The pre-flight runs its command on a clean copy of the tree, so it
+    # asks the agent for one.  ``_plan_dir`` is the only other thing
+    # that method reads, and it answers ``None`` for a stand-in with no
+    # task manager — which puts the copy under the system temp
+    # directory.  The suite pins ``PDT_TASK_WORKSPACE=off``, so the copy
+    # is disabled and the command runs in the project tree exactly as it
+    # did before this method existed.
+    _create_preflight_workspace = AutonomousAgent._create_preflight_workspace
+    _plan_dir = AutonomousAgent._plan_dir
     _AUDIT_TASK_KEYWORDS = AutonomousAgent._AUDIT_TASK_KEYWORDS
     _PREFLIGHT_TEST_TIMEOUT_SEC = AutonomousAgent._PREFLIGHT_TEST_TIMEOUT_SEC
 

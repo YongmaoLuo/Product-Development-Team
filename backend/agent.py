@@ -19,7 +19,7 @@ import logging
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Mapping, Optional, List, Dict, Any, Set, Union, Iterable
+from typing import Callable, Mapping, Optional, List, Dict, Any, Set, Tuple, Union, Iterable
 
 # Module-level logger — surfaces provider-fallback resolution to
 # backend.log (or any Python logging handler). Distinct from
@@ -34,10 +34,12 @@ from coding_tool import (
     ClaudeCodingTool,
     VendorCCodingTool,
     ApiError,
+    DispatchProcessHolder,
     HardTimeoutError,
     JsonSession,
     SceneProviderUnavailable,
     CAPACITY_WAIT_REASONS,
+    dispatch_scope,
     is_capacity_error,
     query_in_session,
 )
@@ -82,7 +84,23 @@ from attempt_rollback import (
     format_rollback_failure,
     rollback_attempt,
 )
+# 2026-12-31 — the per-attempt private workspace.  A leaf module
+# (stdlib only): it copies the project tree with ``git-cow`` so that
+# every task attempt works in a tree of its own, and it exports that
+# tree's change set as a patch the executor lands back.  Importing it
+# here carries no cycle risk — it does not import this module.
+from task_workspace import (
+    TaskWorkspace,
+    WorkspacePatchError,
+    create_task_workspace,
+    default_workspace_root,
+    land_workspace_patch,
+    landing_scope,
+    revert_workspace_patch,
+    workspace_patch,
+)
 from usage_registry import plan_usage_context
+from utils.process import kill_process_group
 from task_manager import TaskManager, CycleInTaskGraph
 from executor import Executor
 from config_paths import resolve_state_db_path
@@ -144,6 +162,7 @@ from file_lock_protocol import (
     TIMED_OUT,
     fallback_locks_dir,
     locks_dir_for_plan,
+    socket_path,
 )
 from task_repository import TaskRepository, ConflictError, ValidationError
 from plan_sessions import (
@@ -211,6 +230,20 @@ _capacity_wait_clock = time.monotonic
 #: execution brief and the verification brief would then name different
 #: files and work from different versions of the same facts.
 _context_pack_lock = threading.Lock()
+
+
+#: The attempt in flight in THIS thread.
+#:
+#: The tasks of one layer are dispatched concurrently, and each of them
+#: runs in its own thread of the SAME agent — so "which attempt is
+#: this?" cannot be an attribute of the agent.  It is per-thread state,
+#: which is exactly the shape of the question: one thread runs one
+#: attempt at a time.
+#:
+#: It is module-level rather than an attribute of the agent so that the
+#: agents built by the test skeletons (``AutonomousAgent.__new__`` with
+#: no ``__init__``) get the same behaviour as the real ones.
+_ATTEMPT_STATE = threading.local()
 
 # Re-export ``INLINE_SPEC_CODE_REVIEW_PROMPT`` so existing call sites
 # that wrote ``from agent import INLINE_SPEC_CODE_REVIEW_PROMPT`` keep
@@ -9172,8 +9205,15 @@ class AutonomousAgent:
             return result
 
     def _execute_task_with_retry(self, task: SubTask, max_retries: int = 5, timeout: Optional[int] = None) -> bool:
-        """
-        Execute a task with retry mechanism.
+        """Execute a task with retry mechanism.
+
+        The attempt's private workspace is destroyed on the way out,
+        whatever the attempt did: a successful attempt's change set has
+        been landed in the project tree by then, and a failed attempt's
+        copy is exactly what must NOT be left behind.  The body lives in
+        :meth:`_execute_task_with_retry_inner` so that this guarantee
+        does not depend on every exit path of a long method remembering
+        to clean up.
 
         Args:
             task: Task to execute
@@ -9202,6 +9242,21 @@ class AutonomousAgent:
         # routed to. The dispatch writes the file that actually reaches
         # ``claude --settings`` once routing has chosen. ``write_tmp_settings``
         # is idempotent in producing a new path each call (uuid4).
+        #
+        # 2026-12-31 — this call lives in the WRAPPER, not in
+        # ``_execute_task_with_retry_inner``, and it is load-bearing there.
+        # The wrapper is the per-TASK entry point: the call has to happen
+        # once per task, before the retry loop, so two tasks dispatched
+        # close together never share one tmpfile. The inner method is
+        # also per task (the wrapper calls it exactly once), so the
+        # guarantee is the same either way — but the contract test
+        # ``test_agent_write_tmp_settings_fix.py`` pins the call to
+        # ``_execute_task_with_retry`` and to its first few top-level
+        # statements, because that is the function whose shape says
+        # "one call per task". A call that lived only in the inner
+        # method would be invisible to that contract, and the contract
+        # is what keeps the per-task tmpfile from silently becoming a
+        # shared one.
         if getattr(self, "subagent_cfg", None) is not None:
             try:
                 new_settings_path = self.subagent_cfg.write_tmp_settings(
@@ -9214,7 +9269,26 @@ class AutonomousAgent:
                 # want a transient FS error to abort the task
                 # loop; the next attempt will retry the write.
                 pass
+        try:
+            return self._execute_task_with_retry_inner(
+                task, max_retries=max_retries, timeout=timeout
+            )
+        finally:
+            self._stop_attempt_process()
+            self._end_attempt_workspace()
 
+    def _execute_task_with_retry_inner(self, task: SubTask, max_retries: int = 5, timeout: Optional[int] = None) -> bool:
+        """
+        Execute a task with retry mechanism.
+
+        Args:
+            task: Task to execute
+            max_retries: Maximum number of retry attempts per run
+            timeout: Timeout for AI queries
+
+        Returns:
+            True if task completed successfully, False if it failed.
+        """
         task_start_time = time.monotonic()
 
         # 2026-08-24 dual-criterion rule, per the project's CLAUDE.md:
@@ -9398,6 +9472,40 @@ class AutonomousAgent:
                 # attempt's own refusal would already be in the file
                 # together with the previous attempt's.
                 self._take_undeclared_writes(task.id)
+                # 2026-12-31 — this attempt works in a private copy of
+                # the project tree.
+                #
+                # The copy is what makes "the change set THIS attempt
+                # produced" a question with an answer: the attempt's
+                # tree holds the attempt's changes and nobody else's.
+                # Without it the executor cannot tell them apart, which
+                # is how a sibling's repair was rolled back as if it
+                # were this task's overstep, and how a dirty tree made
+                # the next layer's pre-flight skip a task that had
+                # never been done.
+                #
+                # The copy is made per ATTEMPT: attempt 2 must not
+                # start from attempt 1's leftovers.  It is destroyed
+                # when the attempt ends — see
+                # :meth:`_execute_task_with_retry`.
+                # The dispatch's own process handle.  The coding tool
+                # is shared by every task of the layer, so the child it
+                # spawns is not identifiable by the tool; this holder
+                # is per attempt, so a timeout can stop THIS attempt's
+                # child without touching a sibling's.
+                #
+                # The PREVIOUS attempt's child is stopped FIRST.  A
+                # timed-out attempt leaves a sub-agent that keeps
+                # writing, and the holder is about to be replaced — so
+                # without this the abandoned child would keep running
+                # for the rest of the task's budget, writing into a
+                # copy nobody reads any more.  Stopping it before the
+                # copy is replaced is what keeps it from writing into
+                # the copy that is about to be made.
+                self._stop_attempt_process()
+                workspace = self._begin_attempt_workspace(task, attempt + 1)
+                attempt_process = DispatchProcessHolder()
+                _ATTEMPT_STATE.process_holder = attempt_process
                 print(f"\n--- Processing Task [{task.id}] (Attempt {attempt + 1}/{attempt_bound}): {task.title} ---")
                 if self.logger:
                     self.logger.info("task_started", f"Processing Task [{task.id}] attempt {attempt + 1}/{attempt_bound}",
@@ -9628,6 +9736,38 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     self.logger, task.id, task_session, attempt + 1
                 )
 
+                # 2026-12-31 — the dispatch runs in the attempt's own
+                # tree.
+                #
+                # The scope publishes three things for the duration of
+                # the dispatch: the working directory (the attempt's
+                # private copy), the lock-broker socket (the PROJECT's
+                # — the broker's keys are project-relative, and the
+                # executor holds the same keys) and the holder the
+                # dispatch records its child in (so a timeout can stop
+                # THIS attempt's child and not a sibling's).
+                #
+                # The socket is the PROJECT's, derived from the
+                # project's path and NOT from the copy's: the broker
+                # binds the project-derived socket (see
+                # ``file_lock_broker``), and a socket derived from the
+                # copy would name a broker that does not exist — and
+                # the guard treats a missing socket as "no lock layer",
+                # which allows every edit.
+                attempt_scope = dispatch_scope(
+                    cwd=(
+                        str(workspace.path)
+                        if workspace.enabled and workspace.path
+                        else None
+                    ),
+                    lock_broker=(
+                        str(socket_path(self.project_dir))
+                        if workspace.enabled
+                        else None
+                    ),
+                    process_holder=attempt_process,
+                )
+
                 try:
                     if previous_timeout:
                         print("Previous timeout detected, using background execution...")
@@ -9640,38 +9780,40 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         # refusal is waited out and the SAME attempt
                         # makes the call again; the task's retry budget
                         # is not spent on the provider's behalf.
-                        coder_response = self._query_with_capacity_wait(
-                            lambda: query_in_session(
-                                self.coding_tool, task_session,
-                                context,
-                                system_instruction=coder_prompt,
-                                # 2026-09-15: the execution-phase
-                                # LLM call uses the SAME unified budget as every
-                                # other call — 900s of stdout silence / 1800s idle
-                                # pipe / the layer's 1-hour ceiling — so no
-                                # per-call ``timeout`` is passed on either branch.
-                                # ``EXECUTOR_TASK_TIMEOUT`` no longer caps the LLM
-                                # call (see the note at its definition).
-                                model_type=task.model_type,
+                        with attempt_scope:
+                            coder_response = self._query_with_capacity_wait(
+                                lambda: query_in_session(
+                                    self.coding_tool, task_session,
+                                    context,
+                                    system_instruction=coder_prompt,
+                                    # 2026-09-15: the execution-phase
+                                    # LLM call uses the SAME unified budget as every
+                                    # other call — 900s of stdout silence / 1800s idle
+                                    # pipe / the layer's 1-hour ceiling — so no
+                                    # per-call ``timeout`` is passed on either branch.
+                                    # ``EXECUTOR_TASK_TIMEOUT`` no longer caps the LLM
+                                    # call (see the note at its definition).
+                                    model_type=task.model_type,
+                                    scene="execution",
+                                ),
+                                task,
+                                (attempt + 1, attempt_bound),
                                 scene="execution",
-                            ),
-                            task,
-                            (attempt + 1, attempt_bound),
-                            scene="execution",
-                        )
+                            )
                     else:
-                        coder_response = self._query_with_capacity_wait(
-                            lambda: query_in_session(
-                                self.coding_tool, task_session,
-                                context,
-                                system_instruction=coder_prompt,
-                                model_type=task.model_type,
+                        with attempt_scope:
+                            coder_response = self._query_with_capacity_wait(
+                                lambda: query_in_session(
+                                    self.coding_tool, task_session,
+                                    context,
+                                    system_instruction=coder_prompt,
+                                    model_type=task.model_type,
+                                    scene="execution",
+                                ),
+                                task,
+                                (attempt + 1, attempt_bound),
                                 scene="execution",
-                            ),
-                            task,
-                            (attempt + 1, attempt_bound),
-                            scene="execution",
-                        )
+                            )
                     # Observable proof that the retry re-opened the same
                     # conversation: one session id per task, carried
                     # across attempts. The helper writes the shape, so
@@ -10010,7 +10152,9 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 changed_files = []
                 if files_to_write:
                     for path, content in files_to_write.items():
-                        full_path = self.project_dir / path
+                        # The attempt's own tree — the copy the
+                        # sub-agent worked in, not the project.
+                        full_path = self._attempt_project_dir(task) / path
                         full_path.parent.mkdir(parents=True, exist_ok=True)
                         with open(full_path, "w") as f:
                             f.write(content)
@@ -10018,7 +10162,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         print(f"Wrote {path}")
                 else:
                     # Claude Code may have written files directly — detect via git
-                    git_changed = self.git_manager.get_changed_files()
+                    git_changed = self._attempt_git_manager().get_changed_files()
                     if git_changed:
                         changed_files = git_changed
                         print(f"Detected {len(git_changed)} files changed by coding tool directly.")
@@ -10272,6 +10416,14 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     report_text = ""
                     report_abs = ""
                     if is_report:
+                        # The report's path is resolved against the
+                        # task's own project dir (``resolve_report_path``
+                        # prefers it), and the sub-agent was told to
+                        # write it there — so it is read from there
+                        # too.  A report task's deliverable is a FILE,
+                        # not a code change: it is not part of the
+                        # attempt's change set and is not landed with
+                        # the patch.
                         report_ok, report_text, report_abs = (
                             read_report_deliverable(task, self.project_dir)
                         )
@@ -10807,6 +10959,58 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         )
                         return False
 
+                    # 2026-12-31 — land the attempt's change set in the
+                    # PROJECT tree, before the task is recorded as
+                    # completed.
+                    #
+                    # The attempt worked in a private copy; the project
+                    # tree has not seen a byte of it yet.  The change
+                    # set is applied here, under a lock, so the
+                    # checkpoint commit below records exactly what this
+                    # attempt produced — and only that.
+                    #
+                    # A landing that cannot be applied is a failed
+                    # attempt: the project tree is unchanged, so there
+                    # is nothing to commit and nothing to claim.  The
+                    # next attempt gets a fresh copy of the project as
+                    # it is NOW, which is the whole point of a copy per
+                    # attempt.
+                    landed_paths: List[str] = []
+                    if workspace.enabled and workspace.path:
+                        landed_ok, landed_paths, land_detail = (
+                            self._land_attempt_workspace(task, workspace)
+                        )
+                        if not landed_ok:
+                            error_msg = (
+                                "task_workspace_land_failed: the attempt's "
+                                "change set could not be applied to the "
+                                f"project tree ({land_detail}); the project "
+                                "tree is unchanged"
+                            )
+                            self.retry_manager.record_attempt(
+                                task.id, error_msg, False,
+                            )
+                            if self.logger:
+                                self.logger.warning(
+                                    "task_workspace_land_failed",
+                                    (
+                                        f"Task [{task.id}]: the attempt's "
+                                        f"change set could not be applied "
+                                        f"to the project tree"
+                                    ),
+                                    task_id=task.id,
+                                    data={
+                                        "detail": land_detail[:500],
+                                        "attempt": attempt + 1,
+                                    },
+                                )
+                            if attempt < max_retries - 1:
+                                continue
+                            self.task_manager.record_task_failure(
+                                task.id, error_msg,
+                            )
+                            return False
+
                     # 2026-09-10 fix: single write path. v4 splits
                     # ``plan_execution.task_progress`` JSON column
                     # into a proper ``plan_tasks`` table; both
@@ -10830,17 +11034,24 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     # is still defined for legacy callers but no longer
                     # called here.
                     self.task_manager.update_task_status(task.id, "completed")
-                    # The boundary: the task is done, so say so.  The
-                    # fact is what writes the row.
-                    self._record_task_boundary(FACT_TASK_COMPLETED, task)
-                    # Same-id loop guard bookkeeping: count how many
-                    # times each task_id has completed in this session
-                    # so the dispatcher can detect re-execution of an
-                    # already-completed task.
-                    self._session_task_completed_counts[task.id] = (
-                        self._session_task_completed_counts.get(task.id, 0) + 1
-                    )
-                    self.retry_manager.reset_state(task.id)
+                    # The boundary, the same-id bookkeeping and the retry
+                    # reset are written AFTER the checkpoint commit has
+                    # been decided — see the commit block below.  They
+                    # are all claims that the task is DONE, and a
+                    # checkpoint commit the repository's own rule
+                    # refuses leaves the attempt with nothing
+                    # delivered: the landing is undone and no commit
+                    # records it.  A "task_completed" fact written for
+                    # it would tell the restart audit the task produced
+                    # something, and the same-id counter would restore
+                    # "completed" from the session — so neither may be
+                    # claimed before the commit says so.
+                    #
+                    # The status write stays HERE, ahead of the commit:
+                    # its order relative to the commit-SHA writeback is
+                    # the one the write contract pins
+                    # (``update_task_status(completed)`` then
+                    # ``update_task_commit_sha``).
 
                     # Commit with task checkpoint format.
                     #
@@ -10863,6 +11074,17 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     # A report task that DID change project files still
                     # commits them — the carve-out is "no diff to commit",
                     # not "report tasks never commit".
+                    # 2026-12-31 — what "there is nothing to commit"
+                    # means depends on where the attempt worked.  With a
+                    # private workspace the attempt's change set is
+                    # what was LANDED, so the landed paths are the
+                    # question; without one the question is still the
+                    # project tree's own state.
+                    nothing_to_commit = (
+                        not landed_paths
+                        if (workspace.enabled and workspace.path)
+                        else not self._has_uncommitted_changes(task)
+                    )
                     if is_report and not changed_files:
                         print(
                             f"No repo changes to commit (report task: "
@@ -10889,7 +11111,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                     task_id=task.id,
                                     data={"error": str(store_exc)[:200]},
                                 )
-                    elif not self._has_uncommitted_changes(task):
+                    elif nothing_to_commit:
                         # 2026-12-22 — the same empty-checkpoint-commit
                         # hazard the report carve-out above describes,
                         # reached by a different route: the sub-agent
@@ -11051,8 +11273,130 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                         },
                                     )
                     else:
-                        self._commit_task_changes(task, changed_files)
-                        print("Changes committed.")
+                        # 2026-12-31 — with a private workspace the
+                        # change set was landed into the project tree,
+                        # and the checkpoint commit records exactly
+                        # those paths.  ``git add -A`` would stage
+                        # whatever else the project tree happens to
+                        # hold — a sibling's file, say.
+                        committed = self._commit_task_changes(
+                            task,
+                            changed_files,
+                            commit_paths=(
+                                landed_paths
+                                if workspace.enabled and workspace.path
+                                else None
+                            ),
+                        )
+                        if committed is False and landed_paths:
+                            # The checkpoint commit was refused (the
+                            # repository's own commit-message rule, or
+                            # a git failure).  The landing is undone, so
+                            # the project tree is left exactly as it
+                            # was before this attempt: a change set
+                            # that no commit records and that no later
+                            # commit picks up would otherwise sit in
+                            # the tree forever.
+                            revert_ok, revert_detail = (
+                                self._revert_landed_workspace(
+                                    task, workspace
+                                )
+                            )
+                            if not revert_ok:
+                                failure_reason = (
+                                    "the checkpoint commit was refused and "
+                                    "the change set it recorded could not "
+                                    f"be undone ({revert_detail})"
+                                )
+                                if self.logger:
+                                    self.logger.error(
+                                        "task_workspace_land_revert_failed",
+                                        (
+                                            f"Task [{task.id}]: the attempt's "
+                                            f"change set was landed but its "
+                                            f"checkpoint commit was refused, "
+                                            f"and the landing could not be "
+                                            f"undone ({revert_detail}); the "
+                                            f"project tree still holds it"
+                                        ),
+                                        task_id=task.id,
+                                        data={
+                                            "detail": revert_detail[:500],
+                                            "paths": landed_paths[:20],
+                                        },
+                                    )
+                            else:
+                                failure_reason = (
+                                    "the checkpoint commit was refused, so "
+                                    "the attempt's change set was undone and "
+                                    "nothing was delivered"
+                                )
+                                if self.logger:
+                                    self.logger.error(
+                                        "task_workspace_land_reverted",
+                                        (
+                                            f"Task [{task.id}]: the attempt's "
+                                            f"change set was landed but its "
+                                            f"checkpoint commit was refused, "
+                                            f"so the landing was undone; the "
+                                            f"project tree is unchanged"
+                                        ),
+                                        task_id=task.id,
+                                        data={"paths": landed_paths[:20]},
+                                    )
+                            # The attempt delivered NOTHING: its change
+                            # set is in no commit, and — unless the
+                            # revert itself failed — in no tree either.
+                            # So the task did not complete, and the
+                            # verdict has to say so.  A row that says
+                            # "completed" with no commit and no files is
+                            # exactly the empty-diff case the restart
+                            # audit reads as "this task produced
+                            # nothing", except that nothing would ever
+                            # run it again.
+                            #
+                            # The completion write above is undone by
+                            # this failure write, no completion fact is
+                            # written, and the attempt reports failure.
+                            self.task_manager.record_task_failure(
+                                task.id, failure_reason,
+                            )
+                            if self.logger:
+                                self.logger.error(
+                                    "task_checkpoint_commit_refused",
+                                    (
+                                        f"Task [{task.id}]: the attempt's "
+                                        f"checkpoint commit was refused, so "
+                                        f"the attempt delivered nothing and "
+                                        f"is reported as failed: "
+                                        f"{failure_reason}"
+                                    ),
+                                    task_id=task.id,
+                                    data={
+                                        "reason": failure_reason[:500],
+                                        "paths": landed_paths[:20],
+                                    },
+                                )
+                            return False
+                        else:
+                            print("Changes committed.")
+                    # The task is done — and only now is that true.  The
+                    # commit above is what makes it true: the change set
+                    # is either in a commit of the project tree or it is
+                    # nowhere at all, and the second case returns failure
+                    # above without ever reaching this point.
+                    #
+                    # The boundary: the task is done, so say so.  The
+                    # fact is what writes the row.
+                    self._record_task_boundary(FACT_TASK_COMPLETED, task)
+                    # Same-id loop guard bookkeeping: count how many
+                    # times each task_id has completed in this session
+                    # so the dispatcher can detect re-execution of an
+                    # already-completed task.
+                    self._session_task_completed_counts[task.id] = (
+                        self._session_task_completed_counts.get(task.id, 0) + 1
+                    )
+                    self.retry_manager.reset_state(task.id)
                     duration = int(time.monotonic() - task_start_time)
                     if self.logger:
                         self.logger.info("task_completed",
@@ -11102,7 +11446,8 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     # there may rewrite ``error_msg``; this one only
                     # answers "may this task be run again?".
                     failure_class = classify_failure(
-                        error_msg, project_dir=self.project_dir,
+                        error_msg,
+                        project_dir=self._attempt_project_dir(task),
                     )
                     fail_only = (
                         failure_class.remedy == REVERIFY_WITH_MORE_BUDGET
@@ -11499,11 +11844,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             or self._looks_like_audit_task(task)
         ):
             return None
-        project_dir = (
-            Path(task.project_dir)
-            if getattr(task, "project_dir", None)
-            else self.project_dir
-        )
+        project_dir = self._attempt_project_dir(task)
         if not project_dir or not Path(project_dir).exists():
             return None
         clean_cmd = self._clean_test_command(test_command)
@@ -11546,15 +11887,35 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     pass
             return None
 
+        # 2026-12-31 — the pre-flight runs on a CLEAN private copy.
+        #
+        # The pre-flight asks "is the work already done?".  Asked of a
+        # dirty tree, the answer is about somebody's leftovers: a task
+        # whose ``test_command`` exits 0 because a SIBLING's
+        # uncommitted change happens to satisfy it is skipped as
+        # "already done", never spawns a sub-agent, and never commits
+        # anything.  That is how a whole layer of tasks was marked
+        # completed without a single commit.
+        #
+        # A clean copy at HEAD answers the question about the project's
+        # own state, which is the question the pre-flight is for.  The
+        # copy is thrown away right after: the pre-flight produces a
+        # verdict, not a change.
+        workspace = self._create_preflight_workspace(task)
+        run_dir = (
+            Path(workspace.path) if workspace.enabled else project_dir
+        )
         try:
             proc = run_bounded(
                 clean_cmd,
-                cwd=str(project_dir),
+                cwd=str(run_dir),
                 text=True,
                 timeout=self._PREFLIGHT_TEST_TIMEOUT_SEC,
             )
         except (subprocess.TimeoutExpired, OSError):
             return None
+        finally:
+            workspace.destroy()
         if proc.returncode != 0:
             return False
 
@@ -11951,7 +12312,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         # The task's project_dir is the authoritative place to run tests:
         # the subagent wrote its code there, so the tests must run there
         # too — not in the framework's own checkout.
-        project_dir = Path(task.project_dir) if task.project_dir else self.project_dir
+        #
+        # 2026-12-31 — "there" is the attempt's own copy of the tree
+        # while one is active. The verification has to judge the code
+        # the attempt actually wrote, and that code lives in the copy.
+        project_dir = self._attempt_project_dir(task)
         if not project_dir or not Path(project_dir).exists():
             reason = (
                 f"Cannot cross-verify: project_dir {project_dir!r} does not exist. "
@@ -12905,13 +13270,23 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 )
             return False
 
-    def _commit_task_changes(self, task: SubTask, changed_files: List[str]):
+    def _commit_task_changes(
+        self,
+        task: SubTask,
+        changed_files: List[str],
+        commit_paths: Optional[List[str]] = None,
+    ):
         """
         Commit changes with task checkpoint format.
 
         Args:
             task: Completed task
             changed_files: List of changed file paths
+            commit_paths: The paths to commit, or ``None`` to commit
+                whatever the tree holds.  A task attempt that worked in
+                a private copy landed its change set into the project
+                tree; committing exactly those paths keeps a sibling's
+                file out of this task's checkpoint commit.
 
         Why the trailing ``rev_parse`` + ``update_task_commit_sha``
         block exists (2026-09-11 plan): previously this method only
@@ -12982,10 +13357,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         #
         # The executor is therefore held to the SAME rule, by running the
         # SAME script: no second copy of the rule, so no second copy to
-        # drift. A rejected message is not committed -- the changes stay
-        # in the working tree and the next commit picks them up, so
-        # nothing is lost -- and the refusal is logged, because a
-        # refusal nobody can see is indistinguishable from a hang.
+        # drift. A rejected message is not committed -- and, on the
+        # workspace path, the LANDING is undone as well, so the project
+        # tree is left exactly as it was before the attempt.  The
+        # refusal is logged, because a refusal nobody can see is
+        # indistinguishable from a hang.
         # The limitation belongs next to the code, not only in a report:
         # this guard covers the one call site every task commit passes
         # through today. A second call site of ``GitManager.commit`` —
@@ -12995,35 +13371,83 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         # caller has to repeat it.
         violation = self._commit_message_violation(commit_message)
         if violation is not None:
+            # 2026-12-31 — the message has to say what actually happens
+            # to the change set, and that depends on the path.  Without
+            # a private workspace the change set is in the project
+            # tree's working tree, where it stays and the next commit
+            # picks it up.  WITH one, the change set was LANDED into the
+            # project tree and the caller undoes that landing, so the
+            # tree is left as it was before the attempt.  Saying "the
+            # changes stay in the working tree" on that path describes
+            # something that no longer happens.
+            landed = bool(commit_paths)
             if self.logger:
                 self.logger.error(
                     "task_commit_message_rejected",
                     (
                         f"Refused to create the checkpoint commit for task "
                         f"[{task.id}]: the repository's commit-message rule "
-                        f"rejects it. The changes stay in the working tree."
+                        f"rejects it. "
+                        + (
+                            "The change set that was landed is undone, so "
+                            "the project tree is left as it was before the "
+                            "attempt."
+                            if landed
+                            else "The changes stay in the working tree."
+                        )
                     ),
                     task_id=task.id,
                     data={"violation": violation[:1000]},
                 )
             return False
 
-        self.git_manager.commit(commit_message)
-        # Write back the resulting commit SHA so the per-task row in
-        # ``plan_tasks`` (and ``runtime_overrides``) reflects the git
-        # reality. This was the missing piece that left 108/108
-        # completed rows with ``commit_sha IS NULL``.
-        try:
-            sha = self.git_manager.rev_parse("HEAD")
-        except Exception as rev_exc:  # noqa: BLE001
-            sha = None
-            if self.logger:
-                self.logger.warning(
-                    "task_commit_sha_rev_parse_failed",
-                    f"Could not read HEAD commit SHA for task [{task.id}]: {rev_exc}",
-                    task_id=task.id,
-                    data={"error": str(rev_exc)[:200]},
-                )
+        # 2026-12-31 — the commit AND the read of the SHA it produced
+        # are ONE exclusive operation on the project tree.
+        #
+        # The project tree's HEAD is shared state too.  Two attempts of
+        # one layer commit into the same tree; if A releases the lock
+        # after committing and reads HEAD afterwards, B may have
+        # committed in between — and A would read B's SHA and write it
+        # into A's ``commit_sha`` row.  The row would then point at
+        # another task's work, which is exactly the kind of drift the
+        # per-task SHA exists to prevent.  So the read happens inside
+        # the same lock as the commit that produced it.
+        #
+        # The lock is the same one the landing takes (see
+        # ``task_workspace.landing_scope``), held for the two
+        # operations separately: the landing and the commit are
+        # separate steps of the attempt's tail, and holding one lock
+        # across both would keep the project tree busy for the whole
+        # of it.
+        with landing_scope(self._landing_lock_file()):
+            if commit_paths is not None:
+                # 2026-12-31 — staging and committing are ONE exclusive
+                # operation on the project tree.
+                #
+                # The index of the project tree is shared state.  Two
+                # attempts of one layer land their change sets into that
+                # same tree, and each commit stages its own paths; if one
+                # attempt staged while the other staged, the first commit
+                # would carry the second attempt's files, and one task's
+                # checkpoint would record another task's work.
+                self.git_manager.commit_staged(commit_message, commit_paths)
+            else:
+                self.git_manager.commit(commit_message)
+            # Write back the resulting commit SHA so the per-task row in
+            # ``plan_tasks`` (and ``runtime_overrides``) reflects the git
+            # reality. This was the missing piece that left 108/108
+            # completed rows with ``commit_sha IS NULL``.
+            try:
+                sha = self.git_manager.rev_parse("HEAD")
+            except Exception as rev_exc:  # noqa: BLE001
+                sha = None
+                if self.logger:
+                    self.logger.warning(
+                        "task_commit_sha_rev_parse_failed",
+                        f"Could not read HEAD commit SHA for task [{task.id}]: {rev_exc}",
+                        task_id=task.id,
+                        data={"error": str(rev_exc)[:200]},
+                    )
         if sha:
             try:
                 self.task_manager.update_task_commit_sha(task.id, sha)
@@ -13075,11 +13499,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             and f != "__UNKNOWN_MODIFICATIONS__"
             and not f.startswith("__")
         ]
-        project_dir = (
-            Path(task.project_dir)
-            if getattr(task, "project_dir", None)
-            else self.project_dir
-        )
+        project_dir = self._attempt_project_dir(task)
         if not concrete:
             # No concrete declared files (empty / sentinel-only). Fall back
             # to git history: if this task already produced a ``[task-id]``
@@ -13141,11 +13561,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         import subprocess
 
         if project_dir is None:
-            project_dir = (
-                Path(task.project_dir)
-                if getattr(task, "project_dir", None)
-                else self.project_dir
-            )
+            project_dir = self._attempt_project_dir(task)
         if not project_dir or not Path(project_dir).exists():
             return None
         # A directory that is not a repository root has no history to
@@ -13520,7 +13936,15 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         # writeback and the empty-diff gate share can name — so the row
         # and the history cannot disagree about which commit is the
         # task's.
-        recorded = self._latest_task_commit_sha(task)
+        #
+        # The lookup is told WHICH repository to read: the marker commit
+        # was just written into ``repo_dir`` (the project's tree), so
+        # that is the history that has to name it.  Without that the
+        # lookup would resolve the tree on its own — the attempt's
+        # private copy while one is active — and the copy does not hold
+        # the marker commit, so the lookup would answer "no such
+        # commit" for a commit that was written a moment ago.
+        recorded = self._latest_task_commit_sha(task, project_dir=repo_dir)
         if recorded != sha:
             if self.logger:
                 self.logger.warning(
@@ -13574,11 +13998,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         import subprocess
 
         if project_dir is None:
-            project_dir = (
-                Path(task.project_dir)
-                if getattr(task, "project_dir", None)
-                else self.project_dir
-            )
+            project_dir = self._attempt_project_dir(task)
         if not project_dir or not Path(project_dir).exists():
             return False
         # 2026-12-22 — the subject has to START with the tag, not merely
@@ -13774,11 +14194,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         """
         import subprocess
 
-        project_dir = (
-            Path(task.project_dir)
-            if getattr(task, "project_dir", None)
-            else self.project_dir
-        )
+        project_dir = self._attempt_project_dir(task)
         if not project_dir or not Path(project_dir).exists():
             return ""
 
@@ -14250,6 +14666,347 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         except Exception:
             return []
 
+    # ------------------------------------------------------------------
+    # The attempt's private workspace (2026-12-31)
+    # ------------------------------------------------------------------
+    #
+    # Every task attempt runs in its own copy of the project tree, made
+    # with ``git-cow``.  The copy is what makes "the change set THIS
+    # attempt produced" a thing the executor can compute: the attempt's
+    # tree holds the attempt's changes and nobody else's, so an
+    # undeclared-write rollback cannot reach a sibling's work, and a
+    # failed attempt leaves the project tree untouched.
+    #
+    # The copy is made per ATTEMPT, not per task: attempt 2 must not
+    # start from attempt 1's leftovers.  It is destroyed when the
+    # attempt ends — after a success the change set has been landed, and
+    # after a failure there is nothing to keep.
+    #
+    # Everything below degrades: when ``git-cow`` is missing, refuses,
+    # or the project is not a repository, the workspace is simply not
+    # enabled and the attempt runs in the project directory exactly as
+    # it did before.  A missing optimisation must not fail a run.
+
+    def _active_workspace(self) -> Optional[TaskWorkspace]:
+        """The workspace of the attempt in flight in this thread."""
+        return getattr(_ATTEMPT_STATE, "workspace", None)
+
+    def _attempt_project_dir(self, task=None) -> Path:
+        """The tree this attempt's work happens in.
+
+        The attempt's private copy while one is active; the project's
+        own directory otherwise.  Every helper that asks "what did this
+        attempt change?" asks it of THIS tree.
+        """
+        workspace = self._active_workspace()
+        if workspace is not None and workspace.enabled and workspace.path:
+            return Path(workspace.path)
+        return self._task_project_dir(task)
+
+    def _task_project_dir(self, task=None) -> Path:
+        """The tree this task's declaration is read against.
+
+        A task may name its own workspace (``task.project_dir``); when
+        it does not, the agent's own project directory is the answer.
+        This is the rule the per-task checks — the declared-files gate,
+        the undeclared-write probe, the pre-flight — have always used.
+
+        It is NOT the executor's own project tree: the lock broker's
+        socket, the checkpoint commit and the sub-agent's working
+        directory are all bound to ``self.project_dir``, and a task
+        that named a different workspace does not move them.
+        """
+        project_dir = (
+            getattr(task, "project_dir", None) if task is not None else None
+        )
+        if project_dir:
+            return Path(project_dir)
+        return Path(self.project_dir)
+
+    def _attempt_git_manager(self) -> "GitManager":
+        """A git manager bound to the attempt's tree.
+
+        The agent's own ``git_manager`` is bound to the project, and the
+        project is where the checkpoint commit is written — so it stays
+        that way.  Reading the attempt's change set is a different
+        question, and it is asked of the attempt's tree.
+        """
+        workspace = self._active_workspace()
+        if workspace is not None and workspace.enabled and workspace.path:
+            key = str(workspace.path)
+            managers = getattr(_ATTEMPT_STATE, "git_managers", None)
+            if managers is None:
+                managers = {}
+                _ATTEMPT_STATE.git_managers = managers
+            manager = managers.get(key)
+            if manager is None:
+                manager = GitManager(key)
+                managers[key] = manager
+            return manager
+        return self.git_manager
+
+    def _plan_dir(self) -> Optional[Path]:
+        """The plan's directory, when the executor knows one."""
+        tasks_file = getattr(
+            getattr(self, "task_manager", None), "tasks_file", None
+        )
+        if isinstance(tasks_file, (str, Path)) and str(tasks_file):
+            return Path(tasks_file).parent
+        return None
+
+    def _begin_attempt_workspace(
+        self, task, attempt: int,
+    ) -> TaskWorkspace:
+        """Create this attempt's private copy of the project tree.
+
+        The previous attempt's copy is destroyed first: it has served
+        its purpose (its change set was landed, or it was thrown away),
+        and leaving it on disk would fill the workspace root with the
+        debris of a long run.
+        """
+        previous = self._active_workspace()
+        if previous is not None:
+            previous.destroy()
+        # The copy is made of the AGENT's project tree, and so is the
+        # landing back into it and the checkpoint commit that records
+        # the landing.  All three have to name the same tree: the
+        # commit is written by the agent's own git manager, the broker
+        # binds the agent's own project dir, and the sub-agent's working
+        # directory is the one the coding tool was built with.  A copy
+        # of a different tree would be landed into a tree nothing
+        # records.
+        project_dir = Path(self.project_dir)
+        workspace = create_task_workspace(
+            project_dir=project_dir,
+            workspace_root=default_workspace_root(
+                self._plan_dir(), project_dir
+            ),
+            task_id=getattr(task, "id", "") or "",
+            attempt=attempt,
+        )
+        if not workspace.enabled:
+            if self.logger:
+                self.logger.warning(
+                    "task_workspace_unavailable",
+                    (
+                        f"Task [{getattr(task, 'id', '')}] attempt "
+                        f"{attempt} runs in the project directory: "
+                        f"{workspace.reason}"
+                    ),
+                    task_id=getattr(task, "id", ""),
+                    data={"attempt": attempt, "reason": workspace.reason},
+                )
+            log.warning(
+                "task_workspace_unavailable: %s", workspace.reason
+            )
+        else:
+            if self.logger:
+                self.logger.info(
+                    "task_workspace_created",
+                    (
+                        f"Task [{getattr(task, 'id', '')}] attempt "
+                        f"{attempt} runs in a private copy of the "
+                        f"project tree"
+                    ),
+                    task_id=getattr(task, "id", ""),
+                    data={
+                        "attempt": attempt,
+                        "path": str(workspace.path),
+                        "head": workspace.head,
+                    },
+                )
+        _ATTEMPT_STATE.workspace = workspace
+        return workspace
+
+    def _create_preflight_workspace(self, task) -> TaskWorkspace:
+        """A short-lived clean copy of the project, for the pre-flight.
+
+        It is NOT the attempt's workspace and does not become one: the
+        pre-flight runs before any attempt exists, it produces a
+        verdict rather than a change, and its copy is thrown away as
+        soon as the verdict is in.
+
+        The copy is of the agent's project tree — the same tree the
+        attempt's own copy is made of — so the pre-flight's verdict is
+        about the tree the attempt is going to work in.
+        """
+        project_dir = Path(self.project_dir)
+        return create_task_workspace(
+            project_dir=project_dir,
+            workspace_root=default_workspace_root(
+                self._plan_dir(), project_dir
+            ),
+            task_id=getattr(task, "id", "") or "",
+            attempt=0,
+        )
+
+    def _stop_attempt_process(self) -> None:
+        """Stop the sub-agent process THIS attempt started.
+
+        The coding tool is shared by every task of a layer, so the
+        child it spawns cannot be told apart by the tool: the
+        instance-level handle names whichever dispatch wrote last, and
+        stopping that would kill a SIBLING's sub-agent as well.  The
+        attempt's own holder names its own child, and this stops that
+        one and no other.
+
+        It matters because an attempt that is abandoned — a timeout
+        that cut the dispatch off, a layer that ran out of its ceiling
+        — leaves a child that keeps writing.  With a private workspace
+        those writes land in a copy that is about to be deleted, so
+        they cannot reach the project; stopping the child is what stops
+        the CPU, the file locks and the noise.
+
+        Best effort by construction: it never raises, because a cleanup
+        that crashes must not replace the failure it is cleaning up
+        after.
+        """
+        holder = getattr(_ATTEMPT_STATE, "process_holder", None)
+        _ATTEMPT_STATE.process_holder = None
+        if holder is None:
+            return
+        try:
+            process = holder.take()
+        except Exception:  # noqa: BLE001 - cleanup must not raise
+            return
+        if process is None:
+            return
+        try:
+            if process.poll() is not None:
+                return
+        except Exception:  # noqa: BLE001 - a dead handle is not a failure
+            return
+        shutdown = getattr(
+            getattr(self, "coding_tool", None), "_graceful_shutdown", None
+        )
+        try:
+            if callable(shutdown):
+                shutdown(process)
+            else:
+                # No graceful shutdown on this tool (the vendor CLIs have
+                # none).  The child was spawned with ``start_new_session``,
+                # so it LEADS its own process group — killing the leader
+                # alone leaves the CLI's own children running.  The group
+                # is what has to go.
+                kill_process_group(process)
+        except Exception:  # noqa: BLE001 - cleanup must not raise
+            pass
+
+    def _end_attempt_workspace(self) -> None:
+        """Destroy the attempt's copy and forget it."""
+        workspace = self._active_workspace()
+        if workspace is None:
+            return
+        workspace.destroy()
+        _ATTEMPT_STATE.workspace = None
+
+    def _landing_lock_file(self) -> Optional[Path]:
+        """The cross-process lock file that guards the project tree.
+
+        The in-process lock covers the threads of one executor; this
+        file covers a second executor process pointed at the same plan.
+        It lives beside the workspaces, under the plan's ``.pdt``.
+        """
+        plan_dir = self._plan_dir()
+        if not plan_dir:
+            return None
+        return Path(plan_dir) / ".pdt" / "task_ws" / ".landing.lock"
+
+    def _land_attempt_workspace(
+        self, task, workspace: TaskWorkspace,
+    ) -> Tuple[bool, List[str], str]:
+        """Bring a successful attempt's change set back to the project.
+
+        The copy's change set is exported as a patch and applied to the
+        project tree **under a lock**: the tree is one tree, and two
+        attempts of one layer must not write into it at the same time.
+
+        Returns ``(ok, landed_paths, detail)``.  ``ok`` is ``False``
+        when the patch could not be applied — the project tree is left
+        as it was, and the attempt fails.
+        """
+        if not workspace.enabled or not workspace.path:
+            return True, [], ""
+        baseline = workspace.head
+        try:
+            patch, paths = workspace_patch(workspace, baseline)
+        except WorkspacePatchError as exc:
+            # The change set could not be READ.  That is not "the attempt
+            # changed nothing": an unreadable change set reported as an
+            # empty one is the same silent shape as the accident this
+            # feature exists to prevent — a task marked completed with no
+            # commit and no work.  So the attempt fails, loudly.
+            return False, [], str(exc)
+        if not patch:
+            return True, [], ""
+        lock_file = self._landing_lock_file()
+        ok, detail = land_workspace_patch(
+            project_dir=Path(self.project_dir),
+            patch=patch,
+            paths=paths,
+            lock_file=lock_file,
+        )
+        if ok:
+            if self.logger:
+                self.logger.info(
+                    "task_workspace_landed",
+                    (
+                        f"Task [{getattr(task, 'id', '')}]: "
+                        f"{len(paths)} path(s) landed into the project "
+                        f"tree"
+                    ),
+                    task_id=getattr(task, "id", ""),
+                    data={"paths": paths[:20], "attempt": workspace.attempt},
+                )
+        else:
+            if self.logger:
+                self.logger.warning(
+                    "task_workspace_land_failed",
+                    (
+                        f"Task [{getattr(task, 'id', '')}]: the attempt's "
+                        f"change set could not be applied to the project "
+                        f"tree ({detail}); the tree is unchanged"
+                    ),
+                    task_id=getattr(task, "id", ""),
+                    data={"detail": detail[:500], "attempt": workspace.attempt},
+                )
+        return ok, paths, detail
+
+    def _revert_landed_workspace(
+        self, task, workspace: TaskWorkspace,
+    ) -> Tuple[bool, str]:
+        """Undo this attempt's landing of the project tree.
+
+        A landing is the attempt's change set applied to the project
+        tree's working tree.  The checkpoint commit that records it can
+        be refused — the repository's own commit-message rule rejects
+        the message, or git fails — and then the landed files would be
+        ORPHANED: the tree would hold a change set that no commit
+        records, and that no later commit picks up either, because the
+        later commit stages only its own paths.
+
+        So the landing is undone: the tree goes back to what it was
+        before the attempt, and the attempt's own copy — which still
+        holds the work — is destroyed with the attempt.  That is the
+        workspace's own rule applied to this case: a change set that
+        cannot be committed does not reach the project tree.
+
+        Returns ``(ok, detail)``.  ``ok`` is ``False`` when the revert
+        could not be applied — the tree then still holds the landing,
+        and the caller says so out loud.
+        """
+        if not workspace.enabled or not workspace.path:
+            return True, ""
+        if not workspace.patch:
+            return False, "the attempt's change set was not recorded"
+        ok, detail = revert_workspace_patch(
+            project_dir=Path(self.project_dir),
+            patch=workspace.patch,
+            paths=workspace.changed_paths,
+            lock_file=self._landing_lock_file(),
+        )
+        return ok, detail
+
     def _pdt_state_root(self, task) -> Path:
         """The directory this plan's ``.pdt/`` state lives under.
 
@@ -14336,11 +15093,23 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         subprocess, and this baseline is taken on the quota-park path,
         which must start none.  The store is plain file IO, so the whole
         path stays process-free.
+
+        2026-12-31 — with a private workspace active the baseline is
+        the COPY's HEAD, and the durable store is not consulted.  The
+        store exists because HEAD moves when the sub-agent commits its
+        own work, and the next attempt must not be handed a baseline
+        that contains it.  In a copy that cannot happen: the copy is
+        made per attempt, the previous attempt's copy is thrown away,
+        and the copy's HEAD is the project's HEAD at the moment the
+        copy was made.  The baseline is therefore already the right
+        one, and it is right *per attempt* rather than per task — which
+        is what the store's "recorded once" rule could not be, once a
+        sibling task may have landed a commit in between.
         """
-        project_dir = (
-            getattr(task, "project_dir", None)
-            or getattr(self, "project_dir", None)
-        )
+        workspace = self._active_workspace()
+        if workspace is not None and workspace.enabled and workspace.head:
+            return workspace.head
+        project_dir = self._attempt_project_dir(task)
         if not project_dir:
             return ""
         head = _read_git_head_sha(project_dir)
@@ -14392,7 +15161,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         """
         if not baseline:
             return []
-        project_dir = getattr(task, "project_dir", None) or self.project_dir
+        project_dir = self._attempt_project_dir(task)
         if not project_dir:
             return []
         try:
@@ -14535,7 +15304,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         """
         if not baseline or not paths:
             return set()
-        project_dir = getattr(task, "project_dir", None) or self.project_dir
+        project_dir = self._attempt_project_dir(task)
         if not project_dir:
             return set()
 
@@ -14700,7 +15469,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         """
         if not baseline or not paths:
             return set()
-        project_dir = getattr(task, "project_dir", None) or self.project_dir
+        project_dir = self._attempt_project_dir(task)
         if not project_dir:
             return set()
 
@@ -14838,7 +15607,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         return excess_declared_paths(
             [p for p in changed if _normalise_repo_path(p) not in excluded],
             _declared_modification_files(task),
-            file_claims.dir_probe(self.project_dir),
+            file_claims.dir_probe(self._attempt_project_dir(task)),
         )
 
     def _rollback_undeclared_writes(
@@ -14887,9 +15656,7 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         Returns:
             The failure text for the task.
         """
-        project_dir = (
-            getattr(task, "project_dir", None) or self.project_dir
-        )
+        project_dir = self._attempt_project_dir(task)
         try:
             result = rollback_attempt(
                 project_dir=project_dir,

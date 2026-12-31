@@ -115,13 +115,24 @@ _ABSENT_TREE = _Tree()
 #: the answer to "has this task committed anything before?".  It is a
 #: :class:`types.SimpleNamespace` rather than a real agent because the
 #: method under test is called unbound, with the stand-in as ``self``.
+#:
+#: ``_attempt_project_dir`` is the tree the gate looks in: the attempt's
+#: own private copy while one is active, and the project tree
+#: otherwise.  A deliverable the attempt has just written is in the
+#: copy, so the gate has to look there.
 _NO_PRIOR_COMMIT = SimpleNamespace(
     project_dir=_TREE,
     _task_has_prior_commit=lambda *args: False,
+    _attempt_project_dir=lambda task=None: (
+        getattr(task, "project_dir", None) or _TREE
+    ),
 )
 _PRIOR_COMMIT = SimpleNamespace(
     project_dir=_TREE,
     _task_has_prior_commit=lambda *args: True,
+    _attempt_project_dir=lambda task=None: (
+        getattr(task, "project_dir", None) or _TREE
+    ),
 )
 
 #: A task whose declared deliverables are both on disk.

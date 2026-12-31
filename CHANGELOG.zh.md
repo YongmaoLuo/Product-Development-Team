@@ -896,6 +896,27 @@
   计划详情页与只读端点照样看得到，库里没有决策行、没有消息、也没有答案可给。
 
 ### 判定语义变更
+- **每个 task attempt 现在都有自己的项目树副本（`backend/agent.py`）。**
+  同一个微层里的多个 task 以前共用同一个 worktree 并发跑：一个 task 未提交的改动
+  对另一个可见，一份回滚补丁会把兄弟任务刚写的文件回滚掉，pre-flight 的
+  `test_command` 还可能在脏树上通过、把一个根本没做过的任务直接跳过。现在每个
+  attempt 拿到一份私有的项目树副本（`backend/task_workspace.py`，git-cow 可用时
+  是写时复制克隆）；agent 的 cwd、未声明写入检查、attempt 基线、
+  pre-flight 与 attempt 回滚都在副本里跑（`backend/coding_tool.py`、
+  `backend/file_lock_cli.py`、`backend/git_manager.py`）。成功时把副本里的改动
+  串行提交回项目树，保留 `[task-<id>]` 检查点提交与 `commit_sha` 回写；失败或
+  超时则删掉副本、项目树不动、并停掉该 attempt 的进程。pre-flight 永远在干净
+  副本上跑，脏树再也不能让它跳过没做过的任务。副本做不出来的时候 —— git-cow
+  没装、拷贝失败、或那棵树不是 git 仓库 —— attempt 就照旧在项目树里跑，并记一条
+  warning；一个可选的优化不该让整轮跑不起来。
+- **task 的 `commit_sha` 又变回它自己的那个 commit（`backend/agent.py`）。**
+  项目树的 HEAD 是共享状态：同一层里的两个 attempt 提交进同一棵树，
+  在锁外读 HEAD 就可能读到兄弟任务的 commit，并把那个 SHA 写进本任务
+  的行里。现在 SHA 与产生它的 commit 在同一把锁里读。而被仓库自己的
+  commit-message 规则拒绝的检查点提交，也不再把它的改动集留在树里：
+  落回会被撤销，项目树回到 attempt 之前的样子。这样的 attempt 现在报失败、
+  不报完成 —— 这一行不会被留在 `completed`，也不会为它写下完成事实，
+  attempt 返回失败 —— 于是没有任何一行宣称一种没有提交记录过的交付。
 - **自己提交了交付物的任务，不再被读成「什么都没产出」的任务
   （`backend/agent.py`）。**
   子代理自己提交交付物时，工作树是干净的，于是执行器跳过自己的 checkpoint
