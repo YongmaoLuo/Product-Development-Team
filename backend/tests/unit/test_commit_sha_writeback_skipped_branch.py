@@ -24,8 +24,13 @@ So the rule this file pins down is:
 * a task whose deliverable the sub-agent committed itself still gets its
   ``commit_sha`` written — taken from the HISTORY, from the newest commit
   whose subject STARTS with ``[task-<id>]``;
-* and nothing else is written: a commit that is not tagged that way is
-  somebody else's, and HEAD is not a guess.
+* when the sub-agent's own commit does NOT carry that tag, the executor
+  writes a tagged checkpoint commit of its own for that work — so the
+  row names a commit that belongs to THIS task.  The sub-agent's
+  untagged commit is still not this task's commit: its own SHA is never
+  written back as the task's ``commit_sha``;
+* and nothing else is written: a task that committed nothing at all keeps
+  a NULL ``commit_sha``, and a checkpoint commit is not invented for it.
 
 The tests drive the REAL ``_execute_task_with_retry`` against a REAL
 (tmp) git repository, because a writeback that only exists in a copy of
@@ -35,6 +40,22 @@ gate.  ``_commit_task_changes`` is left REAL as well, so the test can
 tell the two possible sources of a SHA apart: an empty checkpoint commit
 of our own (which must NOT be created) versus the sub-agent's commit
 (which is the one that has to be recorded).
+
+Why the tagged checkpoint commit exists at all (2026-12-31)
+-----------------------------------------------------------
+A sub-agent that commits its own deliverable does not always tag the
+commit the way the executor tags its own: the subject was written by
+whoever wrote the commit, and a subject like ``implement the feature``
+leaves the task's row with no ``commit_sha`` at all.  A row with no
+``commit_sha`` and no other output evidence is what the restart audit
+reads as ``completed_empty`` — so the task is dispatched again, and a
+task that has already delivered is delivered again, and again.
+
+The fix is at the completion path, where the executor already knows that
+the working tree is clean BECAUSE the sub-agent committed: when no
+``[task-<id>]`` commit is in the history but the attempt did commit
+something, the executor writes one checkpoint commit of its own that
+carries the tag and names the commit it found.
 """
 
 from __future__ import annotations
@@ -218,6 +239,24 @@ def _written_shas(agent) -> list[tuple]:
     ]
 
 
+def _recorded_sha(agent, task_id: str) -> str:
+    """The single SHA written back for ``task_id``."""
+    written = [sha for written_id, sha in _written_shas(agent) if written_id == task_id]
+    assert len(written) == 1, (
+        f"expected exactly one writeback for {task_id}, got {_written_shas(agent)!r}"
+    )
+    return written[0]
+
+
+def _foreign_sha(repo: Path, subject: str) -> str:
+    """The SHA of the commit whose subject is exactly ``subject``."""
+    matches = [sha for sha, seen in _history(repo) if seen == subject]
+    assert len(matches) == 1, (
+        f"expected exactly one commit with subject {subject!r}, got {matches!r}"
+    )
+    return matches[0]
+
+
 def _head_sha(repo: Path) -> str:
     """The commit the repository is sitting on."""
     proc = subprocess.run(
@@ -240,6 +279,41 @@ def _commit_count(repo: Path) -> int:
         text=True,
     )
     return int(proc.stdout.strip())
+
+
+def _history(repo: Path) -> list[tuple[str, str]]:
+    """The repository's commits as ``(sha, subject)``, newest first.
+
+    The same view the executor's own lookup takes: ``%H`` and ``%s``,
+    separated by a NUL, one commit per line.
+    """
+    proc = subprocess.run(
+        ["git", "log", "--format=%H%x00%s"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    commits: list[tuple[str, str]] = []
+    for line in proc.stdout.split("\n"):
+        sha, sep, subject = line.partition("\x00")
+        if sep and sha.strip():
+            commits.append((sha.strip(), subject))
+    return commits
+
+
+def _commit_fields(repo: Path, sha: str) -> tuple[str, str, str]:
+    """The tree, the subject and the body of one commit."""
+    proc = subprocess.run(
+        ["git", "show", "--format=%T%x00%s%x00%b", "-s", sha],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    tree, _, rest = proc.stdout.partition("\x00")
+    subject, _, body = rest.partition("\x00")
+    return tree.strip(), subject, body
 
 
 # ---------------------------------------------------------------------------
@@ -399,13 +473,21 @@ def test_the_commit_is_looked_for_in_the_tasks_own_project_dir(
 # ---------------------------------------------------------------------------
 
 
-def test_an_untagged_commit_is_not_written_back(repo: Path):
-    """No ``[task-<id>]`` commit → nothing is written.
+def test_an_untagged_commit_is_never_written_back_as_its_own_sha(repo: Path):
+    """An untagged commit is not this task's commit — but the task is.
 
     The commit is real and the tree is clean, so the branch under test
-    IS taken — but the commit belongs to somebody else (no task tag), so
-    there is no SHA of THIS task to record.  Guessing HEAD here would
-    attribute another task's work to this one.
+    IS taken.  The commit carries no task tag, so its SHA is somebody
+    else's work and must never be recorded as this task's
+    ``commit_sha``.
+
+    The task still has to end up with a commit of its own: the sub-agent
+    delivered the work, and a row with no ``commit_sha`` is what the
+    restart audit reads as ``completed_empty`` — a delivered task, read
+    as a task that produced nothing, and dispatched again.
+
+    So the executor writes a checkpoint commit of its own, tagged with
+    this task's id, naming the commit it found.
     """
     task_id = f"writeback-untagged-{uuid.uuid4().hex[:10]}"
     agent = _make_agent(
@@ -426,9 +508,133 @@ def test_an_untagged_commit_is_not_written_back(repo: Path):
         "the clean-tree branch was not taken, so this test did not exercise "
         f"the case it claims to exercise: {_logged_events(agent)!r}"
     )
+
+    foreign = [
+        sha for sha, subject in _history(repo) if subject == "implement the feature"
+    ]
+    assert foreign, (
+        "the sub-agent's own commit is missing from the history: "
+        f"{_history(repo)!r}"
+    )
+    foreign_sha = foreign[0]
+
+    written = _written_shas(agent)
+    assert len(written) == 1, (
+        f"the task committed work, so exactly one SHA has to be written: {written!r}"
+    )
+    recorded = written[0][1]
+    assert recorded != foreign_sha, (
+        "the sub-agent's untagged commit is somebody else's work and must "
+        f"not be written back as this task's commit: {written!r}"
+    )
+
+    tree, subject, body = _commit_fields(repo, recorded)
+    assert subject.lstrip().lower().startswith(f"[task-{task_id}]".lower()), (
+        "the commit that is written back has to be this task's own "
+        f"checkpoint commit: {subject!r}"
+    )
+    assert foreign_sha in body or foreign_sha in subject, (
+        "the checkpoint commit has to name the commit it stands for, or a "
+        f"reader cannot find the work: {body!r}"
+    )
+    foreign_tree, _, _ = _commit_fields(repo, foreign_sha)
+    assert tree == foreign_tree, (
+        "the checkpoint commit records the work; it must not change "
+        f"anything by itself: {tree!r} != {foreign_tree!r}"
+    )
+
+
+def test_a_task_that_committed_nothing_records_no_commit_sha(repo: Path):
+    """Nothing was committed → nothing is written.
+
+    The negative control for the tagged checkpoint commit: a task whose
+    sub-agent produced nothing has no work to record, so the executor
+    writes no SHA and invents no commit.  A checkpoint commit that
+    records nothing would put a ``commit_sha`` on a row that has no
+    deliverable — output evidence for a task that produced none, which
+    is the same lie the restart audit is meant to catch, in the other
+    direction.
+    """
+    task_id = f"writeback-no-commit-{uuid.uuid4().hex[:10]}"
+    agent = _make_agent(
+        repo, on_query=lambda *_a, **_k: "Done.\nTEST_RESULT: PASSED"
+    )
+    # The deliverable the task declares is already on disk and already
+    # committed, so the task passes the empty-output gate and REACHES
+    # the completion path — which is where the writeback lives.  The
+    # sub-agent committed nothing, and that is what this test is about.
+    task = _make_task(task_id, declaration=["README.md"])
+
+    ok = agent._execute_task_with_retry(task, max_retries=1)
+
+    assert ok is True
+    assert _completed(agent, task)
+    assert "task_checkpoint_commit_skipped" in _logged_events(agent), (
+        "the clean-tree branch was not taken, so this test did not exercise "
+        f"the case it claims to exercise: {_logged_events(agent)!r}"
+    )
     assert _written_shas(agent) == [], (
-        "a commit that does not carry the task's tag is not this task's "
-        f"commit and must not be written back: {_written_shas(agent)!r}"
+        "a task that committed nothing must keep an empty commit_sha: "
+        f"{_written_shas(agent)!r}"
+    )
+    assert _commit_count(repo) == 1, (
+        "no checkpoint commit may be invented for a task that committed "
+        f"nothing: {_commit_count(repo)} commits in the history"
+    )
+
+
+def test_the_recorded_commit_is_evidence_the_restart_audit_can_see(repo: Path):
+    """The repaired row is no longer judged ``completed_empty``.
+
+    This is the failure the whole change is about: a completed task
+    whose row carries no ``commit_sha`` is read by the restart audit as
+    a task that produced nothing, and is dispatched again.  The
+    classification is made by ``retry_ledger.classify_terminal_state``
+    — the real one, on the real evidence — so this test states the
+    outcome in the ledger's own words.
+    """
+    from retry_ledger import (
+        STATE_COMPLETED,
+        STATE_COMPLETED_EMPTY,
+        TaskEvidence,
+        classify_terminal_state,
+    )
+
+    task_id = f"writeback-audit-{uuid.uuid4().hex[:10]}"
+    agent = _make_agent(
+        repo,
+        on_query=_committing_query(
+            repo,
+            {"src/feature.py": "print('hi')\n"},
+            "implement the feature",
+        ),
+    )
+    task = _make_task(task_id)
+
+    agent._execute_task_with_retry(task, max_retries=1)
+
+    written = _written_shas(agent)
+    assert written, "the task committed work, so a SHA has to be recorded"
+
+    # Without the SHA the ledger reads the task as one that produced
+    # nothing — the state that re-dispatches it.
+    without_sha = classify_terminal_state(
+        TaskEvidence(task_id=task_id, commit_sha=None, ever_dispatched=True)
+    )
+    assert without_sha.state == STATE_COMPLETED_EMPTY, (
+        "the ledger must read a row with no commit_sha as completed_empty: "
+        f"{without_sha.state!r}"
+    )
+
+    # With it, the task is what it is: completed, with output evidence.
+    with_sha = classify_terminal_state(
+        TaskEvidence(
+            task_id=task_id, commit_sha=written[0][1], ever_dispatched=True
+        )
+    )
+    assert with_sha.state == STATE_COMPLETED, (
+        "the repaired row must not be judged completed_empty any more: "
+        f"{with_sha.state!r} ({with_sha.reason!r})"
     )
 
 
@@ -457,9 +663,15 @@ def test_a_tag_in_the_body_only_does_not_count(repo: Path):
 
     assert ok is True
     assert _completed(agent, task)
-    assert _written_shas(agent) == [], (
+    recorded = _recorded_sha(agent, task_id)
+    assert recorded != _foreign_sha(repo, "implement the feature"), (
         "a task tag that appears only in the commit BODY is not a task "
         f"checkpoint commit: {_written_shas(agent)!r}"
+    )
+    _, subject, _ = _commit_fields(repo, recorded)
+    assert subject.lstrip().lower().startswith(f"[task-{task_id}]".lower()), (
+        "what is written back has to be this task's own tagged checkpoint "
+        f"commit: {subject!r}"
     )
 
 
@@ -469,6 +681,10 @@ def test_a_task_tag_that_is_not_a_prefix_does_not_count(repo: Path):
     ``repair-1`` must not match a commit tagged ``[task-repair-10]``:
     the tag is a prefix of the subject, and the ids are prefixes of each
     other.
+
+    The commit belongs to the OTHER task — the change-set attribution
+    gives it to the task that tagged it — so this task never reaches
+    the completion path at all, and there is nothing for it to record.
     """
     task_id = f"writeback-prefix-{uuid.uuid4().hex[:10]}"
     other_id = f"{task_id}-extra"

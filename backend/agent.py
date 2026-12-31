@@ -9354,6 +9354,14 @@ class AutonomousAgent:
         # grows with it, so the subagent is never told it is on attempt
         # 3 of 2.
         extra_attempt_granted = False
+        # The commit this attempt started on.  It is read INSIDE the
+        # loop, before the sub-agent runs, and it is what tells the
+        # completion path which commits this task's attempt produced —
+        # the difference between "the sub-agent committed the work" and
+        # "the sub-agent committed nothing".  Bound here so the
+        # completion path can always read it, even on a path that never
+        # entered the loop body.
+        baseline_sha = ""
         for attempt in range(max_retries + 1):
             if attempt >= max_retries and not extra_attempt_granted:
                 break
@@ -10941,6 +10949,55 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                     task_id=task.id,
                                     data={"error": str(lookup_exc)[:200]},
                                 )
+                        if not prior_sha:
+                            # 2026-12-31 — the sub-agent committed its own
+                            # deliverable, but the subject it wrote does
+                            # not carry this task's tag, so the history
+                            # holds no commit this task can name.
+                            #
+                            # The row then keeps an empty ``commit_sha``,
+                            # and an empty ``commit_sha`` with no other
+                            # output evidence is what the restart audit
+                            # reads as ``completed_empty``: a task that
+                            # produced nothing.  So a task that DID
+                            # deliver is dispatched again, once per
+                            # restart.
+                            #
+                            # The fix is here, where the executor
+                            # already knows the working tree is clean
+                            # BECAUSE the sub-agent committed: when the
+                            # attempt did commit something, the executor
+                            # writes ONE checkpoint commit of its own
+                            # that carries the tag and names the commit
+                            # it stands for.  The sub-agent's own
+                            # commit is still not this task's commit —
+                            # its SHA is never written back as such.
+                            #
+                            # Nothing is written when the attempt
+                            # committed nothing: a checkpoint commit
+                            # that records nothing would put output
+                            # evidence on a row with no deliverable.
+                            try:
+                                prior_sha = (
+                                    self._record_unattributed_sub_agent_commit(
+                                        task, baseline_sha
+                                    )
+                                )
+                            except Exception as marker_exc:  # noqa: BLE001
+                                # The commit is a record, not a verdict:
+                                # a failure here must not fail a task
+                                # that has already delivered.
+                                if self.logger:
+                                    self.logger.warning(
+                                        "task_commit_sha_marker_failed",
+                                        f"Could not write the checkpoint "
+                                        f"commit for task [{task.id}]: "
+                                        f"{marker_exc}",
+                                        task_id=task.id,
+                                        data={
+                                            "error": str(marker_exc)[:200],
+                                        },
+                                    )
                         if prior_sha:
                             try:
                                 self.task_manager.update_task_commit_sha(
@@ -13114,6 +13171,240 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             if subject.lstrip().lower().startswith(prefix):
                 return sha
         return None
+
+    def _task_repo_dir(self, task: SubTask) -> Optional[Path]:
+        """The repository a task's commit is looked for in.
+
+        The SAME resolution :meth:`_latest_task_commit_sha` and
+        :meth:`_capture_attempt_baseline` use: the task's own
+        ``project_dir`` when it names one, the agent's own directory
+        otherwise.  A repair task names the repository it works in, and
+        a commit written there is invisible to a lookup that reads
+        somewhere else — so the checkpoint commit below has to be
+        written where the lookup reads.
+        """
+        project_dir = (
+            getattr(task, "project_dir", None)
+            or getattr(self, "project_dir", None)
+        )
+        if not project_dir:
+            return None
+        path = Path(project_dir)
+        try:
+            if not path.exists():
+                return None
+        except OSError:
+            return None
+        return path
+
+    def _commits_after_baseline(self, task, baseline: str) -> List[str]:
+        """The commits made after ``baseline``, newest first.
+
+        ``baseline`` is the commit this attempt started on (see
+        :meth:`_capture_attempt_baseline`), so ``baseline..HEAD`` is
+        the work THIS attempt produced — committed or not.
+
+        The baseline has to be an ancestor of HEAD for the range to mean
+        anything.  When the history was rewritten under the attempt the
+        range would hold commits from before the task started — other
+        tasks' work — and a checkpoint commit naming them would
+        attribute somebody else's commits to this task.  HEAD is not a
+        guess, and neither is the range.
+
+        ``[]`` when the baseline is unknown, when the directory is not
+        a repository, when the baseline is not an ancestor of HEAD, or
+        when git fails or times out.  Never raises.
+        """
+        import subprocess
+
+        if not baseline:
+            return []
+        repo_dir = self._task_repo_dir(task)
+        if repo_dir is None:
+            return []
+        try:
+            ancestor = subprocess.run(
+                ["git", "merge-base", "--is-ancestor", baseline, "HEAD"],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if ancestor.returncode != 0:
+                return []
+            proc = subprocess.run(
+                ["git", "log", "--format=%H", f"{baseline}..HEAD"],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=15,
+            )
+        except Exception:  # noqa: BLE001 - an unreadable history is "no commit"
+            return []
+        if proc.returncode != 0:
+            return []
+        return [
+            line.strip()
+            for line in (proc.stdout or "").split("\n")
+            if line.strip()
+        ]
+
+    def _record_unattributed_sub_agent_commit(
+        self, task: SubTask, baseline: str
+    ) -> Optional[str]:
+        """Write this task's own checkpoint commit for work committed untagged.
+
+        The situation this exists for: the sub-agent committed its
+        deliverable itself — the working tree is clean BECAUSE of that —
+        and the subject it wrote does not carry this task's tag.  The
+        history therefore holds no commit this task can name, the task's
+        row keeps an empty ``commit_sha``, and the restart audit reads
+        that row as a task that produced nothing: a delivered task,
+        dispatched again, and again.
+
+        What this does: the executor writes ONE checkpoint commit of its
+        own, tagged with this task's id, whose tree is the tree the
+        sub-agent left behind — the commit RECORDS the work, it does not
+        change anything — and whose message names the commit it stands
+        for, so a reader can find the work it stands for.
+
+        What this does NOT do: it does not record the sub-agent's own
+        commit as this task's commit.  That commit carries no tag, so it
+        is somebody else's as far as this task is concerned, and
+        :meth:`_latest_task_commit_sha` — the ONE criterion the writeback
+        and the empty-diff gate share — does not name it.  The marker
+        commit is what the writeback records, and it is a commit of this
+        task.
+
+        Returns the SHA of the checkpoint commit, or ``None`` when there
+        is nothing to record: no commit was made since the baseline, the
+        repository cannot be read, or the commit could not be written.
+        Never raises.
+        """
+        repo_dir = self._task_repo_dir(task)
+        if repo_dir is None:
+            return None
+        # The lookup reads the history of a repository ROOT (a
+        # worktree's ``.git`` is a file rather than a directory, which
+        # the check accepts).  A checkpoint commit written into some
+        # other repository — a parent of the task's directory — would
+        # be invisible to that lookup, so it is not written at all.
+        if not (repo_dir / ".git").exists():
+            return None
+        new_commits = self._commits_after_baseline(task, baseline)
+        if not new_commits:
+            # Nothing was committed during this attempt, so there is no
+            # work to record.  A checkpoint commit that records nothing
+            # would put output evidence on a row that has no
+            # deliverable.
+            return None
+        newest = new_commits[0]
+        message = (
+            f"[task-{task.id}] record sub-agent work {newest}\n"
+            "\n"
+            "The sub-agent committed this task's deliverable without the "
+            "task tag, so the commit is named here instead.\n"
+            "\n"
+            f"Recorded commit: {newest}\n"
+        )
+        # The same rule every other commit of ours is held to: a plan id
+        # is not allowed into a message that is public history.
+        scrubbed = scrub_plan_ids(message)
+        if scrubbed != message:
+            message = scrubbed
+        prefix = self._task_commit_prefix(task)
+        if not message.lstrip().lower().startswith(prefix):
+            # The scrub took the tag out of the subject.  A checkpoint
+            # commit the lookup cannot find is no checkpoint commit.
+            if self.logger:
+                self.logger.warning(
+                    "task_commit_sha_marker_rejected",
+                    (
+                        f"Task [{task.id}]: the checkpoint commit that would "
+                        f"stand for the sub-agent's commit does not carry "
+                        f"the task tag any more, so it was not written."
+                    ),
+                    task_id=task.id,
+                    data={"recorded_commits": new_commits},
+                )
+            return None
+        violation = self._commit_message_violation(message)
+        if violation is not None:
+            if self.logger:
+                self.logger.warning(
+                    "task_commit_sha_marker_rejected",
+                    (
+                        f"Task [{task.id}]: the repository's commit-message "
+                        f"rule rejects the checkpoint commit that would "
+                        f"stand for the sub-agent's commit, so it was not "
+                        f"written."
+                    ),
+                    task_id=task.id,
+                    data={
+                        "violation": violation[:1000],
+                        "recorded_commits": new_commits,
+                    },
+                )
+            return None
+        try:
+            import git
+
+            repo = git.Repo(str(repo_dir), search_parent_directories=True)
+            head = repo.head.commit
+            # The tree is HEAD's own: the commit RECORDS the work the
+            # sub-agent committed, it does not add anything of its own.
+            commit = git.Commit.create_from_tree(
+                repo,
+                head.tree,
+                message,
+                parent_commits=[head],
+                head=True,
+            )
+            sha = commit.hexsha
+        except Exception as exc:  # noqa: BLE001 - a record is not a verdict
+            if self.logger:
+                self.logger.warning(
+                    "task_commit_sha_marker_failed",
+                    (
+                        f"Task [{task.id}]: could not write the checkpoint "
+                        f"commit that stands for the sub-agent's commit: "
+                        f"{exc}"
+                    ),
+                    task_id=task.id,
+                    data={"error": str(exc)[:200]},
+                )
+            return None
+        # The SHA that goes into the row is the one the SAME lookup the
+        # writeback and the empty-diff gate share can name — so the row
+        # and the history cannot disagree about which commit is the
+        # task's.
+        recorded = self._latest_task_commit_sha(task)
+        if recorded != sha:
+            if self.logger:
+                self.logger.warning(
+                    "task_commit_sha_marker_unreadable",
+                    (
+                        f"Task [{task.id}]: the checkpoint commit was "
+                        f"written, but the history does not name it, so "
+                        f"nothing was recorded."
+                    ),
+                    task_id=task.id,
+                    data={"commit_sha": sha, "recorded": recorded},
+                )
+            return None
+        if self.logger:
+            self.logger.info(
+                "task_commit_sha_marker_created",
+                (
+                    f"Task [{task.id}]: the sub-agent committed its "
+                    f"deliverable without the task tag, so a checkpoint "
+                    f"commit of our own records that work."
+                ),
+                task_id=task.id,
+                data={"commit_sha": sha, "recorded_commits": new_commits},
+            )
+        return recorded
 
     def _task_has_prior_commit(self, task: SubTask, project_dir=None) -> bool:
         """Return True when git history already contains a ``[task-id]``

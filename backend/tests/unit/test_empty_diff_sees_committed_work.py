@@ -586,6 +586,23 @@ def _subjects(repo: Path) -> list[str]:
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
 
+def _history(repo: Path) -> list[tuple[str, str]]:
+    """The repository's commits as ``(sha, subject)``, newest first."""
+    proc = subprocess.run(
+        ["git", "log", "--format=%H%x00%s"],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    commits: list[tuple[str, str]] = []
+    for line in proc.stdout.split("\n"):
+        sha, sep, subject = line.partition("\x00")
+        if sep and sha.strip():
+            commits.append((sha.strip(), subject))
+    return commits
+
+
 def _empty_commits(repo: Path) -> list[str]:
     """The commits whose tree equals their parent's — the empty ones.
 
@@ -608,8 +625,18 @@ def _empty_commits(repo: Path) -> list[str]:
     ]
 
 
-def test_a_committed_deliverable_leaves_no_empty_checkpoint_commit(repo: Path):
-    """The completion path must not append an empty checkpoint commit.
+def _written_shas(agent) -> list[tuple]:
+    """Every ``(task_id, sha)`` pair handed to ``update_task_commit_sha``."""
+    return [
+        call.args[:2]
+        for call in agent.task_manager.update_task_commit_sha.call_args_list
+    ]
+
+
+def test_a_tagged_committed_deliverable_leaves_no_empty_checkpoint_commit(
+    repo: Path,
+):
+    """A deliverable committed WITH the task tag needs no commit of ours.
 
     ``GitManager.commit`` is ``git add -A`` + ``index.commit``: on a clean
     tree it does NOT fail — it writes a commit whose tree equals its
@@ -617,15 +644,20 @@ def test_a_committed_deliverable_leaves_no_empty_checkpoint_commit(repo: Path):
     task's ``commit_sha``.  The deliverable is already in the history, so
     the checkpoint has nothing left to record: all it can add is an
     empty entry.
+
+    When the sub-agent's own commit carries the task tag, that is the
+    commit this task records, and the executor writes nothing at all.
     """
+    task = _make_task(f"empty-diff-no-empty-commit-{uuid.uuid4().hex[:10]}")
     agent = _make_agent(
         repo,
         on_query=_committing_query(
-            repo, {"src/feature.py": "print('hi')\n"}, "implement the feature"
+            repo,
+            {"src/feature.py": "print('hi')\n"},
+            f"[task-{task.id}] implement the feature",
         ),
         real_commit=True,
     )
-    task = _make_task(f"empty-diff-no-empty-commit-{uuid.uuid4().hex[:10]}")
 
     ok = agent._execute_task_with_retry(task, max_retries=1)
 
@@ -634,15 +666,100 @@ def test_a_committed_deliverable_leaves_no_empty_checkpoint_commit(repo: Path):
         "complete — the checkpoint commit is not what makes it complete"
     )
     subjects = _subjects(repo)
-    assert not any(
-        subject.startswith(f"[task-{task.id}]") for subject in subjects
-    ), (
-        "the executor wrote a checkpoint commit although the deliverable was "
-        f"already committed: {subjects!r}"
+    tagged = [
+        subject for subject in subjects if subject.startswith(f"[task-{task.id}]")
+    ]
+    assert len(tagged) == 1, (
+        "the sub-agent's own tagged commit is the task's commit, so the "
+        f"executor must not add another one: {subjects!r}"
     )
     assert _empty_commits(repo) == [], (
         "a commit whose tree equals its parent's was written into the "
         "history"
+    )
+    assert _written_shas(agent) == [(task.id, _head_sha(repo))], (
+        "the commit recorded for the task is the sub-agent's own commit: "
+        f"{_written_shas(agent)!r}"
+    )
+
+
+def test_an_untagged_committed_deliverable_leaves_one_named_checkpoint_commit(
+    repo: Path,
+):
+    """A deliverable committed WITHOUT the task tag gets one commit of ours.
+
+    This is the behaviour change of 2026-12-31, and it is a change of
+    the CONTRACT, not of an implementation detail.
+
+    A sub-agent that commits its own deliverable does not always write
+    the subject the way the executor writes its own: ``implement the
+    feature`` is a perfectly good subject and it carries no task tag.
+    The history then holds no commit this task can name, the task's row
+    keeps an empty ``commit_sha``, and the restart audit reads that row
+    as a task that produced nothing — so a task that delivered is
+    dispatched again, once per restart.
+
+    So the executor writes ONE checkpoint commit of its own: tagged with
+    the task's id, tree-equal to the commit it stands for (it RECORDS
+    the work, it does not change anything), and naming that commit in
+    its message so a reader can find the work.
+
+    It is exactly ONE, and it is the only commit in the history that
+    carries the tag — the sub-agent's own commit is still not this
+    task's commit.
+    """
+    task = _make_task(f"empty-diff-named-checkpoint-{uuid.uuid4().hex[:10]}")
+    agent = _make_agent(
+        repo,
+        on_query=_committing_query(
+            repo, {"src/feature.py": "print('hi')\n"}, "implement the feature"
+        ),
+        real_commit=True,
+    )
+
+    ok = agent._execute_task_with_retry(task, max_retries=1)
+
+    assert ok is True, (
+        "the sub-agent committed its deliverable, so the task must still "
+        "complete — the checkpoint commit is not what makes it complete"
+    )
+    subjects = _subjects(repo)
+    tagged = [
+        subject for subject in subjects if subject.startswith(f"[task-{task.id}]")
+    ]
+    assert len(tagged) == 1, (
+        "exactly one commit carries the task's tag, and it is the "
+        f"executor's checkpoint commit: {subjects!r}"
+    )
+    empty = _empty_commits(repo)
+    assert len(empty) == 1, (
+        "the checkpoint commit records the work without changing anything, "
+        f"so it is the one tree-equal commit in the history: {empty!r}"
+    )
+    written = _written_shas(agent)
+    assert len(written) == 1, (
+        f"the task committed work, so exactly one SHA is recorded: {written!r}"
+    )
+    assert written[0][1] == empty[0], (
+        "the SHA recorded for the task is the checkpoint commit of our "
+        f"own, not the sub-agent's untagged commit: {written!r}"
+    )
+    message = subprocess.run(
+        ["git", "show", "--format=%B", "-s", empty[0]],
+        cwd=str(repo),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    foreign = [
+        sha
+        for sha, subject in _history(repo)
+        if subject == "implement the feature"
+    ]
+    assert len(foreign) == 1, f"the sub-agent's commit is missing: {_history(repo)!r}"
+    assert foreign[0] in message, (
+        "the checkpoint commit has to name the commit it stands for: "
+        f"{message!r}"
     )
 
 
