@@ -362,6 +362,40 @@ and this project adheres to
 
 ### Fixed
 
+- **A generated command must carry the port it is tunable on, and a check over
+  a large collection must be splittable
+  (`backend/verification_agent.py`, `backend/verification_subagent.py`,
+  `backend/prompts.py`, `backend/tasks_generator.py`,
+  `backend/repair_generator.py`).**
+  Two incidents, one gap: the framework generated verification commands as
+  opaque text, so it never required the tunable parameter (the port) to be
+  visible in the command, and never required a check over a large collection
+  to be split into shards that run concurrently.
+  **A service whose `start_cmd` hid its own port made the port relocation a
+  no-op.** On 2026-12-30 a plan declared a service as
+  `{"name": "web", "port": 3000, "start_cmd": "npm run dev"}` — the port
+  literal lived in the frontend project's `package.json`, not in the command.
+  Relocation works by substituting the port literal inside the command; with
+  no literal there is nothing to substitute, so a busy port still started the
+  original command, `EADDRINUSE` took the preflight down and the round
+  failed. The plan prompt now states the rule (and its own example carries a
+  port literal), and `VerificationAgent._service_port_literal_report` turns a
+  service that hides its port into a **generation-time violation** on the
+  existing regeneration loop: the planner is asked again and is handed the
+  service name, the missing port and a copyable fix (`-p 3000` /
+  `--port 3000`). It is the generation path only — a plan already on disk is
+  not rejected by it.
+  **A check over a large collection must be splittable.** Three tasks of one
+  plan carried `bash scripts/scan_commit_range.sh --range origin/main..HEAD`
+  as their criterion: a serial sweep over ~400 commits, measured at 39m54s on
+  a single process. The plan prompt, the task prompt and the repair criterion
+  rule now require such a check to state its shard boundaries and its
+  concurrency (and to aggregate every shard's exit code), or to be split into
+  several bounded ones; the verification sub-agent's time-budget block gained
+  a fourth rule — shard the collection, run the shards concurrently, aggregate
+  the exit codes. A serial sweep that needs 15+ minutes is a design that was
+  never split, not a long command.
+
 - **The verdict history lives in its own table now, so an append no longer
   rewrites the whole thing under the write lock
   (`backend/state_machine/db/schema.py`,
