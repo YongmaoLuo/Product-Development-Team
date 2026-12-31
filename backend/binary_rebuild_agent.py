@@ -52,6 +52,7 @@ from pathlib import Path
 from typing import Any, List, Optional
 
 from binary_freshness import (
+    KIND_PURE_PYTHON,
     FreshnessReport,
     check_binary_freshness,
     rebuild_binary,
@@ -337,7 +338,7 @@ class BinaryRebuildAgent:
                 timeout=self.TIMEOUT_SECONDS,
                 allowed_tools=list(self.ALLOWED_TOOLS),
             )
-            result = self._parse_agent_output(raw, start)
+            result = self._parse_agent_output(raw, start, kind=freshness.kind)
             return result
         except Exception as exc:
             return self._dispatch_failure(exc, dispatched, start)
@@ -420,8 +421,36 @@ class BinaryRebuildAgent:
     # Output parsing
     # ------------------------------------------------------------------
 
-    def _parse_agent_output(self, raw: Any, start: float) -> RebuildResult:
-        """Normalise the agent's JSON into a RebuildResult."""
+    def _parse_agent_output(
+        self, raw: Any, start: float, kind: Optional[str] = None,
+    ) -> RebuildResult:
+        """Normalise the agent's JSON into a RebuildResult.
+
+        ``kind`` is the project kind the rebuild was attempted for. It
+        decides whether a missing ``binary_path`` is a lie or simply the
+        shape of the project:
+
+        * ``pure_python`` has **no single artefact**. Its "artefact" is
+          the set of ``__pycache__/*.pyc`` files, and
+          :func:`binary_freshness.check_binary_freshness` reports
+          ``binary_path=None`` for it by design (both the PASSED and
+          the FAILED branch). Demanding a binary_path there condemns
+          every honest report — on 2026-01-01 the rebuild agent
+          recompiled a pure-Python tree, its own re-check said
+          ``check_binary_freshness(...) returns status=PASSED with
+          stale_pyc_files=()``, and the record still said
+          ``success=false`` with ``rebuilt_binary_path=null`` because
+          the guard below had downgraded the report. That false
+          failure then suppressed the cache invalidation in
+          ``verification_agent`` and blocked the whole round
+          (``stop_reason=binary_freshness_preflight_failed``).
+        * every other kind has exactly one compiled artefact, so
+          "claimed success but named no artefact" really is
+          not credible and stays a downgrade.
+
+        ``kind=None`` (the default) keeps the pre-2026-01-01 behaviour
+        for callers that do not know the kind.
+        """
         duration = time.monotonic() - start
         if not isinstance(raw, dict):
             return RebuildResult(
@@ -440,8 +469,9 @@ class BinaryRebuildAgent:
         diagnostics = str(raw.get("diagnostics", ""))
 
         # Guard: agent claiming success without producing an artefact path
-        # is not credible — downgrade.
-        if success and not binary_path:
+        # is not credible — downgrade.  pure_python is exempt: it has no
+        # single artefact path to name (see the docstring above).
+        if success and not binary_path and kind != KIND_PURE_PYTHON:
             success = False
             diagnostics = (
                 diagnostics
