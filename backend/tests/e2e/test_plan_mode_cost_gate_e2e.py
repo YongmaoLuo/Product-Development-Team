@@ -152,6 +152,10 @@ IMPORT_CONTENT = "把报表页的折线图换成按天分组的柱状图"
 #: The task list the scripted model answers the import with.  It names
 #: files that exist under the checkout, because the import validates every
 #: task against the project's own directory before it parks the plan.
+#: ``pytest`` is named through ``sys.executable`` — the interpreter that
+#: has it — because the generation-time environment probe runs the
+#: command for real, in the executor's environment, where the bare
+#: ``pytest`` on PATH does not exist.
 _TASKS_PAYLOAD = {
     "requirement": "add a daily grouped bar chart to the reporting view",
     "tasks": [
@@ -163,14 +167,14 @@ _TASKS_PAYLOAD = {
                 "backend/chart.py",
                 "backend/tests/test_chart.py",
             ],
-            "test_command": "pytest -q backend/tests/test_chart.py",
+            "test_command": f"{sys.executable} -m pytest -q backend/tests/test_chart.py",
         },
         {
             "id": "T2",
             "title": "wire the renderer into the view",
             "description": "## 目标\nmount the renderer",
             "files_to_modify": ["backend/reporting_view.py"],
-            "test_command": "pytest -q",
+            "test_command": f"{sys.executable} -m pytest -q",
             "depends_on": ["T1"],
         },
     ],

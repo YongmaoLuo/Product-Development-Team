@@ -163,7 +163,13 @@ def checkout(tmp_path):
 
 
 def _tasks_payload():
-    """A task list a model would plausibly emit, and one that passes."""
+    """A task list a model would plausibly emit, and one that passes.
+
+    ``pytest`` is named through ``sys.executable`` — the interpreter that
+    has it — rather than through the bare ``pytest`` on PATH: the
+    generation-time environment probe runs this command for real, in the
+    executor's environment, where that bare binary does not exist.
+    """
     return {
         "requirement": "add a daily grouped bar chart to the reporting view",
         "tasks": [
@@ -175,7 +181,7 @@ def _tasks_payload():
                     "backend/chart.py",
                     "backend/tests/test_chart.py",
                 ],
-                "test_command": "pytest -q backend/tests/test_chart.py",
+                "test_command": f"{sys.executable} -m pytest -q backend/tests/test_chart.py",
             },
         ],
     }

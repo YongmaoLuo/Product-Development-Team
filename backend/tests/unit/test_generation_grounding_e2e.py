@@ -98,16 +98,32 @@ TASK_REPLY: Dict[str, Any] = {
                 f"给这个用例加上 {UNREGISTERED_MARKER} 标记"
             ),
             "files_to_modify": ["backend/helper.py"],
-            "test_command": "pytest -q backend/tests/test_helper.py",
+            # ``pytest`` is named through ``sys.executable`` — the
+            # interpreter that has it — rather than through the bare
+            # ``pytest`` on PATH: the generation-time environment probe
+            # runs this command for real, in the executor's environment,
+            # where that bare binary does not exist.  The relative path
+            # the command names is the one the fake repository below
+            # answers to, and the fact checker still reads it as a
+            # repository reference.
+            "test_command": (
+                f"{sys.executable} -m pytest -q backend/tests/test_helper.py"
+            ),
         },
     ],
 }
 
 #: The case that failed the verification round, and the derived command
 #: that selects it.  The command comes from the plan, so it is the one
-#: shape the RED probe has to judge.
+#: shape the RED probe has to judge.  It names its interpreter the same
+#: way the generated list does: a plan whose command is a bare
+#: ``pytest`` is refused by the generation-time probe before the repair
+#: round ever sees it, so a command that reaches the repair round is one
+#: the executor's environment can actually run.
 FAILED_CASE_ID = "backend/tests/test_helper.py::test_helper"
-DERIVED_COMMAND = "pytest backend/tests/test_helper.py::test_helper -q"
+DERIVED_COMMAND = (
+    f"{sys.executable} -m pytest backend/tests/test_helper.py::test_helper -q"
+)
 
 
 class _ScriptedCodingTool:

@@ -24,6 +24,7 @@ from dispatch_sessions import (
     open_dispatch_session,
 )
 from framework.task_output_validator import is_to_be_created_path
+from task_command_probe import probe_task_commands
 from test_command_quality import (
     check_falsifiable,
     commands_of,
@@ -1730,6 +1731,130 @@ class TasksGenerator:
 
         return tasks_data
 
+    def _probe_generated_test_commands(
+        self, tasks_data: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Run every task's test command in the executor's environment.
+
+        The last gate before the executor sees the list.  Every earlier
+        gate asks a structural question — is the shape right, is the
+        workspace declared, is the task runnable — and this one asks
+        the operational question: **can the command run at all where the
+        executor will run it?**
+
+        The answer used to arrive one retry at a time, from the
+        executor: a plan whose commands need a module the interpreter
+        does not have was structurally perfect, and every round of it
+        failed for a reason no repair could fix.
+
+        What this gate does NOT do is judge the work.  At generation
+        time the feature does not exist yet, so a command that fails is
+        the normal state of a task list; a plain non-zero exit, a
+        timeout and a missing artifact are all recorded and none of
+        them rejects the list.  Only an environment signature rejects
+        it.  The signatures, the switches and the reasoning are in
+        ``task_command_probe``.
+
+        A rejected list leaves ``tasks.json`` as it was written — the
+        list the model produced is not destroyed by a finding about
+        the environment, and the fast lane's revise path resumes from
+        it.  The reasons travel in the error payload, and the routes
+        already hand that payload to the caller unchanged.
+
+        The rejection happens while the generation is still in flight
+        (the dispatch record is closed after this method returns), so
+        a retry resumes the same conversation rather than starting a
+        new one — the same shape as the other post-model failures
+        this pipeline can raise.
+
+        Args:
+            tasks_data: the generated list, as :meth:`generate` holds
+                it after the self-review.
+
+        Returns:
+            The probe's report (see ``task_command_probe``), for the
+            caller that wants to log it.
+
+        Raises:
+            TasksGenerationError: when at least one command carries an
+                environment signature.  ``error_payload["failures"]``
+                names the task, the command, the signature and the
+                output that carried it.
+        """
+        report = probe_task_commands(
+            tasks_data,
+            plan_dir=self.plan_dir,
+            repo_root=self.repo_root,
+            # The fast lane tells the model not to name a directory and
+            # stamps the request's own checkout on the list afterwards.
+            # The probe runs before that stamp, so the checkout is
+            # named here — otherwise the fast lane's commands would
+            # have nowhere to run and the probe would see nothing.
+            extra_project_dirs=(
+                (self.import_project_dir,) if self.import_project_dir else ()
+            ),
+            # The workspaces the plan declared.  The executor runs a
+            # command in the task's directory *after* the workspace
+            # gate has bound the task to one of them, so the probe
+            # follows the task there rather than measuring a
+            # directory the command will not run in.
+            authoritative_dirs=self._declared_workspace_dirs(),
+        )
+        failures = report.get("failures") or []
+        if not failures:
+            # Nothing failed, but the probe still ran real commands, so
+            # what it saw is worth saying out loud: the directories it
+            # refused to run in, the warnings it collected and the
+            # files the commands left behind.
+            logger = get_logger(plan_id=self.plan_dir.name)
+            if logger is not None:
+                logger.warning(
+                    "tasks_command_probe",
+                    f"probed {report.get('probed', 0)} command(s); "
+                    f"{len(report.get('warnings') or [])} warning(s), "
+                    f"{len(report.get('skipped') or [])} skipped",
+                    phase="tasks_generation",
+                    data={
+                        "probed": report.get("probed", 0),
+                        "warnings": report.get("warnings") or [],
+                        "skipped": report.get("skipped") or [],
+                        "side_effects": report.get("side_effects") or [],
+                    },
+                )
+            return report
+
+        signatures = sorted({str(f.get("matched_signature")) for f in failures})
+        payload = {
+            "error": (
+                "Generated tasks carry test commands the executor's "
+                "environment cannot run. Fix the environment or the "
+                "commands and re-generate."
+            ),
+            "error_type": "task_probe_env_failure",
+            "failures": failures,
+            "signatures": signatures,
+            "warnings": report.get("warnings") or [],
+            "skipped": report.get("skipped") or [],
+            "probe_side_effects": report.get("side_effects") or [],
+            "probed_commands": report.get("probed", 0),
+            "hint": (
+                "Each failure names the task, the command, the signature "
+                "the output carried and the tail of that output. A "
+                "missing third-party module or binary is an environment "
+                "defect; a missing module this plan creates is not "
+                "reported."
+            ),
+        }
+        raise TasksGenerationError(
+            (
+                f"tasks_generator: {len(failures)} test command(s) cannot "
+                f"run in the executor's environment "
+                f"({', '.join(signatures)}); see the error payload's "
+                f"`failures` field"
+            ),
+            error_payload=payload,
+        )
+
     def _estimate_file_scopes(
         self, session: "JsonSession",
     ) -> Optional[List[Dict[str, Any]]]:
@@ -2368,6 +2493,31 @@ class TasksGenerator:
                 tasks_data, falsifiability,
                 session=session,
             )
+
+        # -- the environment probe -------------------------------------
+        # The list is written and the model has nothing left to say
+        # about it, so this is the last gate before the executor sees
+        # it.  It asks the question every earlier gate asks
+        # structurally — "can the executor run this?" — by actually
+        # running each command once, in the executor's own environment.
+        #
+        # It is here, at the end of the shared pipeline, and not in a
+        # route, because this is the one place all three doors go
+        # through: the generated lane (:meth:`generate`), the fast
+        # lane's import (:meth:`generate` in import mode) and the fast
+        # lane's revise (:meth:`revise_from_feedback`, which reaches
+        # this method directly).  A route-level hook would have
+        # covered one door and left the other two able to ship a plan
+        # whose commands cannot run.
+        #
+        # The probe's verdict is about the ENVIRONMENT, not about the
+        # work: a command that fails because the feature does not exist
+        # yet is what an unimplemented task looks like, and it is never
+        # a rejection.  Only a signature that names the environment —
+        # a module the interpreter cannot find, a binary the shell
+        # cannot find, a file that cannot be executed — is.  See
+        # ``task_command_probe`` for the list and its reasoning.
+        self._probe_generated_test_commands(tasks_data)
 
         return tasks_data
 

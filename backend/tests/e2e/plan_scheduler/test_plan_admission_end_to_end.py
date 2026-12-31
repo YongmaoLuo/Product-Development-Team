@@ -1226,7 +1226,7 @@ def test_brace_range_import(api_world, isolated_plans_dir, scripted_model, check
             "title": "task {0}".format(index),
             "description": "## 背景\ntask {0} does its own thing".format(index),
             "files_to_modify": [file_name],
-            "test_command": "pytest -q",
+            "test_command": f"{sys.executable} -m pytest -q",
         }
         if index == 5:
             task["description"] = (

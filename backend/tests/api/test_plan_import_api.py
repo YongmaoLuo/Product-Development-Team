@@ -163,7 +163,13 @@ def checkout(tmp_path):
 
 
 def _tasks_payload(**overrides):
-    """A task list a model would plausibly emit, and one that passes."""
+    """A task list a model would plausibly emit, and one that passes.
+
+    ``pytest`` is named through ``sys.executable`` — the interpreter that
+    has it — rather than through the bare ``pytest`` on PATH: the
+    generation-time environment probe runs this command for real, in the
+    executor's environment, where that bare binary does not exist.
+    """
     payload = {
         "requirement": "add a daily grouped bar chart to the reporting view",
         "tasks": [
@@ -175,14 +181,14 @@ def _tasks_payload(**overrides):
                     "backend/chart.py",
                     "backend/tests/test_chart.py",
                 ],
-                "test_command": "pytest -q backend/tests/test_chart.py",
+                "test_command": f"{sys.executable} -m pytest -q backend/tests/test_chart.py",
             },
             {
                 "id": "T2",
                 "title": "wire the renderer into the view",
                 "description": "## 目标\nmount the renderer",
                 "files_to_modify": ["backend/reporting_view.py"],
-                "test_command": "pytest -q",
+                "test_command": f"{sys.executable} -m pytest -q",
                 "depends_on": ["T1"],
             },
         ],
@@ -284,7 +290,9 @@ def test_material_of_any_shape_lands_as_a_queued_plan(
         "backend/chart.py",
         "backend/tests/test_chart.py",
     ]
-    assert parsed[0].test_command == "pytest -q backend/tests/test_chart.py"
+    assert parsed[0].test_command == (
+        f"{sys.executable} -m pytest -q backend/tests/test_chart.py"
+    )
     assert parsed[1].depends_on == ["T1"]
     assert all(t.project_dir == str(checkout) for t in parsed)
 
@@ -420,7 +428,7 @@ def test_a_task_whose_files_were_never_resolved_lands_as_a_warning(
         "title": "do the thing",
         "description": "the caller never said which files",
         "files_to_modify": list(UNKNOWN_MODIFICATIONS_SENTINEL),
-        "test_command": "pytest -q",
+        "test_command": f"{sys.executable} -m pytest -q",
     }]))
 
     response = _post({"project_dir": str(checkout), "content": "do the thing"})
@@ -601,12 +609,12 @@ def test_a_generated_list_that_fails_the_audit_is_refused(
     _install(monkeypatch, _tasks_payload(tasks=[
         {
             "id": "A", "title": "a", "description": "d",
-            "files_to_modify": ["backend/a.py"], "test_command": "pytest -q",
+            "files_to_modify": ["backend/a.py"], "test_command": f"{sys.executable} -m pytest -q",
             "depends_on": ["B"],
         },
         {
             "id": "B", "title": "b", "description": "d",
-            "files_to_modify": ["backend/b.py"], "test_command": "pytest -q",
+            "files_to_modify": ["backend/b.py"], "test_command": f"{sys.executable} -m pytest -q",
             "depends_on": ["A"],
         },
     ]))
@@ -641,7 +649,7 @@ def test_a_generated_task_naming_another_checkout_is_refused(
 ):
     _install(monkeypatch, _tasks_payload(tasks=[{
         "id": "T1", "title": "a", "description": "d",
-        "files_to_modify": ["backend/a.py"], "test_command": "pytest -q",
+        "files_to_modify": ["backend/a.py"], "test_command": f"{sys.executable} -m pytest -q",
         "project_dir": "/somewhere/else",
     }]))
 
