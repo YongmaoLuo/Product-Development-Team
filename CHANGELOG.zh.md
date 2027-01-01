@@ -948,6 +948,18 @@
   计划详情页与只读端点照样看得到，库里没有决策行、没有消息、也没有答案可给。
 
 ### 判定语义变更
+- **验证计划提示词补上「判据的写法」五条
+  （`backend/prompts.py`、`backend/verification_plan_delta.py`）。**
+  验证点的判据（`expected_result` 里逐条核对的那几句话）有三类写法在生产上
+  反复咬人：一条 VP 已经照最新裁决改了口径（环门禁顶/左/右 gating、底弧只报告），
+  同计划另一条 VP 还写着旧的四向 gating —— 两条判据互相矛盾；判据拿行号
+  （`STATE.md:80`）当锚点，文件一改行号漂到 75-76，判据变成假缺陷；「与实现一致」
+  既没有权威源也没有期望值，执行者无从判定。
+  **提示词现在写死五条**：只写当前生效的口径（新裁决优先并注明出处，同一口径
+  所有 VP 用同一种说法）、判据之间不得自相矛盾、gating 与信息项分开写、不用
+  易漂的细节（行号 / docstring 措辞）作锚点、「与 X 一致」必须写出权威源 X 和
+  期望值。生成计划（`VERIFICATION_PLAN_SYSTEM_PROMPT`）与增量新增判据
+  （`DELTA_SYSTEM_PROMPT`）两处同步写进去。
 - **验证轮预算改由验证点（VP）数量推导
   （`backend/verification_round_budget.py`、`backend/verification_loop.py`、
   `backend/routes/verification.py`、`backend/server.py`）。**
