@@ -8320,7 +8320,15 @@ class AutonomousAgent:
     # :mod:`retry_ledger`; what is here is the wiring: gathering the
     # facts this agent already has, and carrying out the action.
 
-    def _task_terminal_evidence(self, task: SubTask, plan_dir: Path) -> Any:
+    def _task_terminal_evidence(
+        self,
+        task: SubTask,
+        plan_dir: Path,
+        *,
+        facts_index: Any = None,
+        crash_records: Optional[List[Dict[str, Any]]] = None,
+        task_commits: Optional[Dict[str, Set[str]]] = None,
+    ) -> Any:
         """The facts :mod:`retry_ledger` decides a task's state from.
 
         Three sources, all reads:
@@ -8340,8 +8348,20 @@ class AutonomousAgent:
         ``ever_dispatched`` is true whenever *either* boundary fact
         exists, and a task with a ``task_completed`` fact was processed
         whatever else is missing.
+
+        ``facts_index``, ``crash_records`` and ``task_commits`` are the
+        **pre-read** answers.  Each one defaults to "not pre-read", and
+        in that case this method reads the disk exactly as it always
+        did.  They exist because the audit asks the same question about
+        every task the plan claims is ``completed``: without them the
+        plan's fact file was walked once per task, and a plan with a
+        long history spent minutes of a run before it dispatched
+        anything.
         """
-        from retry_ledger import TaskEvidence, death_class_for_task, task_commit_exists
+        from retry_ledger import (
+            TaskEvidence,
+            task_commit_exists,
+        )
 
         task_id = str(getattr(task, "id", "") or "")
         project_dir = getattr(task, "project_dir", None)
@@ -8361,10 +8381,17 @@ class AutonomousAgent:
 
         has_task_commit = False
         if project_dir:
-            has_task_commit = task_commit_exists(project_dir, task_id)
+            if task_commits is not None:
+                # One ``git log`` for the whole plan: the set of task
+                # ids that have a commit in THIS project directory.
+                has_task_commit = task_id in (
+                    task_commits.get(str(project_dir)) or set()
+                )
+            else:
+                has_task_commit = task_commit_exists(project_dir, task_id)
 
         ever_dispatched, preflight_skipped, records_available, preflight_passed = (
-            self._task_dispatch_facts(plan_dir, task_id)
+            self._task_dispatch_facts(plan_dir, task_id, facts_index=facts_index)
         )
 
         # 2026-12-26: a task that declares the read-only sentinel
@@ -8390,7 +8417,11 @@ class AutonomousAgent:
             verification_only=bool(getattr(task, "verification_only", False)),
             no_file_changes=no_file_changes,
             deliverable_present=report_exists,
-            death_class=death_class_for_task(plan_dir, task_id),
+            death_class=self._task_death_class(
+                plan_dir, task_id,
+                facts_index=facts_index,
+                crash_records=crash_records,
+            ),
             agent_aborted=False,
             ever_dispatched=ever_dispatched,
             preflight_skipped=preflight_skipped,
@@ -8398,7 +8429,40 @@ class AutonomousAgent:
             dispatch_records_available=records_available,
         )
 
-    def _task_dispatch_facts(self, plan_dir: Path, task_id: str) -> tuple:
+    def _task_death_class(
+        self,
+        plan_dir: Path,
+        task_id: str,
+        *,
+        facts_index: Any = None,
+        crash_records: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[str]:
+        """How the task's last executor died — read, never re-derived.
+
+        With a pre-read index the crash records and the task's last
+        completion come from the reads the audit already made; without
+        one this is :func:`retry_ledger.death_class_for_task` called the
+        way it always was.
+        """
+        from retry_ledger import death_class_for_task
+
+        pre_read: Dict[str, Any] = {}
+        if crash_records is not None:
+            pre_read["crash_records"] = crash_records
+        if facts_index is not None:
+            # The index knows of no completion for this task: that is
+            # ``None``, and it is a real answer — the same one the disk
+            # would give.  It is passed only because an index exists;
+            # without one the completion is read from the disk as it
+            # always was.
+            pre_read["latest_completed_ts"] = facts_index.latest_completed_ts(
+                task_id
+            )
+        return death_class_for_task(plan_dir, task_id, **pre_read)
+
+    def _task_dispatch_facts(
+        self, plan_dir: Path, task_id: str, facts_index: Any = None,
+    ) -> tuple:
         """``(ever_dispatched, preflight_skipped, records_available,
         preflight_passed)``.
 
@@ -8436,7 +8500,26 @@ class AutonomousAgent:
         A fact file that exists and records facts about *other* tasks is
         available: its silence about this task is meaningful, and means
         the task was never dispatched.
+
+        ``facts_index`` is the **pre-read** answer: an index built by
+        :func:`retry_ledger.build_facts_index` holds the same facts the
+        file holds, and using it is what keeps the audit from walking a
+        plan's whole fact history once per task.  Without it this
+        method reads the file itself, exactly as it always did.
         """
+        if facts_index is not None:
+            if not getattr(facts_index, "records_available", False):
+                # "We cannot tell" — the file could not be read, or it
+                # holds no fact at all.
+                return (True, False, False, False)
+            started = facts_index.started(task_id)
+            completed = facts_index.completed(task_id)
+            return (
+                started or completed,
+                completed and not started,
+                True,
+                facts_index.preflight_passed(task_id),
+            )
         try:
             from executor_facts import facts_path, read_facts
 
@@ -8860,6 +8943,42 @@ class AutonomousAgent:
             )
         return settled
 
+    def _task_commits_by_project(
+        self, tasks: List[Any],
+    ) -> Dict[str, Set[str]]:
+        """Which tasks have a ``[task-<id>]`` commit — one git call per project.
+
+        The question is the same for every task, and the answer comes
+        out of the repository: a task whose work was committed carries
+        a ``[task-<id>]`` marker in some commit message.  Asking it per
+        task means one ``git log`` per task, and the terminal-state
+        audit asks it about every task the plan claims is ``completed``.
+
+        So the questions are grouped by the directory they are asked
+        about — the tasks of one plan usually share one project
+        directory — and each group is answered by a single ``git log``.
+
+        The result maps a project directory to the set of task ids that
+        have a commit in it.  A task whose project directory is unknown
+        is simply absent from the map, and the audit then reads "no
+        commit", which is what the single-task reader answered for a
+        directory it could not read.
+        """
+        wanted: Dict[str, Set[str]] = {}
+        for task in tasks:
+            project_dir = getattr(task, "project_dir", None)
+            task_id = str(getattr(task, "id", "") or "")
+            if not project_dir or not task_id:
+                continue
+            wanted.setdefault(str(project_dir), set()).add(task_id)
+
+        from retry_ledger import task_commits_present
+
+        found: Dict[str, Set[str]] = {}
+        for project_dir, task_ids in wanted.items():
+            found[project_dir] = task_commits_present(project_dir, task_ids)
+        return found
+
     def _audit_task_terminal_states(self) -> Dict[str, Any]:
         """Classify every task the plan claims is ``completed``, and act.
 
@@ -8908,7 +9027,9 @@ class AutonomousAgent:
                 ACTION_RETRY_ONCE_SHORTER_TIMEOUT,
                 STATE_COMPLETED,
                 apply_retry_brake,
+                build_facts_index,
                 classify_terminal_state,
+                read_crash_records,
                 record_retry,
             )
 
@@ -8932,12 +9053,54 @@ class AutonomousAgent:
                 plan_dir, plan_decisions,
             )
 
-            for task in list(getattr(self.task_manager, "tasks", []) or []):
-                if getattr(task, "status", None) != "completed":
-                    continue
+            # The tasks whose ``completed`` row is the claim this audit
+            # exists to check.  They are collected first because the
+            # audit announces itself: an operator watching a plan that
+            # is "executing" with nothing in flight must be able to see
+            # that the executor is busy reading the plan's history
+            # rather than stalled.
+            completed_tasks = [
+                task
+                for task in list(getattr(self.task_manager, "tasks", []) or [])
+                if getattr(task, "status", None) == "completed"
+            ]
+            if self.logger and completed_tasks:
+                self.logger.info(
+                    "task_terminal_state_audit_started",
+                    (
+                        f"Auditing {len(completed_tasks)} task(s) recorded "
+                        f"completed against their evidence"
+                    ),
+                    data={"audited": len(completed_tasks)},
+                )
+
+            # The plan's history is read **once** for the whole audit,
+            # not once per task.
+            #
+            # The fact file is the expensive one: the file of a plan
+            # that has run for weeks is hundreds of megabytes, and
+            # walking it per task is what made a plan with two hundred
+            # completed tasks spend minutes of every run before it could
+            # dispatch anything.  The index holds the same facts, so
+            # the answers do not change — only the number of reads.
+            facts_index = build_facts_index(plan_dir)
+            # The crash reports are the second read, and they are read
+            # once for the same reason.
+            crash_records = read_crash_records(plan_dir)
+            # The third read is the repository: one ``git log`` per
+            # project directory, not one per task.
+            task_commits = self._task_commits_by_project(completed_tasks)
+
+            for task in completed_tasks:
                 summary["audited"] += 1
 
-                evidence = self._task_terminal_evidence(task, plan_dir)
+                evidence = self._task_terminal_evidence(
+                    task,
+                    plan_dir,
+                    facts_index=facts_index,
+                    crash_records=crash_records,
+                    task_commits=task_commits,
+                )
                 verdict = classify_terminal_state(evidence)
                 state = str(getattr(verdict, "state", "") or "")
 

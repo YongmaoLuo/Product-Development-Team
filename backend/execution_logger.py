@@ -65,6 +65,12 @@ _ACTIVITY_EVENT_KINDS: Dict[str, str] = {
     "layer_completed": "layer_boundary",
     "task_started": "task",
     "task_completed": "task_done",
+    # 2027-01-01: the startup terminal-state audit.  It runs before the
+    # first task is dispatched and reads the plan's whole history, so on
+    # a long plan it takes long enough to look like a stall.  It is
+    # work the executor is doing, so it gets a kind of its own — it is
+    # neither a task, nor a handoff, nor the end of the run.
+    "task_terminal_state_audit_started": "audit",
     "execution_completed": "ended",
     "execution_stopped": "ended",
     "execution_failed": "ended",

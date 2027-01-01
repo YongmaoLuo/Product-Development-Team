@@ -322,6 +322,24 @@
 
 ### 修复
 
+- **启动时的终态审计把计划的历史读一遍，而不是每个 task 读一遍
+  （`backend/agent.py`、`backend/retry_ledger.py`、
+  `backend/execution_logger.py`、`backend/notifications/cards.py`）。**
+  审计在每次 run 的开头跑，在第一个 task 派发之前，对计划声称「已完成」的每个 task
+  问同一个问题：**这个 task 真的产出了它声称产出的东西吗？** 多数答案都出在计划自己的
+  fact 文件里，而审计原来**每个 task 走一遍那个文件** —— 一份几百 MB 的历史，于是每次
+  run 都要花好几分钟反复读同样的字节，而卡片只写「执行中」，什么也没点名。
+  **fact 文件现在读一遍，按 task_id 建索引**（`build_facts_index`），crash 记录读一遍，
+  仓库也**整个计划按 project 目录问一次**（`task_commits_present`），而不是每个 task
+  问一次。
+  **答案没有变。** 索引里装的就是文件里装的那份事实，而单条读者
+  （`task_commit_exists`、`death_class_for_task`）对其它调用者来说仍然答得和从前一模一样。
+  **审计现在会说自己正在跑。** 它在开始前发 `task_terminal_state_audit_started`，
+  活动表（`backend/execution_logger.py`）给这个事件一个自己的 kind，卡片
+  （`backend/notifications/cards.py`）把它渲染成「🔎 正在审计历史任务」并带上已用时。
+  状态行不再在什么都没跑的时候写「正在跑 tasks」，也不再把被死掉的 executor 留下的
+  `in_progress` 行当成「正在跑的 task」。
+
 - **429 流停顿熔断器数的是 CLI 真正发出来的那个状态，而且默认武装全部场景
   （`backend/coding_tool.py`）。**
   熔断器原来数的是 **`api_error`** 事件，数到一串就跳闸。上游返回 429 时 CLI 发的不是
