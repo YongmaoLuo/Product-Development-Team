@@ -110,17 +110,32 @@ def _ci_vp(**overrides) -> dict:
     return vp
 
 
+def _repo_check_vp(**overrides) -> dict:
+    """A schema-valid ``repo_check`` VP (declared checks, complete)."""
+    vp = {
+        "id": "VP-3",
+        "verification_method": "repo_check",
+        "checks": [{"kind": "no_conflict_markers", "paths": ["backend/x.py"]}],
+    }
+    vp.update(overrides)
+    return vp
+
+
 # ---------------------------------------------------------------------------
 # 1. the dispatch table is an explicit constant covering the three methods
 # ---------------------------------------------------------------------------
 
 
 def test_dispatch_table_covers_methods() -> None:
-    """The table names a runner for each of the three deterministic methods."""
+    """The table names a runner for each of the deterministic methods."""
     assert DETERMINISTIC_RUNNERS == {
         "api_test": "verification_api_runner",
         "full_ci": "verification_ci_runner",
         "e2e": "verification_ci_runner",
+        # 2027-01-01: the mechanical repository checks. Same reason as
+        # the two above — the verdict is a pure function of a declared
+        # input the framework runs itself.
+        "repo_check": "verification_repo_check_runner",
     }
     # The table and the whole-library scan must agree on WHICH methods are
     # deterministically gradeable — the scan (task 4) is the yardstick.

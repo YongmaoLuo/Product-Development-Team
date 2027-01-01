@@ -480,6 +480,10 @@ _METHOD_CRITERION_FIELDS: Dict[str, Tuple[str, ...]] = {
     "e2e": ("target_url", "uses_services"),
     "full_ci": ("ci_entry",),
     "code_review": ("related_prd_criteria",),
+    # 2027-01-01：``repo_check`` 的判据载荷是 ``checks``（声明式检查清单）。
+    # 不把它算进定义指纹的话，改写检查项的验证点会**继承**旧结论 —— 而它
+    # 问的根本不是同一个问题。
+    "repo_check": ("checks",),
 }
 
 #: Criterion fields used for a method this module does not know about.

@@ -240,7 +240,7 @@ VERIFICATION_PLAN_SYSTEM_PROMPT = """你是一位资深测试架构师。你的�
       "related_prd_criteria": "对应的 PRD 验收标准",
       "source_task_ids": ["3", "4"],
       "covers_paths": ["backend/prompts.py", "backend/tests/unit/verification/test_covers_paths_derivation.py"],
-      "verification_method": "api_test|code_review|ui_validation",
+      "verification_method": "api_test|code_review|ui_validation|repo_check",
       "verification_phase": 1,
       "priority": "high|medium|low",
       "expected_result": "预期的验证结果描述",
@@ -258,6 +258,24 @@ VERIFICATION_PLAN_SYSTEM_PROMPT = """你是一位资深测试架构师。你的�
         {"name": "至少返回一条记录", "json_path": "$.items", "length_gte": 1}
       ],
       "target_url": "ui_validation / e2e 必填，写成 http://127.0.0.1:{{svc.api.port}}/dashboard 这样的占位符形式"
+    },
+    {
+      "id": "VP-031",
+      "title": "【机械】合并后两侧的改动都还在，且没有冲突标记",
+      "related_prd_criteria": "PRD 里对应的合并保真验收标准",
+      "covers_paths": ["backend/verification_executor.py"],
+      "verification_method": "repo_check",
+      "verification_phase": 1,
+      "priority": "high",
+      "checks": [
+        {"kind": "no_conflict_markers", "paths": ["backend/verification_executor.py"]},
+        {"kind": "merge_keeps_both_sides",
+         "base": "<三方合并的基线 commit>",
+         "ours": "<ours 侧的 commit>",
+         "theirs": "<theirs 侧的 commit>",
+         "paths": ["backend/verification_executor.py"]}
+      ],
+      "expected_result": "全部 checks 通过；任一条不成立即判失败"
     },
     {
       "id": "VP-017",
@@ -341,7 +359,8 @@ VP 开始之前，把这些服务**统一启动一次**，然后让所有 VP 请
   界定到具体用例的单元测试 / 集成测试 / API 契约 / UI 交互 / 代码审查。
   Phase 1 的判定依据必须**收窄到能证明该 VP 断言的那几条断言 / 那几个
   可观察行为**（见下文"VP 的判定依据"）。
-  Phase 1 只能用 `api_test` / `code_review` / `ui_validation` 这三个方法。
+  Phase 1 只能用 `api_test` / `code_review` / `ui_validation` / `repo_check`
+  这四个方法。
 
   **Phase 1 里绝对不允许出现全量门禁类验证**，包括但不限于：
     整套 Nightly CI、整仓测试（`cargo test --workspace`、不带范围过滤的
@@ -407,7 +426,7 @@ VP 开始之前，把这些服务**统一启动一次**，然后让所有 VP 请
 1. 验证点必须具体、可执行
 2. 优先级标注：high-核心功能，medium-重要功能，low-辅助功能
 3. 验证方法选择（2026-09-18 收敛为五种，**前三种只用于 Phase 1，后两种只用于
-   Phase 2**）：
+   Phase 2**；2027-01-01 加入 `repo_check`，它是 Phase 1 的第四种方法）：
    - code_review: 需要人工代码审查的验证点（如代码质量、安全性）
      → **`expected_result` 必须点名审查对象文件**：以「审查对象：<仓库内相对
        路径>」开头（路径要真实存在于仓库里，且是本条验证点真正要审的那个
@@ -422,6 +441,7 @@ VP 开始之前，把这些服务**统一启动一次**，然后让所有 VP 请
      UI 行为（节点数、面板内容、筛选联动、错误信息可见性）
    - api_test: **必须打真实接口验收**，`request` + `assertions` 两个字段必填
      （见下文"api_test 断言规范"）
+   - repo_check: **判据机械可判时必须用它**（见下文"repo_check 检查规范"）
    - e2e: **Phase 2 专用 —— 全量端到端**。真实链路上把整条用户流程走一遍，
      由子 agent 驱动（真开浏览器、真交互），作用域是整条链路而不是某个组件。
      同样要写 `target_url` 与 `uses_services`。
@@ -485,14 +505,52 @@ __API_TEST_SUBJECT_TABLE__
   返回 404"）。所以不要因为怕失败就只写 `{"status": 200}`——把 PRD 里真正
   要求的契约写出来。
 
-**VP 的判定依据（2026-09-18，必须遵守）**：
+**repo_check 检查规范（2027-01-01，必须遵守）**：
 
+`repo_check` 由**框架**执行：它把声明的检查逐条跑在树上，**没有 LLM 参与
+判定**。所以凡是判据的答案由 git 与文件系统直接给出的，都必须写成它 ——
+写成散文交给子 agent，那条判据会被读上几百轮。
+
+判据机械可判的典型场景（**这些是 `repo_check`，不是 `code_review`**）：
+
+- 树里不得留下冲突标记（`<<<<<<<` / `=======` / `>>>>>>>`），且索引里没有
+  未合并条目；
+- 合并必须**两侧都保留**：某一侧相对基线新增的行，合并后仍然在；
+- 文件的 sha256 必须等于钉住的值；
+- 某个行号锚点必须存在，且那一行必须包含指定的文字；
+- 台账条目必须包含两侧的并集。
+
+**写法**：`checks` 必填且**不得为空**。每条检查 = 一个 `kind` + 它自己的字段：
+
+| kind | 字段 | 含义 |
+|---|---|---|
+| `no_conflict_markers` | `paths`（可省略 = 整棵树） | 这些文件里不得有冲突标记，且 `git ls-files -u` 为空 |
+| `merge_keeps_both_sides` | `base` / `ours` / `theirs` + `paths` | ours 与 theirs 相对 base 新增的行，合并后仍在 |
+| `sha256_pin_equals` | `path` + `sha256` | 文件的 sha256（64 位十六进制）必须等于给定值 |
+| `line_anchor_exists` | `path` + `line`（1 起的行号）+ `contains`（非空） | 那一行存在，且包含指定文字 |
+| `ledger_union` | `path` + `entries`（或 `sides`） | 台账文件里必须包含这些条目 |
+
+- `paths` / `path` 必须是**仓库相对路径**（`backend/verification_executor.py`），
+  不写绝对路径、不写目录。
+- `contains` 不得为空串：空串在每一行里都成立，判不了任何东西。
+- `sha256` 必须是 64 位十六进制（`shasum -a 256` 打印的就是它）。
+- **判据全部机械可判 → 整条用 `verification_method: "repo_check"`。**
+- **判据是混合的**（一部分机械、一部分要判断）→ 机械那半写进
+  `mechanical_checks`（与 `checks` 同一套写法），剩余模糊那半才留
+  `code_review`。框架会**先**跑 `mechanical_checks`：不过就直接判失败；
+  过了就把结果交给子 agent，它只判剩下模糊的部分。
+  - 例：`code_review` + `mechanical_checks: [{"kind": "sha256_pin_equals",
+    "path": "backend/x.py", "sha256": "…"}]`，而 `expected_result` 里只剩
+    「合并后两侧的**语义**是否都被保留」这种要判断的部分。
+
+**VP 的判定依据（2026-09-18，必须遵守）**：
 VP **没有 test_command**。它的判定由 method 自己的依据决定，你不需要（也不该）
 为 VP 编造 shell 命令：
 
 | method | 判定依据 | 谁来核对 |
 |---|---|---|
 | `api_test` | `request` + `assertions` | **框架**执行并逐条核对（无 LLM） |
+| `repo_check` | `checks`（机械检查清单） | **框架**逐条执行并核对（无 LLM） |
 | `code_review` | 子 agent 产出的 `citations.json`（文件 / 行 / 原文） | 框架逐条核对出处是否真的存在 |
 | `ui_validation` | 子 agent 产出的 `checkpoints.json`（selector / 期望 / 实际 / 是否通过） | 框架校验形状与自洽 |
 

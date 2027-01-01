@@ -29,7 +29,7 @@ A4 的验收基准是**一份落盘的扫描报告**：数字同口径、可复�
 ------------------------------
 任务 18 声明的落笔范围只有三份文件：本测试文件，加上那两份产物。扫描
 内核（``backend/verification/scan.py``）是任务 4 的产物，本任务**只消费**
-它、不改它 —— 所以「补上生成时间戳、补上三个方法的分桶数、把同一份报告
+它、不改它 —— 所以「补上生成时间戳、补上每个确定性方法的分桶数、把同一份报告
 渲染成 Markdown」这三件事由本模块承担。
 
 这不是把生产逻辑塞进测试的权宜之计，而是这份产物的性质决定的：它是
@@ -50,7 +50,8 @@ A4 的验收基准是**一份落盘的扫描报告**：数字同口径、可复�
 TDD contract — 4 cases
 -----------------------
 1. ``test_report_schema_and_totals`` —— 字段齐全，且
-   ``deterministic_total == api_test + full_ci + e2e``。
+   ``deterministic_total`` 等于各确定性方法分桶数之和（方法集合取自
+   ``verification.scan.DETERMINISTIC_METHODS``）。
 2. ``test_report_matches_plan_sum`` —— ``totals`` 等于逐 plan 累加。
 3. ``test_rerun_identical`` —— 两次扫描除生成时间戳外完全一致。
 4. ``test_artifact_path_under_plans_analysis`` —— 产物路径正确。
@@ -133,12 +134,17 @@ GENERATED_AT_FIELD = "generated_at"
 #: ``vp-fixture-001``：api_test × 2 + full_ci × 1 + e2e × 1 = 4 条全可确定性执行。
 #: ``vp-fixture-002``：api_test × 2（其中一条主题外，主题不影响执行方法分桶）
 #: + code_review × 1（框架不执行）= 3 条，其中 2 条可确定性执行。
+#:
+#: ``repo_check`` 是 0：夹具里没有一条 repo_check 验证点。这个键**不能省**
+#: —— 少了它，报告的 ``totals`` 就不是「每个确定性方法各有一个分桶数」，
+#: 而「恰好列了三个方法」；后者在方法集合变化时会悄悄少掉一个桶。
 EXPECTED_TOTALS = {
     "plans": 2,
     "vp_total": 7,
     "api_test": 4,
     "full_ci": 1,
     "e2e": 1,
+    "repo_check": 0,
     "deterministic_total": 6,
     "ratio": round(6 / 7, 3),
 }
@@ -165,12 +171,13 @@ def build_report(plans_dir: Any, generated_at: Optional[str] = None) -> Dict[str
     运行逐字节相同，也不读时钟。落盘的那一份报告还需要一样东西 ——
     **它是哪一刻生成的**。所以这里只加这一个字段，别的什么都不动。
 
-    ``totals`` 里补上三个确定性方法的分桶数（``api_test`` / ``full_ci`` /
-    ``e2e``），这样「确定性执行的总数」可以被当场验算：三个方法之和必须
-    等于 ``deterministic_total``。没有这三个数，报告里的总数是一个没人
+    ``totals`` 里补上每个确定性方法的分桶数（按
+    :data:`DETERMINISTIC_METHODS` 派生 —— 方法集合变了，这里跟着变，
+    不用再改一遍），这样「确定性执行的总数」可以被当场验算：各方法之和必须
+    等于 ``deterministic_total``。没有这些数，报告里的总数是一个没人
     能当场对账的孤零零的数字。
 
-    三个分桶数由逐 plan 的 ``deterministic`` 累加而来 —— 与 ``totals``
+    分桶数由逐 plan 的 ``deterministic`` 累加而来 —— 与 ``totals``
     的其余数字同源，所以「``totals`` 等于逐 plan 累加」这条自洽性是
     构造出来的，不是事后补的。
     """
@@ -182,19 +189,22 @@ def build_report(plans_dir: Any, generated_at: Optional[str] = None) -> Dict[str
         for method in DETERMINISTIC_METHODS:
             per_method[method] += int(entry["deterministic"].get(method, 0))
 
+    # 键的顺序按 :data:`DETERMINISTIC_METHODS` 走 —— 报告是落盘产物，
+    # 两次运行必须逐字节相同，顺序是产物的一部分。
+    report_totals: Dict[str, Any] = {
+        "plans": totals["plans"],
+        "vp_total": totals["vp_total"],
+    }
+    for method in DETERMINISTIC_METHODS:
+        report_totals[method] = per_method[method]
+    report_totals["deterministic_total"] = totals["deterministic_total"]
+    report_totals["ratio"] = totals["ratio"]
+
     return {
         "schema_version": scan["schema_version"],
         GENERATED_AT_FIELD: generated_at or _utc_now(),
         "plans": scan["plans"],
-        "totals": {
-            "plans": totals["plans"],
-            "vp_total": totals["vp_total"],
-            "api_test": per_method["api_test"],
-            "full_ci": per_method["full_ci"],
-            "e2e": per_method["e2e"],
-            "deterministic_total": totals["deterministic_total"],
-            "ratio": totals["ratio"],
-        },
+        "totals": report_totals,
     }
 
 
@@ -219,21 +229,24 @@ def render_markdown(report: Dict[str, Any], source_dir: Optional[str] = None) ->
         f"| 验证点总数 | {totals['vp_total']} |",
         f"| 可确定性执行 | {totals['deterministic_total']} |",
         f"| 占比 | {totals['ratio'] * 100:.1f}% |",
-        f"| api_test | {totals['api_test']} |",
-        f"| full_ci | {totals['full_ci']} |",
-        f"| e2e | {totals['e2e']} |",
+    ]
+    # 每个确定性方法一行 —— 方法集合来自 DETERMINISTIC_METHODS，
+    # 所以表里的列永远与报告里的分桶数一一对应。
+    for method in DETERMINISTIC_METHODS:
+        lines.append(f"| {method} | {totals[method]} |")
+    lines += [
         "",
         "## 逐计划",
         "",
-        "| 计划 | 验证点 | 可确定性执行 | api_test | full_ci | e2e |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| 计划 | 验证点 | 可确定性执行 | " + " | ".join(DETERMINISTIC_METHODS) + " |",
+        "| --- | --- | --- | " + " | ".join("---" for _ in DETERMINISTIC_METHODS) + " |",
     ]
     for entry in report["plans"]:
         deterministic = entry["deterministic"]
+        cells = " | ".join(str(deterministic[method]) for method in DETERMINISTIC_METHODS)
         lines.append(
             f"| {entry['plan_id']} | {entry['vp_total']} | "
-            f"{entry['deterministic_total']} | {deterministic['api_test']} | "
-            f"{deterministic['full_ci']} | {deterministic['e2e']} |"
+            f"{entry['deterministic_total']} | {cells} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -298,15 +311,13 @@ def _assert_self_consistent(report: Dict[str, Any]) -> None:
     assert set(totals) == {
         "plans",
         "vp_total",
-        "api_test",
-        "full_ci",
-        "e2e",
+        *DETERMINISTIC_METHODS,
         "deterministic_total",
         "ratio",
     }, f"unexpected totals fields: {sorted(totals)}"
 
-    assert totals["deterministic_total"] == (
-        totals["api_test"] + totals["full_ci"] + totals["e2e"]
+    assert totals["deterministic_total"] == sum(
+        totals[method] for method in DETERMINISTIC_METHODS
     )
 
     assert totals["plans"] == len(plans)
@@ -335,7 +346,7 @@ def _assert_self_consistent(report: Dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 1. 字段齐全，且 deterministic_total 与三个方法分桶对得上
+# 1. 字段齐全，且 deterministic_total 与各确定性方法分桶对得上
 # ---------------------------------------------------------------------------
 
 
@@ -349,7 +360,7 @@ def test_report_schema_and_totals(tmp_path):
     assert isinstance(report["plans"], list) and report["plans"]
     assert isinstance(report["totals"], dict)
 
-    # 字段齐全，且三个方法之和就是确定性执行的总数。
+    # 字段齐全，且各确定性方法之和就是确定性执行的总数。
     _assert_self_consistent(report)
 
     # 与人工数一遍的夹具结果一致。
@@ -573,8 +584,8 @@ def test_cli_scan_agrees_with_the_report(tmp_path):
     cli_scan = json.loads(out_path.read_text(encoding="utf-8"))
     report = build_report(FIXTURES, generated_at=FIXED_GENERATED_AT)
 
-    # 同一套口径：逐 plan 的聚合与总数必须一致。差别只有报告多出来的那
-    # 三个方法分桶数与生成时间戳 —— 它们是从同一批 per-plan 数据里
+    # 同一套口径：逐 plan 的聚合与总数必须一致。差别只有报告多出来的那些
+    # 方法分桶数与生成时间戳 —— 它们是从同一批 per-plan 数据里
     # 累加出来的，不是另算的。
     assert cli_scan["plans"] == report["plans"]
     assert cli_scan["totals"]["plans"] == report["totals"]["plans"]

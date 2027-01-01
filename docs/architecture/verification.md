@@ -15,11 +15,19 @@ the running code rather than against the executor's summary.
 
 | Method | How the point is checked |
 |---|---|
-| `automated_test` | a command whose exit code decides |
+| `automated_test` | *retired 2026-09-18* — it re-ran the developer's own unit tests as acceptance |
 | `code_review` | an LLM review of the relevant code |
 | `ui_validation` | a real browser driving the UI |
 | `api_test` | an HTTP request and assertions on the response |
-| `manual_check` | needs a human — reported, not silently passed |
+| `repo_check` | declared checks run against the tree (conflict markers, a merge keeping both sides, a pinned sha256, a line anchor, a ledger union) — **the framework runs them; no model is asked** |
+| `manual_check` | *retired 2026-09-18* — it could never pass |
+
+`api_test`, `full_ci` and `repo_check` are executed by the framework itself: the
+verdict is a pure function of a declared input, so it is reproducible across
+rounds. A criterion whose answer is in the tree belongs to `repo_check`; a
+criterion that mixes a mechanical half with a judgement has its mechanical
+half declared as `mechanical_checks` and run by the framework **before** any
+model is asked.
 
 ## It runs in parallel, bounded by the fleet
 

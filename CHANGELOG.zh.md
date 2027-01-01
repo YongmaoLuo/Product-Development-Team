@@ -34,6 +34,33 @@
   并注明为什么在范围外，而且不许静默省略。一次不认 scope 的扫描会去改这个任务不许碰的
   文件；一次把范围外出现点丢掉的扫描，正好把"修了一处、其余同类没动"这件事重新引入。
   refiner 在重写一个决策点时保留并更新它已经拿着的那份出现点清单。
+- **`repo_check`：判据由框架自己跑、判定里没有 LLM 的验证方法
+  （`backend/verification_repo_check_runner.py`、
+  `backend/verification_subagent.py`、`backend/verification_agent.py`、
+  `backend/prompts.py`、`backend/verification_mechanical_criteria.py`）。**
+  有一整类验证点问的是 git 与文件系统答得了的问题：「树里还留着冲突标记吗」
+  「合并还留着两侧吗」「这个文件的哈希还等于钉住的值吗」「锚点还在那一行吗」
+  「台账里两侧的条目都还在吗」。以前这些问题一律起一个完整的 Claude Code
+  子 agent，采信它的自报。
+  **这份自报的代价（2027-01-01，read-efficiency 计划，17:23–18:26）：** 37 条 `code_review` 并发，12 条撞 3600 秒墙钟上限被杀；
+  其中一条用了 295 轮 / 70.4 万 output token / 137 次 Bash 调用，只为确认一个
+  文件里没有 `<<<<<<<`。
+  **判据现在写成声明式数据，由框架跑**，与 `api_test` 拿声明的请求去核声明的
+  断言同构：verdict 是 (树, 声明的检查) 的纯函数，跨轮可复跑。支持五种检查：
+  `no_conflict_markers`、`merge_keeps_both_sides`、`sha256_pin_equals`、
+  `line_anchor_exists`、`ledger_union`。每一种判不了的（文件不存在、commit
+  未知、树不是仓库）产出的是**FAILED**，并说清判不了的是什么 —— 绝不产出
+  PASSED。
+  **生成侧教这套词表，并对着它核对。** 计划提示词点名这个方法、这五种检查及
+  各自的字段；一条 merge-preservation 判据若被留成散文（正文命中两个以上
+  机械词族）而既没有 `repo_check` 也没有 `mechanical_checks`，护栏会把它报出来、
+  喂回生成方（每一次重生成都带着它），重试额度用尽后作为 `mechanical_criteria_gap`
+  标注在计划上。**标注，不阻断** —— 那条判据仍然跑得起来（`code_review` 答得了，
+  只是贵），阻断计划等于把「一轮很慢」换成「一轮失败」；这与 `ci_entry` 形态护栏
+  同一条规矩。标注买到的是：一份慢轮次说得清**为什么**慢。
+  **混合判据先跑机械那半。** 带着 `mechanical_checks` 的验证点，那一半由框架在
+  开会话**之前**跑：不过就直接判 FAILED（理由是机器写的，模型一次都没被问）；
+  过了就把结果交给子 agent，它只判剩下模糊的那半。
 
 - **base 合并类 repair 任务改回在项目目录里跑，合并提交因此活了下来
   （`backend/agent.py`、`backend/base_drift.py`）。**
@@ -1110,6 +1137,30 @@
   易漂的细节（行号 / docstring 措辞）作锚点、「与 X 一致」必须写出权威源 X 和
   期望值。生成计划（`VERIFICATION_PLAN_SYSTEM_PROMPT`）与增量新增判据
   （`DELTA_SYSTEM_PROMPT`）两处同步写进去。
+- **框架答得了的判据，不再由模型来判
+  （`backend/verification_repo_check_runner.py`、
+  `backend/verification_subagent.py`、`backend/verification_agent.py`、
+  `backend/prompts.py`、`backend/verification_mechanical_criteria.py`）。**
+  一条验证点的 verdict 以前是「子 agent 关于这棵树说了什么」。而当判据的答案
+  就在树里 —— 冲突标记、合并丢掉的一侧、钉住的哈希、行号锚点、台账条目 ——
+  那个答案是被模型一轮一轮重新推导出来的，预算 3600 秒，最坏的一轮用了 295 轮
+  （2027-01-01，read-efficiency 计划）。
+  **verdict 现在是框架给的。** `repo_check` 验证点把判据写成声明式数据，框架跑
+  它、判它：不开会话、不采信自报，跨轮可复跑 —— 因为它是 (树, 声明的检查) 的
+  纯函数。
+  **这份变化在「计划里能写什么」上是看得见的。** 一条被留成散文的
+  merge-preservation 判据（正文命中两个以上机械词族：冲突标记 / 两侧 / 保留 /
+  sha256 pin / 行号锚点 / 台账），现在在计划生成阶段被报出来、喂回生成方，并作为
+  `mechanical_criteria_gap` 标注在计划上 —— 除非计划把它写成 `repo_check` 验证点，
+  或写成 `mechanical_checks` 那半。它是**标注而不是拒收**：那条判据仍然跑得起来，
+  阻断计划等于把「一轮很慢」换成「一轮失败」。混合判据的
+  机械那半在**任何会话开始之前**就跑：不过就判 FAILED（理由是机器写的）；过了
+  就把结果交给模型，模型只判剩下的判据。
+  **没变的：** 每个既有方法的语义一个字没动，退役的 `automated_test` /
+  `manual_check` 仍然退役。新方法是**增量**的 —— 一份既没有 `repo_check` 验证点
+  也没有 `mechanical_checks` 的计划，判法与从前完全一样，只是命中机械词族的
+  判据现在回到生成方，而不是被派给子 agent。
+
 - **验证轮预算改由验证点（VP）数量推导
   （`backend/verification_round_budget.py`、`backend/verification_loop.py`、
   `backend/routes/verification.py`、`backend/server.py`）。**

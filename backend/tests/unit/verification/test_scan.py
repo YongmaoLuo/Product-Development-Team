@@ -233,7 +233,9 @@ def test_malformed_plan_skipped(tmp_path):
     assert entry["vp_total"] == 2
     assert entry["by_method"] == {"api_test": 1, "code_review": 1}
     assert entry["deterministic_total"] == 1
-    assert entry["deterministic"] == {"api_test": 1, "full_ci": 0, "e2e": 0}
+    assert entry["deterministic"] == {
+        "api_test": 1, "full_ci": 0, "e2e": 0, "repo_check": 0,
+    }
     assert report["totals"]["vp_total"] == 2
     assert report["totals"]["deterministic_total"] == 1
     assert report["totals"]["ratio"] == 0.5
@@ -258,7 +260,10 @@ def test_scan_matches_spec_example(tmp_path):
                 "plan_id": "plan-a",
                 "vp_total": 3,
                 "by_method": {"api_test": 1, "full_ci": 1, "code_review": 1},
-                "deterministic": {"api_test": 1, "full_ci": 1, "e2e": 0},
+                "deterministic": {
+                    "api_test": 1, "full_ci": 1, "e2e": 0,
+                    "repo_check": 0,
+                },
                 "deterministic_total": 2,
             }
         ],
@@ -305,6 +310,13 @@ def test_cli_writes_report_to_out_file(tmp_path):
     assert payload["totals"]["deterministic_total"] == 2
 
 
-def test_deterministic_methods_are_the_documented_three():
-    """The deterministic set is exactly the three methods the brief names."""
-    assert tuple(DETERMINISTIC_METHODS) == ("api_test", "full_ci", "e2e")
+def test_deterministic_methods_are_the_documented_four():
+    """The deterministic set is exactly the four framework-executed methods.
+
+    2027-01-01: ``repo_check`` joins them — the mechanical repository
+    checks are declared data the framework runs itself, same reason as
+    the two that were there before.
+    """
+    assert tuple(DETERMINISTIC_METHODS) == (
+        "api_test", "full_ci", "e2e", "repo_check",
+    )
