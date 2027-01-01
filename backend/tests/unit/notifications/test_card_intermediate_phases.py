@@ -66,18 +66,36 @@ def test_build_verification_card_intermediate_phase_headers(
     )
 
 
-def test_build_verification_card_terminal_status_wins_over_phase() -> None:
-    """When verification_status is terminal (failed/passed) the header
-    must reflect that, even if current_phase is e.g. verification_repairing
-    (which can briefly co-exist while the orchestrator is winding down)."""
+def test_build_verification_card_repairing_half_wins_over_a_failed_verdict() -> None:
+    """The repair half of the loop wins over a failed verdict.
+
+    ``verification_repairing`` is the phase in which the loop is ACTING
+    on the failed round: it generates the repair tasks and hands the
+    plan on to ``executing`` to run them.  A failed verification in that
+    phase is therefore not the plan's outcome — it is the round the
+    loop is still working on — so the header says 「🔧 正在生成修复
+    任务」, in the working colour.
+
+    2027-01-01: this used to say 「❌ 验证失败」, and that is what made
+    the card flicker once per round — red on the repairing half, blue
+    on the executing half, red again on the next round — while the
+    scheduler page drew the very same plan in its running group.
+
+    A verdict that IS about the plan still wins over a phase that is
+    not: ``passed`` + ``verify_recheck`` says 「✅ 验证通过」.
+    """
     card_failed = build_verification_card(
         plan_id="20260101-test",
         progress=_progress(verification_status="failed"),
         current_phase="verification_repairing",
     )
     header_failed = card_failed.get("header", {}).get("title", {}).get("content", "")
-    assert "❌ 验证失败" in header_failed
-    assert "正在生成修复任务" not in header_failed
+    assert "正在生成修复任务" in header_failed, header_failed
+    assert "❌ 验证失败" not in header_failed, header_failed
+    assert card_failed.get("header", {}).get("template") == "blue", (
+        f"the working half of the loop is drawn in blue, got "
+        f"{card_failed.get('header', {}).get('template')!r}"
+    )
 
     card_passed = build_verification_card(
         plan_id="20260101-test",
