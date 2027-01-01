@@ -1542,6 +1542,20 @@ and this project adheres to
   nothing to answer.
 
 ### 判定语义变更
+- **The executor no longer writes a line-numbered excerpt `FILE:` block back
+  as if it were the whole file (`backend/agent.py`).**
+  `parse_files_from_response`'s regex treats any `FILE: <path>` fenced block
+  in a subagent's final reply as the file's complete contents, with no
+  content check before the write. A repair subagent first edited the files
+  correctly with its edit tool, then followed the executor prompt and emitted
+  `FILE:` blocks whose bodies were not the file but the tool's own
+  `(line N) …` line-numbered view (4 lines / 1 line). The executor wrote
+  those bodies over the files: `STATE.md` went from 278 lines to 1,
+  `critique.md` from 490 lines to 4, and the truncation rode along in the
+  delivery commit.
+  **A block whose every non-blank line starts with `(line N)` is now skipped**
+  (`file_write_content_rejected`); ordinary full-file blocks and the existing
+  path guard are untouched.
 - **The verification-plan prompts now carry five criteria-writing rules
   (`backend/prompts.py`, `backend/verification_plan_delta.py`).**
   A verification point's criteria are the lines in `expected_result` that the
