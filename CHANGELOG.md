@@ -1251,6 +1251,24 @@ and this project adheres to
   nothing to answer.
 
 ### 判定语义变更
+- **A python interpreter's `-c` payload is code, not a repo path
+  (`backend/verification_ci_runner.py`).**
+  An `e2e_kind: "command"` verification point whose `entry_command` reads
+  `python3 -c "<code>"` was refused before it ran a single line: the path
+  reader (`_collect_referenced_paths`) saw one token holding the whole code
+  string, judged it path-shaped because it carries a `/`, and looked it up
+  under the repository root — where it cannot exist. The result was a false
+  `e2e_command_path_missing`, so the point was judged FAILED at the schema
+  stage and the command never ran.
+  **The payload is now stepped over.** A new `_python_command_payload()`
+  recognises the interpreter's standalone `-c` flag, and the reader skips
+  the code instead of looking for it: the arguments that follow the payload
+  are still read as paths, the interpreter's own path is still checked for
+  existence, and the existence check itself is not relaxed. A shell's `-c`
+  payload (a command *string*, split again) and `_looks_like_path` are
+  untouched.
+  Covered by `backend/tests/unit/test_ci_runner_python_c_payload.py`
+  (14 cases, negative controls included).
 - **Every task attempt now runs in its own copy of the project tree
   (`backend/agent.py`).**
   Several tasks of one micro-layer used to run in the same worktree at the

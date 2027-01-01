@@ -896,6 +896,18 @@
   计划详情页与只读端点照样看得到，库里没有决策行、没有消息、也没有答案可给。
 
 ### 判定语义变更
+- **python 解释器的 `-c` 载荷是代码，不是仓库路径
+  （`backend/verification_ci_runner.py`）。**
+  `e2e_kind: "command"` 的验证点若把 `entry_command` 写成 `python3 -c "<code>"`，
+  会在跑之前就被拒掉：路径读取器（`_collect_referenced_paths`）把整段代码读成
+  一个 token，因为里面带 `/` 就判定它像一条仓库相对路径，于是在仓库根底下找
+  —— 那儿永远不会有它。结果是一条假的 `e2e_command_path_missing`，验证点因此在
+  schema 阶段被判 FAILED，命令一行都没跑。
+  **载荷现在整段跨过去。** 新增的 `_python_command_payload()` 认出解释器那个独立的
+  `-c` flag，读取器改为跳过这段代码而不是去找它：载荷之后的参数照旧按路径读，
+  解释器自身的路径照旧要查存在性，存在性检查本身也没有放宽。shell 的 `-c`
+  载荷（那是**命令串**，要再切一次）与 `_looks_like_path` 一行未动。
+  测试在 `backend/tests/unit/test_ci_runner_python_c_payload.py`（14 条，含负控）。
 - **每个 task attempt 现在都有自己的项目树副本（`backend/agent.py`）。**
   同一个微层里的多个 task 以前共用同一个 worktree 并发跑：一个 task 未提交的改动
   对另一个可见，一份回滚补丁会把兄弟任务刚写的文件回滚掉，pre-flight 的
