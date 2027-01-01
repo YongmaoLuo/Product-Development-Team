@@ -1678,6 +1678,43 @@ merge is a config change and not a code change — a tier literal in this
 module would silently override the operator's configuration.
 """
 
+BASE_MERGE_TASK_TYPE = "任务类型: base 合并"
+"""The line that marks a repair task as a **base merge**.
+
+A base-merge repair task's deliverable is not a set of edited files:
+it is a MERGE COMMIT — a commit with two parents, the second one the
+base — and the round's probe asks whether the base is an **ancestor**
+of HEAD.  The executor has to be able to tell such a task apart,
+because a task whose deliverable is a merge cannot be run in a private
+copy: a copy's change set comes back as a patch, and a patch applied
+to the project tree produces an ordinary one-parent commit, so the
+ancestry the probe asks about is gone.
+
+Why a description line and not a field: the executor receives the task
+as a ``SubTask``, and ``SubTask`` keeps only the fields it knows — the
+base-drift channel's own marker (``failed_vp_id``) is dropped on the
+way — so the description is what crosses that boundary.  It is also
+the one place the description builder already states, in its own
+words, what kind of task this is.
+
+The merge-**audit** repair task is a different task and says so in a
+different line (``任务类型: 合并结果审计未通过``): its deliverable is a
+content fix on a merge that is already in the tree, not a merge.  It
+is deliberately NOT covered by this marker.
+"""
+
+
+def is_base_merge_task_description(description: Any) -> bool:
+    """Whether this task's description says the task is a base merge.
+
+    The mark is the line the description builder writes (see
+    :data:`BASE_MERGE_TASK_TYPE`), not the task's title: a title is
+    prose, and the wording of it is not part of any contract.
+    """
+    if not isinstance(description, str):
+        return False
+    return BASE_MERGE_TASK_TYPE in description
+
 
 def _report_field(report: Any, name: str, default: Any = None) -> Any:
     """Read one field of a report — an object or a mapping."""
@@ -2067,7 +2104,7 @@ def _conflict_repair_description(
 
     lines = [
         f"plan={plan_id}",
-        "任务类型: base 合并（不是产品代码修复）",
+        f"{BASE_MERGE_TASK_TYPE}（不是产品代码修复）",
         "; ".join(evidence),
         "冲突文件："
         + "; ".join(
