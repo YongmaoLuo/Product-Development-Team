@@ -948,6 +948,14 @@
   计划详情页与只读端点照样看得到，库里没有决策行、没有消息、也没有答案可给。
 
 ### 判定语义变更
+- **执行器不再把「行号摘录形」的 `FILE:` 块当整份文件写回（`backend/agent.py`）。**
+  `parse_files_from_response` 的正则把子 agent 最终回复里任何 `FILE: <path>` 围栏块当作
+  整份文件内容，写盘前不做任何校验。一个修复子 agent 先用编辑工具把文件改对了，又在回复
+  末尾按 executor 提示词输出 `FILE:` 块 —— 可块里不是整份文件，而是工具回显的
+  `(line N) …` 行摘录（4 行 / 1 行）。框架把它原样覆写：`STATE.md` 278 行变 1 行、
+  `critique.md` 490 行变 4 行，并随交付提交一路带下去。
+  **现在遇到每一行非空白行都以 `(line N)` 开头的块就跳过**（`file_write_content_rejected`），
+  正常整文件块与既有路径护栏都不动。
 - **验证计划提示词补上「判据的写法」五条
   （`backend/prompts.py`、`backend/verification_plan_delta.py`）。**
   验证点的判据（`expected_result` 里逐条核对的那几句话）有三类写法在生产上

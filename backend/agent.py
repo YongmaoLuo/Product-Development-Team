@@ -5738,6 +5738,29 @@ class AutonomousAgent:
             return None
         return candidate
 
+    def _looks_like_line_numbered_excerpt(self, content: str) -> bool:
+        """Whether ``content`` is a line-numbered view, not a whole file.
+
+        2027-01-01: a repair subagent edited the repository correctly
+        with its edit tool, then followed the executor prompt and
+        emitted two ``FILE:`` blocks whose bodies were not the files
+        but the tool's own ``(line N) …`` excerpt view — 4 lines for
+        ``rounds/round36/critique.md`` and 1 line for ``STATE.md``.
+        :meth:`parse_files_from_response` wrote those bodies over the
+        files: ``STATE.md`` went from 278 lines to 1, ``critique.md``
+        from 490 lines to 4, and the truncation rode along in the
+        delivery commit.
+
+        The shape is narrow on purpose: *every* non-blank line has to
+        start with ``(line N)``. A block that merely mentions a line
+        number somewhere, or whose lines are only partly prefixed, is
+        an ordinary file body and is left alone.
+        """
+        lines = [line for line in content.splitlines() if line.strip()]
+        if not lines:
+            return False
+        return all(re.match(r"^\(line \d+\)", line) for line in lines)
+
     def parse_files_from_response(self, response: str) -> dict:
         """
         Parse file changes from AI response.
@@ -5749,7 +5772,9 @@ class AutonomousAgent:
             Dictionary mapping file paths to content. A block whose
             captured target is not a usable in-project path is
             skipped rather than written — see
-            :meth:`_plausible_written_path`.
+            :meth:`_plausible_written_path`. A block whose body is a
+            line-numbered excerpt is skipped too — see
+            :meth:`_looks_like_line_numbered_excerpt`.
         """
         files = {}
         pattern = r"FILE:\s*(.*?)\n```(?:\w+)?\n(.*?)\n```"
@@ -5766,6 +5791,15 @@ class AutonomousAgent:
                         f"({len(stripped.encode('utf-8', 'replace'))} "
                         "bytes). Treating the block as prose, not a "
                         "write directive.",
+                    )
+                continue
+            if self._looks_like_line_numbered_excerpt(content):
+                if self.logger:
+                    self.logger.warning(
+                        "file_write_content_rejected",
+                        "Skipped a parsed FILE: block: its body is a "
+                        "line-numbered excerpt ('(line N) ...'), not an "
+                        "entire file. Writing it would truncate the target.",
                     )
                 continue
             files[str(path_obj)] = content
