@@ -445,6 +445,32 @@ and this project adheres to
 
 ### Fixed
 
+- **The startup terminal-state audit reads the plan's history once instead of
+  once per task (`backend/agent.py`, `backend/retry_ledger.py`,
+  `backend/execution_logger.py`, `backend/notifications/cards.py`).**
+  The audit runs at the start of every run, before the first task is
+  dispatched, and it asks every task the plan claims is `completed` the same
+  question: *did this task really produce what it claims to have produced?*
+  For most of them the answer comes out of the plan's own fact file, and the
+  audit used to walk that file **once per task** — so a plan whose history is
+  a few hundred megabytes spent minutes of every run re-reading the same
+  bytes, and the card said 「executing」 and named nothing while it did.
+  **The fact file is now read once and indexed by task id**
+  (`build_facts_index`), the crash reports are read once, and the repository
+  is asked **once per project directory** for the whole plan
+  (`task_commits_present`) instead of once per task.
+  **The answers do not change.** The index holds the same facts the file
+  holds, and the single-task readers (`task_commit_exists`,
+  `death_class_for_task`) still answer exactly what they answered before for
+  every other caller.
+  **The audit now says that it is running.** It emits
+  `task_terminal_state_audit_started` before it starts, the activity table
+  (`backend/execution_logger.py`) gives that event a kind of its own, and the
+  card (`backend/notifications/cards.py`) renders it as 「🔎 正在审计历史任务」
+  with the elapsed time. The status line no longer says 「正在跑 tasks」 while
+  nothing is running, and it no longer names a task row left `in_progress` by
+  an executor that died.
+
 - **The 429 stream breaker counts the retry event the CLI actually emits,
   and it is armed in every scene by default (`backend/coding_tool.py`).**
   The breaker counted **`api_error`** events and tripped on a streak of
