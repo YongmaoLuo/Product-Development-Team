@@ -930,6 +930,33 @@
   计划详情页与只读端点照样看得到，库里没有决策行、没有消息、也没有答案可给。
 
 ### 判定语义变更
+- **验证轮预算改由验证点（VP）数量推导
+  （`backend/verification_round_budget.py`、`backend/verification_loop.py`、
+  `backend/routes/verification.py`、`backend/server.py`）。**
+  一个验证要跑多少轮，与这个计划有多少个验证点强相关：147 个历史计划的口径
+  （跨 reset 的累计轮数）是 `cum = 0.537 × n_vps − 5.2`（R² = 0.67），任务数能
+  解释的要少得多（R² = 0.53），代码行数几乎什么都解释不了（R² = 0.19）—— 而
+  行数在 start 时根本不可知。固定 4 轮只覆盖 44% 的那些计划；剩下的计划在收敛
+  之前就被砍断了。
+  **预算改成推导，公式只有一个控制点。**
+  `max(4, ceil(0.75 × n_vps))` 落在 `backend/verification_round_budget.py` 的
+  `rounds_for_vp_count` 里 —— 那是个叶子模块（只用 json / pathlib / typing），
+  只读计划自己的 `verification_plan.json`，只算不写。
+  **启动按 VP 总数。** 从未被预算过的计划在启动时按 VP **总数**拿到预算：手动
+  `/start` 路由（`backend/routes/verification.py`）在那里推导；自动入口
+  `_run_auto_verification_loop`（`backend/verification_loop.py`）在调用方没有点名
+  预算时由 `_resolve_verification_max_rounds` 推导 —— 生产上真正走的正是这个
+  入口。已经带着预算的计划保留自己的预算：调用方明确点名的 `max_rounds` 原样
+  使用，那是计划自己的约定。
+  **reset 按剩下的工作量。** `/reset` 与 `/reset_rounds`
+  （`backend/routes/verification.py`）按**还没 PASSED** 的验证点数量重新推导：
+  只有 `status == "PASSED"` 算已解决，未解决的集合是计划 VP 清单与报告结果的
+  并集。33 个 VP 里已通过 31 个的计划拿到 4 轮，而不是再来 25 轮它并不需要的工作。
+  重新推导读的是硬重置删掉报告**之前**的那份报告。不变的是请求自己带的
+  `new_max_rounds`：只有等于计划当前预算时才被接受。
+  **推不出来就回落旧缺省。** VP 清单读不到（还没有 `verification_plan.json`、
+  文件坏了）时，启动回落到 `DEFAULT_MAX_VERIFICATION_ROUNDS`
+  （`backend/server.py`），reset 保留计划原有的预算。
 - **python 解释器的 `-c` 载荷是代码，不是仓库路径
   （`backend/verification_ci_runner.py`）。**
   `e2e_kind: "command"` 的验证点若把 `entry_command` 写成 `python3 -c "<code>"`，
