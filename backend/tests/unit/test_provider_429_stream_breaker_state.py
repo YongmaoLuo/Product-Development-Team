@@ -25,6 +25,11 @@ What is pinned here
   over, so a stream that recovered is never broken;
 * a non-error ``system`` event (``init`` and friends) is neither
   production nor an error: it neither counts nor clears;
+* an ``api_retry`` that reports 429 counts exactly like an
+  ``api_error`` — this is the spelling the CLI actually uses for an
+  upstream rate limit, so a breaker that only knows ``api_error`` never
+  sees the incident it exists for;
+* an ``api_retry`` for any OTHER status neither counts nor clears;
 * a window of zero → the breaker is off, and says so forever;
 * the operator's three knobs read their environment variables and fall
   back to their defaults when those are unset or unreadable.
@@ -53,7 +58,9 @@ from coding_tool import (  # noqa: E402
 #: The operator's defaults, as the module declares them.
 DEFAULT_WINDOW_SEC = 60.0
 DEFAULT_STREAK = 3
-DEFAULT_SCENES = {"execution"}
+#: ``None`` — "every scene". The breaker is armed everywhere by
+#: default; the operator narrows it with ``PDT_429_BREAKER_SCENES``.
+DEFAULT_SCENES = None
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +160,111 @@ def test_non_error_system_event_is_neither_output_nor_error():
     assert breaker.observe("system", "api_error", 122.0) is True
 
 
+def test_api_retry_429_counts_like_an_api_error():
+    """``api_retry`` with a 429 is the same error, spelled differently.
+
+    The Claude CLI does not answer an upstream rate limit with an
+    ``api_error`` — it answers with a ``system`` event of subtype
+    ``api_retry`` carrying ``error_status: 429``, because it is going
+    to try again. A breaker that only counts ``api_error`` therefore
+    never sees the incident it exists for: in a day's logs
+    ``api_retry`` appeared 666 times and ``api_error`` not at all.
+    """
+    breaker = _StreamStallBreaker(window_sec=60.0, streak=3)
+
+    assert breaker.observe(
+        "system", "api_retry", 0.0, error_status=429,
+    ) is False
+    assert breaker.observe(
+        "system", "api_retry", 30.0, error_status=429,
+    ) is False
+    assert breaker.observe(
+        "system", "api_retry", 61.0, error_status=429,
+    ) is True
+
+
+def test_api_retry_429_accepts_a_string_status():
+    """A stream is JSON, and JSON has no type discipline.
+
+    The status arrives as an int from the CLI, but ``"429"`` is the
+    same answer — and a breaker that only understood the int would
+    quietly stop counting.
+    """
+    breaker = _StreamStallBreaker(window_sec=60.0, streak=3)
+
+    assert breaker.observe(
+        "system", "api_retry", 0.0, error_status="429",
+    ) is False
+    assert breaker.observe(
+        "system", "api_retry", 30.0, error_status="429",
+    ) is False
+    assert breaker.observe(
+        "system", "api_retry", 61.0, error_status="429",
+    ) is True
+
+
+def test_api_retry_with_another_status_neither_counts_nor_clears():
+    """An ``api_retry`` that is NOT a 429 is not an error.
+
+    It is not production either, so it must not clear a streak that
+    is already running: the fourth event below trips the breaker even
+    though a 500 sat between the second and the third 429. A retry for
+    a different failure says nothing about production, and a stream
+    event that says nothing about production is not evidence of
+    production.
+    """
+    breaker = _StreamStallBreaker(window_sec=60.0, streak=3)
+
+    assert breaker.observe(
+        "system", "api_retry", 0.0, error_status=429,
+    ) is False
+    assert breaker.observe(
+        "system", "api_retry", 30.0, error_status=429,
+    ) is False
+    # A 500 in the middle: it does not count, and it does not clear.
+    assert breaker.observe(
+        "system", "api_retry", 45.0, error_status=500,
+    ) is False
+    assert breaker.observe(
+        "system", "api_retry", 61.0, error_status=429,
+    ) is True
+
+
+def test_api_retry_500_alone_never_trips():
+    """A storm of non-429 retries is not this breaker's business.
+
+    The breaker exists for the rate limit that wedges a stream; a
+    provider answering 500 is a different failure, with a different
+    remedy, and breaking that stream here would only hide it.
+    """
+    breaker = _StreamStallBreaker(window_sec=60.0, streak=3)
+
+    assert breaker.observe(
+        "system", "api_retry", 0.0, error_status=500,
+    ) is False
+    assert breaker.observe(
+        "system", "api_retry", 30.0, error_status=500,
+    ) is False
+    assert breaker.observe(
+        "system", "api_retry", 61.0, error_status=500,
+    ) is False
+
+
+def test_api_error_and_api_retry_count_together():
+    """The two spellings of a 429 share one streak.
+
+    The CLI does not pick one spelling and stick to it — a stream can
+    carry both — so the streak has to be one streak, not two.
+    """
+    breaker = _StreamStallBreaker(window_sec=60.0, streak=3)
+
+    assert breaker.observe("system", "api_error", 0.0) is False
+    assert breaker.observe(
+        "system", "api_retry", 30.0, error_status=429,
+    ) is False
+    assert breaker.observe("system", "api_error", 61.0) is True
+
+
 def test_zero_window_disables():
     """A window of zero switches the breaker off, and off means off.
 
@@ -180,28 +292,36 @@ def test_negative_window_disables():
 # ---------------------------------------------------------------------------
 
 
-def test_breaker_scenes_defaults_to_execution(monkeypatch):
-    """With no environment set, the breaker is armed for ``execution``.
+def test_breaker_scenes_defaults_to_every_scene(monkeypatch):
+    """With no environment set, EVERY scene is armed.
 
-    The scene whose dispatch is a long unattended run is the one whose
-    stream nobody is watching.
+    The breaker has no side effect on a stream that is producing, and
+    a stream that is erroring without producing is a stall wherever it
+    is dispatched from — so there is nothing to protect against by
+    arming it everywhere. ``None`` is the "every scene" answer.
     """
     monkeypatch.delenv("PDT_429_BREAKER_SCENES", raising=False)
 
+    assert breaker_scenes() is None
     assert breaker_scenes() == DEFAULT_SCENES
 
 
 def test_breaker_scenes_reads_the_environment(monkeypatch):
-    """The operator can arm other scenes by name."""
+    """The operator can narrow the breaker to the scenes they name."""
     monkeypatch.setenv("PDT_429_BREAKER_SCENES", "execution, planning")
 
     assert breaker_scenes() == {"execution", "planning"}
 
 
 def test_breaker_scenes_falls_back_when_empty(monkeypatch):
-    """A blank list names no scene, which is not a configuration."""
+    """A blank list names no scene, which is not a configuration.
+
+    Falling back here means "every scene", not "no scene": a typo must
+    not disarm the breaker everywhere.
+    """
     monkeypatch.setenv("PDT_429_BREAKER_SCENES", "  ,  ")
 
+    assert breaker_scenes() is None
     assert breaker_scenes() == DEFAULT_SCENES
 
 

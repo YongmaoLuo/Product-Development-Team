@@ -16,7 +16,12 @@ way the architecture decided it should:
   the provider and moves the dispatch on to the next one, instead of
   retrying the same dead stream;
 * a stream that produces something after its errors is NOT broken;
-* a scene the breaker is not armed for only REPORTS the stall.
+* EVERY scene is armed by default, so a stall in a scene other than
+  ``execution`` breaks the stream too — the operator narrows the
+  breaker with ``PDT_429_BREAKER_SCENES``, and a scene left out of
+  that list only REPORTS the stall;
+* a storm of ``api_retry`` events (the spelling the CLI actually uses
+  for an upstream 429) trips the breaker as well.
 
 Why the clock is faked
 ----------------------
@@ -79,9 +84,37 @@ STORM = [
     (31.0, {"type": "system", "subtype": "api_error", "error": {"status": 429}}),
 ]
 
+#: The same stall in the spelling the CLI actually uses for an upstream
+#: rate limit: a ``system`` event of subtype ``api_retry`` carrying
+#: ``error_status: 429``. In a day's logs this appeared 666 times and
+#: ``api_error`` not at all — which is why the breaker never fired.
+STORM_RETRY = [
+    (0.0, {"type": "system", "subtype": "api_retry", "attempt": 1,
+           "max_retries": 10, "retry_delay_ms": 30000,
+           "error_status": 429, "error": "rate_limit"}),
+    (30.0, {"type": "system", "subtype": "api_retry", "attempt": 2,
+            "max_retries": 10, "retry_delay_ms": 30000,
+            "error_status": 429, "error": "rate_limit"}),
+    (31.0, {"type": "system", "subtype": "api_retry", "attempt": 3,
+            "max_retries": 10, "retry_delay_ms": 30000,
+            "error_status": 429, "error": "rate_limit"}),
+]
+
 
 def _api_error():
     return {"type": "system", "subtype": "api_error", "error": {"status": 429}}
+
+
+def _api_retry(status=429, attempt=1):
+    return {
+        "type": "system",
+        "subtype": "api_retry",
+        "attempt": attempt,
+        "max_retries": 10,
+        "retry_delay_ms": 30000,
+        "error_status": status,
+        "error": "rate_limit",
+    }
 
 
 def _assistant(text: str = "the answer"):
@@ -211,6 +244,23 @@ def _spy_graceful_shutdown(tool: ClaudeCodingTool) -> list[tuple]:
 
     tool._graceful_shutdown = _spy
     return calls
+
+
+def _clear_breaker_knobs(monkeypatch):
+    """Undo whatever the operator's shell left in the environment.
+
+    The tests below are about the DEFAULTS — every scene armed, a
+    one-minute window, a streak of three — so a stray
+    ``PDT_429_BREAKER_SEC`` in the developer's shell would quietly
+    change what they assert. The knobs are read from the environment
+    on every event, so they have to be cleared, not merely not set.
+    """
+    for name in (
+        "PDT_429_BREAKER_SCENES",
+        "PDT_429_BREAKER_SEC",
+        "PDT_429_BREAKER_STREAK",
+    ):
+        monkeypatch.delenv(name, raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -357,17 +407,20 @@ def test_429_then_output_does_not_trip(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# A scene the breaker is not armed for
+# Which scenes the breaker is armed for
 # ---------------------------------------------------------------------------
 
 
-def test_non_execution_scene_only_logs(monkeypatch):
-    """A scene outside the armed set reports the stall and keeps reading.
+def test_scene_outside_the_armed_list_only_logs(monkeypatch):
+    """A scene the operator left out of the list reports and keeps reading.
 
-    ``planning`` is not armed by default (the armed set is
-    ``{"execution"}``), so the breaker must NOT break the stream there —
-    but the observation is still worth having, so it is logged.
+    Every scene is armed by default, so the way to get a scene that is
+    NOT armed is to name the armed ones: ``PDT_429_BREAKER_SCENES``
+    set to ``execution`` leaves ``planning`` out. There the breaker
+    must NOT break the stream — but the observation is still worth
+    having, so it is logged.
     """
+    monkeypatch.setenv("PDT_429_BREAKER_SCENES", "execution")
     clock = _FakeClock()
     monkeypatch.setattr(coding_tool, "time", clock)
     tool, log = _make_tool()
@@ -401,6 +454,208 @@ def test_non_execution_scene_only_logs(monkeypatch):
     # breaker's own, before the raise.
     assert len(shutdowns) == 1, (
         f"an unarmed scene must not shut the child down early: {shutdowns}"
+    )
+
+
+def test_every_scene_is_armed_by_default(monkeypatch):
+    """A scene other than ``execution`` is armed by default too.
+
+    The breaker has no side effect on a stream that is producing, and
+    a stream that is erroring without producing is a stall wherever it
+    is dispatched from. So the default arming is EVERY scene — and
+    this test is what keeps the default from quietly narrowing itself
+    back to ``execution``.
+    """
+    _clear_breaker_knobs(monkeypatch)
+    clock = _FakeClock()
+    monkeypatch.setattr(coding_tool, "time", clock)
+    tool, log = _make_tool()
+    shutdowns = _spy_graceful_shutdown(tool)
+    proc = _make_process(clock, STORM)
+    monkeypatch.setattr(
+        coding_tool.subprocess, "Popen", lambda cmd, **kw: proc,
+    )
+
+    with pytest.raises(ApiError) as excinfo:
+        tool._run_claude_interactive("hello", scene="verification")
+
+    err = excinfo.value
+    assert err.status == "429", (
+        f"the stall must surface as a 429, got {err.status!r}"
+    )
+    assert err.args[0] == _breaker_text()
+
+    observed = log.named("provider_429_stream_breaker_observed")
+    assert observed, "the stall must be reported"
+    data = observed[0]["data"]
+    assert data["scene"] == "verification"
+    assert data["armed"] is True
+    assert log.named("provider_429_stream_breaker_tripped"), (
+        "an armed scene must also say that it broke the stream"
+    )
+    assert shutdowns and shutdowns[0][1] is False, (
+        "the child must be shut down gracefully before the raise"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The same stall in the CLI's own spelling
+# ---------------------------------------------------------------------------
+
+
+def test_api_retry_storm_raises_429_and_reaps_child(monkeypatch):
+    """``api_retry`` (429) trips the breaker exactly like ``api_error``.
+
+    This is the incident: the CLI answers an upstream rate limit with
+    ``api_retry``, not ``api_error``, so a breaker that only counted
+    ``api_error`` never fired. The whole failure path has to be the
+    same one — the graceful shutdown, the 429, the 「用量上限」 wording
+    that parks the provider — or the dispatch that finally breaks out
+    of a stalled stream lands somewhere that does not know what to do
+    with it.
+    """
+    _clear_breaker_knobs(monkeypatch)
+    clock = _FakeClock()
+    monkeypatch.setattr(coding_tool, "time", clock)
+    tool, log = _make_tool()
+    shutdowns = _spy_graceful_shutdown(tool)
+    proc = _make_process(clock, STORM_RETRY)
+    monkeypatch.setattr(
+        coding_tool.subprocess, "Popen", lambda cmd, **kw: proc,
+    )
+
+    with pytest.raises(ApiError) as excinfo:
+        tool._run_claude_interactive("hello", scene="verification")
+
+    err = excinfo.value
+    assert err.status == "429", (
+        f"the stall must surface as a 429, got {err.status!r}"
+    )
+    breaker_text = _breaker_text()
+    assert err.args[0] == breaker_text
+    assert coding_tool._classify_provider_failure(err) == "exhausted"
+
+    # The child was shut down gracefully, BEFORE the raise — not only
+    # by the read loop's ``finally``, and never with a bare SIGKILL.
+    assert shutdowns, "the breaker must shut the child down"
+    assert shutdowns[0][0] is proc
+    assert shutdowns[0][1] is False, (
+        "the graceful shutdown must happen with no exception in flight — "
+        "i.e. in the breaker itself, not only in the read loop's finally"
+    )
+
+    observed = log.named("provider_429_stream_breaker_observed")
+    assert observed, "the stall must be reported"
+    data = observed[0]["data"]
+    assert data["retries"] == 3
+    assert data["armed"] is True
+    assert data["scene"] == "verification"
+    assert log.named("provider_429_stream_breaker_tripped"), (
+        "an armed scene must also say that it broke the stream"
+    )
+
+
+def test_api_retry_for_another_status_does_not_trip(monkeypatch):
+    """A storm of non-429 retries is not this breaker's business.
+
+    The negative control for the case above: the same stream shape,
+    the same window, but the CLI is retrying a 500 instead of a rate
+    limit. The breaker must leave that stream alone — and the
+    dispatch must still get its answer.
+    """
+    _clear_breaker_knobs(monkeypatch)
+    clock = _FakeClock()
+    monkeypatch.setattr(coding_tool, "time", clock)
+    tool, log = _make_tool()
+    shutdowns = _spy_graceful_shutdown(tool)
+    events = [
+        (0.0, _api_retry(status=500, attempt=1)),
+        (30.0, _api_retry(status=500, attempt=2)),
+        (31.0, _api_retry(status=500, attempt=3)),
+        (1.0, _assistant("the answer")),
+        (1.0, _result("the answer")),
+    ]
+    proc = _make_process(clock, events)
+    monkeypatch.setattr(
+        coding_tool.subprocess, "Popen", lambda cmd, **kw: proc,
+    )
+
+    text, _session_id, _meta = tool._run_claude_interactive(
+        "hello", scene="verification",
+    )
+
+    assert "the answer" in text, "the stream must be read to the end"
+    assert not log.named("provider_429_stream_breaker_tripped"), (
+        "a non-429 retry storm must not break the stream"
+    )
+    assert len(shutdowns) == 1, (
+        f"expected only the cleanup reap, got {shutdowns}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The same thing, entered from the production entry point
+# ---------------------------------------------------------------------------
+
+
+def test_the_production_entry_reaches_the_breaker(monkeypatch):
+    """``query()`` — the entry a dispatch actually comes in by — trips it.
+
+    Every other test in this file calls ``_run_claude_interactive``
+    directly, which proves the wiring but not that the wiring is
+    REACHED. This one goes in through ``query()``, the way a real
+    dispatch does, and asserts the whole chain:
+
+    * the CLI's ``api_retry`` storm reaches the breaker and trips it;
+    * a scene that is not ``execution`` is armed by default;
+    * the breaker's 429 is an ``exhausted`` failure, so the fallback
+      layer parks the provider and the dispatch MOVES ON to the next
+      one — which is the entire point of breaking a stalled stream
+      instead of waiting on it.
+    """
+    _clear_breaker_knobs(monkeypatch)
+    clock = _FakeClock()
+    monkeypatch.setattr(coding_tool, "time", clock)
+    tool, log = _make_tool()
+
+    # The first provider answers with nothing but rate limits; the next
+    # one answers properly. That is the failover the breaker exists to
+    # make possible.
+    streams = [
+        list(STORM_RETRY),
+        [
+            (0.0, _assistant("the answer")),
+            (0.1, _result("the answer")),
+        ],
+    ]
+    spawned = {"n": 0}
+
+    def _popen(cmd, **kw):
+        events = streams[min(spawned["n"], len(streams) - 1)]
+        spawned["n"] += 1
+        return _make_process(clock, events)
+
+    monkeypatch.setattr(coding_tool.subprocess, "Popen", _popen)
+
+    text = tool.query("hello", scene="verification")
+
+    assert "the answer" in text, (
+        "the dispatch must move on to the next provider and answer"
+    )
+    observed = log.named("provider_429_stream_breaker_observed")
+    assert observed, "the stall must be reported on the production path"
+    data = observed[0]["data"]
+    assert data["scene"] == "verification"
+    assert data["armed"] is True
+    assert data["retries"] == 3
+    assert log.named("provider_429_stream_breaker_tripped"), (
+        "the breaker must have broken the stalled stream"
+    )
+    assert log.named("provider_fallback"), (
+        "the stalled provider must be parked and the dispatch moved on"
+    )
+    assert spawned["n"] >= 2, (
+        "a second dispatch must have happened — the fallback did not fire"
     )
 
 

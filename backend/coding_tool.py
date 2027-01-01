@@ -4639,9 +4639,12 @@ _BREAKER_WINDOW_SEC_DEFAULT = 60.0
 #: The default count — one 429 is a busy provider, three is a pattern.
 _BREAKER_STREAK_DEFAULT = 3
 
-#: The default scenes. ``execution`` is the scene whose dispatch is a
-#: long unattended run, so it is the one whose stream nobody watches.
-_BREAKER_SCENES_DEFAULT: FrozenSet[str] = frozenset({"execution"})
+#: The default scene set — ``None`` means "every scene". The breaker
+#: has no side effect on a stream that is producing, and a stream that
+#: is erroring without producing is a stall wherever it is dispatched
+#: from — so it is armed everywhere by default. ``PDT_429_BREAKER_SCENES``
+#: narrows it to the named scenes.
+_BREAKER_SCENES_DEFAULT: Optional[FrozenSet[str]] = None
 
 
 def breaker_window_sec() -> float:
@@ -4682,14 +4685,20 @@ def breaker_streak() -> int:
     return max(1, value)
 
 
-def breaker_scenes() -> FrozenSet[str]:
+def breaker_scenes() -> Optional[FrozenSet[str]]:
     """The scenes the breaker is armed for.
 
     ``PDT_429_BREAKER_SCENES`` — a comma- or space-separated list of
-    scene names. Unset falls back to ``{"execution"}``; a list that
-    names nothing also falls back, because "no scene" is not a
+    scene names. Unset falls back to :data:`_BREAKER_SCENES_DEFAULT`,
+    which is ``None`` — every scene is armed. A list that names
+    nothing also falls back to the default, because "no scene" is not a
     configuration — it is a typo that would silently disarm the
     breaker everywhere.
+
+    Returns:
+        ``None`` when every scene is armed; the set of armed scene
+        names when the operator has narrowed the breaker down to the
+        scenes they named.
     """
     raw = os.environ.get(ENV_BREAKER_SCENES)
     if raw is None:
@@ -4698,11 +4707,30 @@ def breaker_scenes() -> FrozenSet[str]:
     return names or _BREAKER_SCENES_DEFAULT
 
 
+def _retry_error_status_is_429(error_status: Any) -> bool:
+    """True when an ``api_retry`` stream event reports HTTP 429.
+
+    The Claude CLI does not answer an upstream rate limit with an
+    ``api_error`` — it answers with a ``system`` event of subtype
+    ``api_retry`` carrying the status in ``error_status``. A breaker
+    that only counts ``api_error`` therefore never sees the incident
+    it exists for.
+
+    ``error_status`` arrives as an int from the CLI, but a stream is
+    JSON and JSON has no type discipline: ``"429"`` is the same
+    answer. Anything that is not a number is not a 429.
+    """
+    try:
+        return int(str(error_status).strip()) == 429
+    except (TypeError, ValueError):
+        return False
+
+
 class _StreamStallBreaker:
     """Has this stream been erroring for a long time without producing?
 
     The rule, in one sentence: a stall is ``streak`` consecutive
-    ``api_error`` events that span at least ``window_sec`` seconds
+    429 error events that span at least ``window_sec`` seconds
     without a production line in between.
 
     The three kinds of event the stream carries, and what each does to
@@ -4718,6 +4746,15 @@ class _StreamStallBreaker:
       must not count towards the streak and it must not clear it
       either — a stream event that says nothing about production is not
       evidence of production.
+
+    On top of that there is a fourth kind, and it is the one the
+    incident actually arrived in: ``system`` with subtype ``api_retry``
+    and ``error_status`` 429. The CLI reports an upstream rate limit
+    as a *retry* — it is going to try again — so this is the same
+    error as an ``api_error``, spelled the way the CLI spells it. It
+    counts towards the streak exactly like an ``api_error`` does. An
+    ``api_retry`` for any OTHER status (a 500, say) is neither an
+    error nor production: it does not count, and it does not clear.
 
     The window is measured from the FIRST error of the current streak,
     not from the last production line. That choice matters: a stream
@@ -4741,7 +4778,13 @@ class _StreamStallBreaker:
         #: arrived. ``None`` until there is one.
         self._base: Optional[float] = None
 
-    def observe(self, event_type: str, subtype: str, now: float) -> bool:
+    def observe(
+        self,
+        event_type: str,
+        subtype: str,
+        now: float,
+        error_status: Any = None,
+    ) -> bool:
         """Feed one stream event in; ``True`` means "break this stream".
 
         Args:
@@ -4753,6 +4796,9 @@ class _StreamStallBreaker:
                 (``time.monotonic()`` in production). It is passed in
                 rather than read here so the state machine stays pure
                 and testable without a clock.
+            error_status: The HTTP status an ``api_retry`` event
+                reports. Only an ``api_retry`` that reports 429 counts
+                as an error; every other status is ignored.
 
         Returns:
             ``True`` when this event completes a stall — at least
@@ -4774,7 +4820,13 @@ class _StreamStallBreaker:
             self._base = None
             return False
 
-        if event_type == "system" and subtype == "api_error":
+        if event_type == "system" and (
+            subtype == "api_error"
+            or (
+                subtype == "api_retry"
+                and _retry_error_status_is_429(error_status)
+            )
+        ):
             self._streak += 1
             if self._base is None:
                 self._base = float(now)
@@ -7977,16 +8029,21 @@ class ClaudeCodingTool(CodingTool):
         # "has it gone quiet?" but "has it been erroring for a long time
         # WITHOUT producing anything?". The state machine is the one from
         # the same change (see :class:`_StreamStallBreaker`): a streak of
-        # consecutive ``api_error`` events that span a window, with a
-        # production line (``assistant`` / ``user``) clearing both.
+        # consecutive 429 error events that span a window, with a
+        # production line (``assistant`` / ``user``) clearing both. A 429
+        # reaches the breaker as ``api_retry`` (the CLI's way of saying
+        # "I am going to try again") as often as it does as
+        # ``api_error``, and both count.
         #
-        # The breaker is ARMED per scene. ``execution`` is the default
-        # (the scene whose dispatch is a long unattended run, and the one
-        # nobody is watching); the operator can name others through
-        # ``PDT_429_BREAKER_SCENES``. A scene that is not armed still
-        # REPORTS the stall — the observation is worth having anywhere —
-        # but it is not broken, because a stall in a scene whose
-        # dispatch somebody is watching is not the same emergency.
+        # The breaker is ARMED per scene, and EVERY scene is armed by
+        # default: the breaker has no side effect on a stream that is
+        # producing, and a stream that is erroring without producing is
+        # a stall wherever it is dispatched from. The operator narrows
+        # it through ``PDT_429_BREAKER_SCENES``, which names the
+        # scenes to keep. A scene that is not armed still REPORTS the
+        # stall — the observation is worth having anywhere — but it is
+        # not broken, because a stall in a scene whose dispatch somebody
+        # is watching is not the same emergency.
         # ------------------------------------------------------------------
         breaker = _StreamStallBreaker(
             window_sec=breaker_window_sec(),
@@ -8000,11 +8057,13 @@ class ClaudeCodingTool(CodingTool):
         # at the last production line, and it is what the report below
         # calls "no output for N seconds".
         last_production_ts = [time.monotonic()]
-        # Consecutive ``api_error`` events in this stream. Tracked here
-        # so the report can name the retry count without reaching into
-        # the breaker's private state; the rules are the breaker's own
-        # (an error counts, a production line clears, anything else is
-        # neither), so the two counts always agree.
+        # Consecutive 429 error events in this stream (``api_error`` and
+        # ``api_retry`` that reports a 429 — the two spellings the CLI
+        # uses for the same thing). Tracked here so the report can name
+        # the retry count without reaching into the breaker's private
+        # state; the rules are the breaker's own (an error counts, a
+        # production line clears, anything else is neither), so the two
+        # counts always agree.
         api_error_streak = [0]
 
         def _break_stalled_stream(now: float) -> None:
@@ -8029,7 +8088,10 @@ class ClaudeCodingTool(CodingTool):
                     and moves on to the next one.
             """
             silent_sec = max(0.0, float(now) - float(last_production_ts[0]))
-            armed = breaker_scene in breaker_scenes()
+            # ``None`` means "every scene is armed"; a set means the
+            # operator named the scenes to keep.
+            armed_scenes = breaker_scenes()
+            armed = armed_scenes is None or breaker_scene in armed_scenes
             data = {
                 "scene": breaker_scene,
                 "armed": armed,
@@ -8040,7 +8102,7 @@ class ClaudeCodingTool(CodingTool):
                 "provider": getattr(self, "current_call_provider", None),
             }
             message = (
-                "Provider stream stalled: {retries} consecutive api_error "
+                "Provider stream stalled: {retries} consecutive 429 error "
                 "event(s) and no output for {silent:.1f}s "
                 "(window {window:.0f}s, scene {scene!r}, armed={armed})"
             ).format(
@@ -8126,9 +8188,22 @@ class ClaudeCodingTool(CodingTool):
                         # everything the breaker was counting is stale.
                         last_production_ts[0] = now
                         api_error_streak[0] = 0
-                    elif event_type == "system" and event_subtype == "api_error":
+                    elif event_type == "system" and (
+                        event_subtype == "api_error"
+                        or (
+                            event_subtype == "api_retry"
+                            and _retry_error_status_is_429(
+                                event.get("error_status")
+                            )
+                        )
+                    ):
                         api_error_streak[0] += 1
-                    if breaker.observe(event_type, event_subtype, now):
+                    if breaker.observe(
+                        event_type,
+                        event_subtype,
+                        now,
+                        error_status=event.get("error_status"),
+                    ):
                         _break_stalled_stream(now)
 
                     if event_type == "system":
