@@ -46,6 +46,12 @@ What is pinned here
     unchanged ``started_at`` does not rotate;
   * the push that follows a rotation calls ``send_message`` (Feishu)
     and a fresh send (Telegram) — never the edit path;
+  * 2027-01-01: the OLD card is retired on the way out — patched into
+    a grey 「🗄 旧卡片」 that says it belongs to an earlier run — so the
+    chat does not keep a frozen frame that reads as "this plan is
+    running".  The retirement is best-effort: a card that cannot be
+    patched (it expired, the transport is down) does NOT stop the
+    rotation;
   * the rotation's push is not swallowed by the min-interval gate: the
     card for the new run must go out now.
 
@@ -358,6 +364,10 @@ class _FakeClient:
     def __init__(self) -> None:
         self.sent: List[Dict[str, Any]] = []
         self.updated: List[Any] = []
+        #: The content of every patch, so a test can read WHAT the card
+        #: was patched into (2027-01-01: the old card is retired, so a
+        #: patch is not automatically the live card being refreshed).
+        self.contents: List[str] = []
 
     def send_message(self, receive_id, content, msg_type="interactive"):
         self.sent.append({"receive_id": receive_id, "content": content,
@@ -366,7 +376,13 @@ class _FakeClient:
 
     def update_message(self, message_id, content):
         self.updated.append(message_id)
+        self.contents.append(content)
         return "ok"
+
+
+def _is_retirement(content: str) -> bool:
+    """True when a patch body is the retired-card card."""
+    return "旧卡片" in content
 
 
 def _rotation_setup(notifier, tmp_path, monkeypatch, started_at: str) -> None:
@@ -387,7 +403,15 @@ def _rotation_setup(notifier, tmp_path, monkeypatch, started_at: str) -> None:
 def test_the_push_after_a_rotation_sends_a_new_feishu_card(
     notifier, tmp_path, monkeypatch,
 ):
-    """The rotated card goes out as a NEW message, not an edit."""
+    """The rotated card goes out as a NEW message, not an edit.
+
+    2027-01-01: the old card is no longer left untouched — it is
+    RETIRED (patched into a grey 「🗄 旧卡片」) before it is forgotten,
+    because a card left frozen on a blue 「🔧 修复执行中」 reads as
+    "this plan is running" long after it stopped.  So the old card is
+    patched exactly once, into the retired form, and the NEW run's
+    card goes out as a new message.
+    """
     _rotation_setup(notifier, tmp_path, monkeypatch, "2026-11-14T01:00:00Z")
 
     notifier._watch_execution_progress()
@@ -396,7 +420,11 @@ def test_the_push_after_a_rotation_sends_a_new_feishu_card(
     notifier._drain_and_push()
 
     client = notifier._client
-    assert client.updated == [], "the old card must not be edited"
+    assert client.updated == ["om_old"], (
+        "the old card must be patched exactly once — into the retired "
+        f"form, not left frozen: {client.updated}"
+    )
+    assert _is_retirement(client.contents[0]), client.contents[0]
     assert len(client.sent) == 1
     assert client.sent[0]["receive_id"] == "oc_test"
     # The new message id is the one that is persisted from now on.
@@ -550,9 +578,14 @@ def test_a_stopped_plan_that_is_restarted_gets_a_new_card(
         "the restarted run must get a new card at the bottom of the chat"
     )
     assert notifier._client.sent[0]["receive_id"] == "oc_test"
-    assert notifier._client.updated == ["om_old"], (
-        "the old card was edited in place when the plan stopped; it is "
-        "not edited again"
+    assert notifier._client.updated == ["om_old", "om_old"], (
+        "the card was edited in place when the plan stopped, and it was "
+        "edited again when the plan was started again — the second edit "
+        "is the retirement, which is what stops the old card from "
+        "reading as a running one"
+    )
+    assert _is_retirement(notifier._client.contents[-1]), (
+        notifier._client.contents[-1]
     )
     assert notifier._states[PLAN_ID].message_id == "om_new"
 
@@ -607,3 +640,167 @@ def test_a_repair_round_after_verification_failed_posts_no_new_card(
         "the card that is already in the chat must be edited in place"
     )
     assert notifier._states[PLAN_ID].message_id == "om_old"
+
+
+# ---------------------------------------------------------------------------
+# 2027-01-01: the old card is retired on the way out
+# ---------------------------------------------------------------------------
+#
+# A plan that is started again gets a NEW card, and the OLD one used
+# to stay in the chat exactly as it was — frozen on whatever frame it
+# happened to be on, most often a blue 「🔧 修复执行中」 that reads as
+# "this plan is running".  One plan had 51 cards in the chat; 846 had
+# been left across the tree.
+#
+# So the old card is patched into a grey 「🗄 旧卡片」 that says it
+# belongs to an earlier run and is no longer updated.  The retirement
+# is BEST-EFFORT: it is a cosmetic edit of a card that is already
+# history, and it must never hold up — or break — the rotation.
+
+
+class _FailingClient(_FakeClient):
+    """A client whose patches fail the way a dead card's do."""
+
+    def __init__(self, outcome: str = "gone") -> None:
+        super().__init__()
+        self.outcome = outcome
+
+    def update_message(self, message_id, content):
+        self.updated.append(message_id)
+        self.contents.append(content)
+        return self.outcome
+
+
+class _RaisingClient(_FakeClient):
+    """A client whose transport raises."""
+
+    def update_message(self, message_id, content):
+        self.updated.append(message_id)
+        raise RuntimeError("network is down")
+
+
+def test_the_old_card_is_retired_into_a_grey_old_card(
+    notifier, tmp_path, monkeypatch,
+):
+    """The old card says it is old.
+
+    The retirement is a real card — grey, titled 「🗄 旧卡片」 — not a
+    blank one: the operator has to be able to see, at a glance, that
+    this card is not the live one.
+    """
+    _rotation_setup(notifier, tmp_path, monkeypatch, "2026-11-14T01:00:00Z")
+
+    notifier._watch_execution_progress()
+
+    client = notifier._client
+    assert client.updated == ["om_old"], client.updated
+    payload = client.contents[0]
+    assert "旧卡片" in payload, payload
+    assert '"template": "grey"' in payload, payload
+    assert PLAN_ID in payload, payload
+
+
+def test_a_dead_old_card_does_not_stop_the_rotation(
+    notifier, tmp_path, monkeypatch,
+):
+    """A card that expired is history anyway — the rotation goes on.
+
+    ``UPDATE_GONE`` means the card is provably dead: there was nothing
+    to retire, and nothing to retry.  The rotation must not wait for
+    it, and it must not fail because of it.
+    """
+    _rotation_setup(notifier, tmp_path, monkeypatch, "2026-11-14T01:00:00Z")
+    notifier._client = _FailingClient("gone")
+
+    notifier._watch_execution_progress()
+
+    assert notifier._client.updated == ["om_old"], (
+        "the retirement must have been ATTEMPTED — a card that cannot "
+        "be patched is still a card that was left behind"
+    )
+    assert _kinds(_peek(notifier)) == [KIND_PLAN_RESTARTED]
+    assert notifier._states[PLAN_ID].message_id is None
+
+    notifier._drain_and_push()
+    assert len(notifier._client.sent) == 1, (
+        "the new run's card must go out even though the old card could "
+        "not be retired"
+    )
+    assert notifier._states[PLAN_ID].message_id == "om_new"
+
+
+def test_a_failing_transport_does_not_stop_the_rotation(
+    notifier, tmp_path, monkeypatch,
+):
+    """A transport that raises must not break the watch.
+
+    The retirement is a network call, and the network is not always
+    there.  A card that cannot be patched is still history, and the
+    rotation has to happen anyway.
+    """
+    _rotation_setup(notifier, tmp_path, monkeypatch, "2026-11-14T01:00:00Z")
+    notifier._client = _RaisingClient()
+
+    notifier._watch_execution_progress()
+
+    assert notifier._client.updated == ["om_old"], (
+        "the retirement must have been ATTEMPTED before it failed"
+    )
+    assert _kinds(_peek(notifier)) == [KIND_PLAN_RESTARTED]
+    assert notifier._states[PLAN_ID].message_id is None
+
+
+def test_the_old_telegram_message_is_retired_too(
+    notifier, tmp_path, monkeypatch,
+):
+    """The Telegram mirror is retired the same way.
+
+    The mirror is a copy of the card, so a mirror left frozen on the
+    old frame is exactly the same confusion in the other channel.
+    """
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:test-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "-1001234567890")
+    edits: List[tuple] = []
+
+    def _fake_edit(text, config, message_id):
+        edits.append((text, message_id))
+        return "edited"
+
+    monkeypatch.setattr(fn, "edit_telegram_message_outcome", _fake_edit)
+    _rotation_setup(notifier, tmp_path, monkeypatch, "2026-11-14T01:00:00Z")
+
+    notifier._watch_execution_progress()
+
+    assert len(edits) == 1, edits
+    text, message_id = edits[0]
+    assert message_id == "1402", edits
+    assert "旧卡片" in text, text
+
+
+def test_a_telegram_transport_failure_does_not_stop_the_rotation(
+    notifier, tmp_path, monkeypatch,
+):
+    """A Telegram failure must not break the rotation either.
+
+    Same rule as the Feishu side: the retirement is best-effort and
+    cosmetic, and the rotation is not.
+    """
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123456:test-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "-1001234567890")
+    edits: List[str] = []
+
+    def _raising_edit(text, config, message_id):
+        edits.append(message_id)
+        raise RuntimeError("telegram is down")
+
+    monkeypatch.setattr(fn, "edit_telegram_message_outcome", _raising_edit)
+    _rotation_setup(notifier, tmp_path, monkeypatch, "2026-11-14T01:00:00Z")
+
+    notifier._watch_execution_progress()
+
+    assert edits == ["1402"], (
+        "the retirement of the Telegram mirror must have been ATTEMPTED "
+        "before it failed"
+    )
+    assert _kinds(_peek(notifier)) == [KIND_PLAN_RESTARTED]
+    assert notifier._states[PLAN_ID].message_id is None

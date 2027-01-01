@@ -26,8 +26,10 @@ card went red → blue → red as the rounds went by.
 
 The tests here pin:
 
-1. the four colours this change moves — the repairing half is **blue**
-   while the loop is working on it, a **stopped** loop stays red, and
+1. the colours this change moves — the repairing half is **blue**
+   while the loop is working on it, the round-start **preflight** is
+   blue too (it is the loop working, not an outcome), the **waiting**
+   bucket has an amber of its own, a **stopped** loop stays red, and
    the two phases that need the operator (``stopped`` /
    ``postprocess_failed``) are red rather than orange;
 2. the **alignment** itself: the card's colour is the colour the page
@@ -72,12 +74,12 @@ _STYLE_CSS = _REPO_ROOT / "frontend" / "style.css"
 #: variables of ``frontend/style.css``:
 #:
 #:   [data-span="running"]   → var(--info)     → blue
-#:   [data-span="queued"]    → var(--warning)  → orange
+#:   [data-span="queued"]    → var(--warning)  → yellow
 #:   [data-span="attention"] → var(--danger)   → red
 #:   [data-span="finished"]  → var(--success)  → green
 SPAN_COLORS = {
     SPAN_RUNNING: "blue",
-    SPAN_QUEUED: "orange",
+    SPAN_QUEUED: "yellow",
     SPAN_ATTENTION: "red",
     SPAN_FINISHED: "green",
 }
@@ -85,8 +87,18 @@ SPAN_COLORS = {
 #: The CSS variable each card colour is drawn in.  ``blue`` is the
 #: page's ``--info`` and not a colour of its own: the two surfaces have
 #: to mean the same thing by the same name.
+#:
+#: 2027-01-01: the waiting bucket is ``yellow`` — the amber the page
+#: draws its queued group in.  ``orange`` stays on the amber too: the
+#: card uses it for a PARTIAL or PAUSED plan, and the page uses the
+#: amber for those pills as well (``--warning``), so the two names
+#: describe one colour with two jobs.  That is why the table below is
+#: read as a VARIABLE and not as a name: two card colours share one
+#: variable, and a lookup that had to pick one of them would pick
+#: arbitrarily.
 CARD_COLOR_VARS = {
     "blue": "--info",
+    "yellow": "--warning",
     "orange": "--warning",
     "red": "--danger",
     "green": "--success",
@@ -106,6 +118,7 @@ def _header(
     verification_max_rounds: int = 0,
     verification_stop_reason: Optional[str] = None,
     execution_in_flight: bool = False,
+    verification_in_flight: bool = False,
     post_processing_seen: bool = False,
     tasks: Optional[Dict[str, int]] = None,
     plan_id: str = "p1",
@@ -120,13 +133,21 @@ def _header(
         verification_max_rounds=verification_max_rounds,
         verification_stop_reason=verification_stop_reason,
         execution_in_flight=execution_in_flight,
+        verification_in_flight=verification_in_flight,
         post_processing_seen=post_processing_seen,
     )
     return _resolve_header(status, dict(counts))
 
 
-def _span_color(span: str) -> str:
-    """The colour the page draws a group in — read off the stylesheet."""
+def _span_var(span: str) -> str:
+    """The CSS variable the page draws a group in — read off the sheet.
+
+    Read as a VARIABLE and not as a card-colour name: two card colours
+    share the amber (``--warning``) — the waiting bucket and the
+    partial/paused one — so a lookup from the variable back to a single
+    name would have to pick one of them arbitrarily, and the answer
+    would depend on the order of a dict.
+    """
     css = _STYLE_CSS.read_text(encoding="utf-8")
     for match in re.finditer(
         r'\[data-span="(?P<span>[a-z]+)"\]\s*\{(?P<body>[^}]*)\}', css
@@ -138,14 +159,7 @@ def _span_color(span: str) -> str:
             f"the {span!r} group is not drawn in a CSS variable: "
             f"{match.group('body')!r}"
         )
-        name = variable.group(1)
-        for color, var in CARD_COLOR_VARS.items():
-            if var == name:
-                return color
-        raise AssertionError(
-            f"the {span!r} group is drawn in {name!r}, which is not one of "
-            f"the card's colours: {sorted(CARD_COLOR_VARS.values())}"
-        )
+        return variable.group(1)
     raise AssertionError(f"the stylesheet has no [data-span={span!r}] rule")
 
 
@@ -273,9 +287,10 @@ def test_the_group_colours_are_the_ones_the_stylesheet_draws():
     trusted to be written down correctly here.
     """
     for span, color in SPAN_COLORS.items():
-        assert _span_color(span) == color, (
-            f"the {span!r} group is not drawn in the card's {color!r}: "
-            f"{_span_color(span)!r}"
+        expected = CARD_COLOR_VARS[color]
+        assert _span_var(span) == expected, (
+            f"the {span!r} group is not drawn in the card's {color!r} "
+            f"({expected!r}): {_span_var(span)!r}"
         )
 
 
@@ -333,6 +348,59 @@ def test_a_repairing_card_with_a_stopped_loop_is_the_attention_colour():
     assert header["color"] == "red", header
 
 
+def test_a_preflighting_card_is_the_colour_the_running_group_is_drawn_in():
+    """A plan in its round-start preflight is drawn in the running group.
+
+    The same alignment, one window further on.  The plan's phase is
+    ``verification`` and its round is LIVE, so the page draws it in the
+    running group (blue).  The card said 「❌ 验证失败」 in RED in that
+    window — the previous round's verdict read as the plan's outcome —
+    so the page and the card disagreed about a plan that was working.
+
+    The card now says 「🔎 预检中」 in the working colour, and the two
+    surfaces answer the same question the same way.
+    """
+    facts = PlanFacts(
+        phase="verification",
+        has_verification=True,
+        verification_running=True,
+    )
+
+    span = scheduler_span(facts)
+    assert span == SPAN_RUNNING, facts
+
+    header = _header(
+        phase=facts.phase,
+        verification_status="failed",
+        verification_round=2,
+        verification_max_rounds=4,
+        verification_in_flight=True,
+    )
+    assert header["color"] == SPAN_COLORS[span], header
+    assert header["color"] == "blue", header
+    assert "🔎 预检中" in header["title"], header
+
+
+def test_a_waiting_card_is_the_colour_the_queued_group_is_drawn_in():
+    """A plan waiting for its turn is drawn in the queued group.
+
+    The waiting bucket is the one group the card used to get wrong in
+    both directions: ``queued`` wore the colour of a FINISHED plan and
+    ``ready`` the colour of a RUNNING one, so the operator could not
+    tell the three apart.  The card's waiting colour is the amber the
+    page draws its queued group in.
+    """
+    facts = PlanFacts(phase="queued")
+
+    span = scheduler_span(facts)
+    assert span == SPAN_QUEUED, facts
+
+    for phase in ("queued", "ready"):
+        header = _header(phase=phase)
+        assert header["color"] == SPAN_COLORS[span], header
+        assert header["color"] == "yellow", header
+
+
 # ---------------------------------------------------------------------------
 # What this change does NOT move
 # ---------------------------------------------------------------------------
@@ -341,8 +409,11 @@ def test_a_repairing_card_with_a_stopped_loop_is_the_attention_colour():
 @pytest.mark.parametrize(
     "kwargs,expect_color",
     [
-        # A waiting plan is not wrong — green.
-        ({"phase": "queued"}, "green"),
+        # A waiting plan is not working and not done — it has the
+        # waiting colour of its own (2027-01-01: it used to wear the
+        # colour of a finished plan).
+        ({"phase": "queued"}, "yellow"),
+        ({"phase": "ready"}, "yellow"),
         # The verification chain and the execution are working — blue.
         (
             {"phase": "verification_running", "verification_status": "running"},

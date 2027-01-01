@@ -69,6 +69,7 @@ from .cards import (
     VERIFICATION_PHASES,
     VERIFICATION_TERMINAL_STATUSES,
     build_progress_card,
+    build_retired_card,
     build_verification_card,
     card_payload,
     card_text_runs,
@@ -105,8 +106,10 @@ from .state_events import (
     StateEvent,
 )
 from .telegram_client import (
+    EDIT_EDITED,
     MAX_MESSAGE_CHARS,
     escape_markdown_v2,
+    edit_telegram_message_outcome,
     load_telegram_config,
     send_or_edit_telegram,
 )
@@ -1365,6 +1368,16 @@ class FeishuNotifier:
         ``_push_to_feishu`` / ``_push_to_telegram``) — no special
         case is added there.
 
+        2027-01-01: the OLD card is retired on the way out.  It used
+        to be left in the chat exactly as it was — frozen on whatever
+        frame it happened to be on, most often a blue 「🔧 修复执行中」
+        that reads as "this plan is running" — so a plan with 51 cards
+        left 51 stale frames behind and the operator could not tell
+        which one was live.  The old card is patched into a grey
+        「🗄 旧卡片」 that says it belongs to an earlier run (see
+        ``_retire_replaced_card``).  That is best-effort and it never
+        delays the rotation: the new run's card goes out either way.
+
         Returns True when a rotation happened (and the caller gets a
         ``plan_restarted`` event queued).
         """
@@ -1378,6 +1391,12 @@ class FeishuNotifier:
         started_at = str(raw).strip()
         if not started_at:
             return False
+
+        # The ids of the card that is about to be replaced.  Set inside
+        # the lock below; ``None`` here means "there was no card to
+        # retire" (a plan whose first push never landed).
+        old_message_id: Optional[str] = None
+        old_telegram_message_id: Optional[str] = None
 
         try:
             with self._states_lock:
@@ -1427,6 +1446,18 @@ class FeishuNotifier:
                     return False
 
                 # A new execution: the live card belongs to the old run.
+                #
+                # 2027-01-01: the old card is **retired** before it is
+                # forgotten — it is patched into a grey 「🗄 旧卡片」 so
+                # the chat does not keep a frozen frame that reads as
+                # "this plan is running" (the usual last frame was a
+                # blue 「🔧 修复执行中」).  The ids are captured HERE,
+                # inside the lock, because they are the state the
+                # lock protects; the network call that retires them
+                # happens after the lock is released (see
+                # ``_retire_replaced_card``).
+                old_message_id = state.message_id
+                old_telegram_message_id = state.telegram_message_id
                 state.message_id = None
                 state.telegram_message_id = None
                 state.last_fingerprint = None
@@ -1447,6 +1478,15 @@ class FeishuNotifier:
             )
             return False
 
+        # The rotation is done; the old card is now the only thing
+        # standing between the chat and a card that lies about being
+        # live.  Retiring it is best-effort: a failure here is logged
+        # and nothing else — the rotation itself has already happened,
+        # and the new run's card must not wait for it.
+        self._retire_replaced_card(
+            plan_id, old_message_id, old_telegram_message_id,
+        )
+
         logger.warning(
             "[feishu_notifier] exec watch: plan=%s was started again "
             "(started_at %s -> %s) — rotating the card", plan_id, prev,
@@ -1458,6 +1498,121 @@ class FeishuNotifier:
             payload={"sub_kind": "execution_restarted"},
         ))
         return True
+
+    def _retire_replaced_card(
+        self,
+        plan_id: str,
+        message_id: Optional[str],
+        telegram_message_id: Optional[str],
+    ) -> None:
+        """Retire the card the PREVIOUS run left in the chat.
+
+        2027-01-01: a plan that is started again gets a NEW card, and
+        the old one used to stay in the chat exactly as it was — frozen
+        on whatever frame it happened to be on, most often a blue
+        「🔧 修复执行中」 that reads as "this plan is running".  With
+        51 cards for one plan (and 846 across the tree), the operator
+        had no way to tell which card was the live one.
+
+        So the old card is patched into a grey 「🗄 旧卡片」 that says
+        it belongs to an earlier run and is no longer updated.  Both
+        channels are retired the same way: the Feishu card through
+        ``update_message``, the Telegram mirror through an edit.
+
+        **Best effort, and it must stay that way.**  A failure here
+        (the card expired, the transport is down, the message was
+        deleted) is logged and nothing more: the rotation has already
+        happened, and the new run's card must not wait for a cosmetic
+        edit of a card that is already history.  Nothing here raises.
+
+        The network calls happen OUTSIDE ``_states_lock`` — the lock
+        protects the state, and a card edit must not hold it for the
+        length of an HTTP round trip.
+        """
+        if not message_id and not telegram_message_id:
+            return
+
+        if message_id:
+            self._retire_feishu_card(plan_id, message_id)
+        if telegram_message_id:
+            self._retire_telegram_message(plan_id, telegram_message_id)
+
+    def _retire_feishu_card(self, plan_id: str, message_id: str) -> None:
+        """Patch one Feishu card into the retired form. Never raises."""
+        if self._client is None:
+            # Feishu is disabled in this process: there is nothing to
+            # patch, and nothing to complain about either.
+            return
+        try:
+            payload = json.dumps(
+                card_payload(build_retired_card(plan_id)),
+                ensure_ascii=False,
+            )
+            result = self._client.update_message(message_id, payload)
+        except Exception:
+            logger.exception(
+                "[feishu_notifier] retiring the old card %s for plan=%s "
+                "raised; the rotation itself is unaffected",
+                message_id, plan_id,
+            )
+            return
+        if result == UPDATE_OK:
+            logger.warning(
+                "[feishu_notifier] retired the old card %s for plan=%s",
+                message_id, plan_id,
+            )
+            return
+        # ``UPDATE_GONE`` (the card is already dead) and
+        # ``UPDATE_TRANSIENT`` (a rate limit, a 5xx — the card may well
+        # still be alive) are both logged and dropped.  There is
+        # nothing to retry here: the card is history either way, and a
+        # retry loop would only add traffic to a card nobody reads.
+        logger.warning(
+            "[feishu_notifier] could not retire the old card %s for "
+            "plan=%s (update_message=%s); the rotation is unaffected",
+            message_id, plan_id, result,
+        )
+
+    def _retire_telegram_message(
+        self, plan_id: str, telegram_message_id: str,
+    ) -> None:
+        """Edit one Telegram message into the retired form. Never raises.
+
+        The edit is done through ``edit_telegram_message_outcome``
+        rather than ``send_or_edit_telegram``: the latter FALLS BACK
+        to sending a fresh message when the edit fails, and a fresh
+        "old card" message at the bottom of the chat is the opposite of
+        what this is for.
+        """
+        if not _telegram_channel_provisioned(plan_id):
+            return
+        try:
+            chat_id = _resolve_telegram_chat_id(plan_id)
+            config = load_telegram_config(chat_id)
+            rendered = _render_card_as_markdown(
+                build_retired_card(plan_id), plan_id,
+            )
+            outcome = edit_telegram_message_outcome(
+                rendered, config, telegram_message_id,
+            )
+        except Exception:
+            logger.exception(
+                "[feishu_notifier] retiring the old telegram message %s "
+                "for plan=%s raised; the rotation itself is unaffected",
+                telegram_message_id, plan_id,
+            )
+            return
+        if outcome == EDIT_EDITED:
+            logger.warning(
+                "[feishu_notifier] retired the old telegram message %s for "
+                "plan=%s", telegram_message_id, plan_id,
+            )
+            return
+        logger.warning(
+            "[feishu_notifier] could not retire the old telegram message %s "
+            "for plan=%s (edit=%s); the rotation is unaffected",
+            telegram_message_id, plan_id, outcome,
+        )
 
     def _note_terminal_phase(
         self, plan_id: str, phase: Any,

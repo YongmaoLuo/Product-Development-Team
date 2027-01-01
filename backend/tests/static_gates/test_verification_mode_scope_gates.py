@@ -1476,8 +1476,19 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # `d42ad19a…`，由 `ce5494e5…` 前移，不是抄来的）。表内条目集合与条目数不变、
     # sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
     # 缓存版本号 `style.css?v=23` → `?v=24`：改了 `.css` 就要让浏览器问一次新的文件。
+    # 2027-01-01（本次，等待中的计划要有自己的颜色）：因「排队中显示的颜色与执行中一样，
+    # 分不出来」给 `frontend/style.css` 改了等待桶的四条规则（侧边栏胶囊
+    # `.phase-ready` / `.phase-queued` 与计划列表徽章 `.plan-status.ready` /
+    # `.plan-status.queued` 改用等待色 `--warning-bg` / `--warning`，即调度页 queued 组
+    # 已经在用的那个颜色），并给详情面板的状态点补了 `[data-status-color="yellow"]`
+    # （后端现在会给等待中的计划发这个颜色，缺了它面板会把「排队中」画成灰色），
+    # 按本 gate 的既定流程把冻结基线前移到本分支的批准态（工作区
+    # `shasum -a 256 frontend/style.css` 实测值 `5570b544…`，由 `d42ad19a…` 前移，
+    # 不是抄来的）。表内条目集合与条目数不变、sha256 仍逐字节比对 —— 这是「移动冻结」
+    # 不是「放松门禁」。
+    # 缓存版本号 `style.css?v=24` → `?v=25`：改了 `.css` 就要让浏览器问一次新的文件。
     "frontend/style.css": (
-        "d42ad19a676e5d39c5958fdeb9d8c4883a47b646a386d637bfeda155cf2fc0d0"
+        "5570b544387c1bc243eb6adeae650d1df532eec52f197416c7cdfa1f1d20d27c"
     ),
     # 2026-10-31：因本分支新增 `_repair_exit_writer`（修复轮退出事件的单一写入器）
     # 改动本文件，按本 gate 的既定流程重新钉住该文件的哈希。
@@ -3560,8 +3571,15 @@ FROZEN_SCHEDULER_SURFACE_SHA256: dict[str, str] = {
     # 的既定流程把哈希前移到本分支的批准态（工作区 `shasum -a 256 frontend/index.html`
     # 实测值 `176ffa69…`，由 `f3c24afe…` 前移，不是抄来的）。表内条目集合与条目数不变、
     # sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
+    # 2027-01-01（本次，等待中的计划要有自己的颜色）：因上面那次 `frontend/style.css`
+    # 的改动（等待桶的四条规则改用等待色，并给详情面板的状态点补
+    # `[data-status-color="yellow"]`）改动了 `frontend/index.html`，并把 `style.css` 的
+    # 缓存版本号前移到 `?v=25`（改了文件就要让浏览器问一次新的文件），按本 gate 的
+    # 既定流程把哈希前移到本分支的批准态（工作区 `shasum -a 256 frontend/index.html`
+    # 实测值 `d1f0701c…`，由 `176ffa69…` 前移，不是抄来的）。表内条目集合与条目数不变、
+    # sha256 仍逐字节比对 —— 这是「移动冻结」不是「放松门禁」。
     "frontend/index.html": (
-        "176ffa69592d433f367951f065a5511a4f00c13adf3d33650ca4ebf44e6c5b0c"
+        "d1f0701c30480511190750411a815b841813a8dc397d28e1e2cd880389e4024c"
     ),
 }
 
