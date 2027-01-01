@@ -5504,10 +5504,10 @@ half the readers never see.*
     (`c8acd284f0ee46ca0c9cb868a982f23e37bcd428b422f77bf555eb8e98235624`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3691`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3709`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3800`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3818`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

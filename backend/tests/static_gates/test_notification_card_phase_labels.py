@@ -455,21 +455,35 @@ def test_queued_label_is_chinese():
 
 
 def test_color_branch_uses_queued():
-    """The green "waiting, nothing is wrong" branch fires on ``queued``."""
+    """The waiting branch fires on ``queued`` — and on its alias ``ready``.
+
+    2027-01-01: this branch used to be GREEN — the colour of a finished
+    plan — and the alias ``ready`` fell through to the default blue,
+    the colour of a running one.  So a plan waiting for its turn looked
+    like a plan that was done, or like a plan that was running, and the
+    operator could not tell the three apart.
+
+    The waiting bucket now has a colour of its own (``yellow``), and
+    the two words of the bucket share it: ``ready`` is ``queued``'s
+    historical alias, so a branch keyed on one of them alone is the
+    defect this gate exists to catch.
+    """
     header = cards._resolve_header(
         PlanStatus(plan_id="p-queued", phase="queued"),
         {"total": 1},
     )
-    assert header["color"] == "green", (
-        "a queued plan must render green, the colour that means "
-        f"'waiting, nothing is wrong': {header}"
+    assert header["color"] == "yellow", (
+        "a queued plan must render in the waiting colour of its own — "
+        f"neither the working one nor the finished one: {header}"
     )
 
     source = _cards_source()
-    assert 'if phase == "queued":' in source, (
-        "the green colour branch must be keyed on the queued phase"
+    assert '("queued", "ready")' in source, (
+        "the waiting colour branch must name BOTH words of the waiting "
+        "bucket: `queued` is the phase, `ready` is its historical alias, "
+        "and they are the same bucket"
     )
     assert 'if phase == "ready":' not in source, (
-        "the green colour branch must no longer be keyed on the legacy "
-        "ready phase"
+        "the waiting colour branch must no longer be keyed on the legacy "
+        "ready phase alone"
     )
