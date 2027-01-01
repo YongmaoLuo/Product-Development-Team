@@ -12,6 +12,26 @@ and this project adheres to
 
 ### Added
 
+- **Base-merge repair tasks run in the project tree, so the merge commit
+  survives (`backend/agent.py`, `backend/base_drift.py`).**
+  A base-merge repair task's deliverable is not a set of edited files: it is a
+  **merge commit** — a commit with two parents, the second one the base — and
+  the round's probe asks whether the base is an **ancestor** of HEAD
+  (`git merge-base --is-ancestor <base> HEAD`). The per-attempt private copy of
+  the project tree could not carry that: the copy's change set came back as a
+  patch, and a patch applied to the project tree produces an ordinary
+  one-parent commit, so the ancestry the probe asks about was gone. The probe
+  never went green, the round wrote the same repair task again, and the run
+  walked into the repeated-failure guard and reported the plan as failed
+  (production: a base merge landed as `ff1f898d` — a one-parent commit whose
+  ancestry check came back false).
+  **A base-merge task now runs in the project directory**, where its own
+  `git merge --no-ff` produces a real merge commit — the way it ran before the
+  per-attempt copy existed. The task is recognised by the marker line its
+  description already carries (`任务类型: base 合并`), and the skip is said out
+  loud as `task_workspace_skipped_base_merge`. Every other task keeps its
+  private copy.
+
 - **A task list is refused when a task's own test command names a file the
   declaration does not cover (`backend/task_declared_coverage.py`,
   `backend/tasks_generator.py`).**
