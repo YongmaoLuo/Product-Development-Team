@@ -58,6 +58,7 @@ as a value, and the answer is a function of that value alone.
 
 from plan_visibility import (
     ATTENTION_PHASES,
+    AUTO_REPAIR_PHASES,
     LISTING_TERMINAL_PHASES,
     SPAN_ATTENTION,
     SPAN_RUNNING,
@@ -280,6 +281,54 @@ def test_a_running_verification_round_is_still_working():
     assert scheduler_span(facts) == SPAN_RUNNING
 
 
+def test_a_plan_being_repaired_is_still_working():
+    """A round that failed into the repair half of the loop is working.
+
+    The loop does not stop when a round fails: it goes back to work by
+    itself, generates the repair tasks and hands the plan on to
+    ``executing`` to run them.  The round's own status cannot say that —
+    ``failed`` is a terminal status — so for the whole length of the
+    repair the round read as over, and the card was drawn in the
+    attention group, red, while the loop was still working on the plan.
+
+    The phase is what says the loop is carrying on, so the card is drawn
+    in the working group.
+    """
+    facts = PlanFacts(
+        phase='verification_repairing',
+        has_verification=True,
+        verification_running=False,
+    )
+
+    assert scheduler_span(facts) == SPAN_RUNNING
+    # The card the operator opens has to open onto something.
+    assert detail_contract(facts) == 'live'
+
+
+def test_a_stopped_repair_is_not_working():
+    """A repair the operator stopped is work that stopped.
+
+    The stop path parks the plan back at ``verification_repairing`` — the
+    phase it came from — and writes the loop's row as stopped.  That
+    loop will not carry on by itself, so the plan is drawn in the
+    attention group, beside the plans that need the operator.
+
+    This is the contrast the rule above is about: the two plans differ
+    in one fact, and the one that is known to be stopped is the one that
+    moves.
+    """
+    facts = PlanFacts(
+        phase='verification_repairing',
+        has_verification=True,
+        verification_running=False,
+        verification_stopped=True,
+    )
+
+    assert scheduler_span(facts) == SPAN_ATTENTION
+    # The card the operator opens has to open onto something.
+    assert detail_contract(facts) == 'live'
+
+
 def test_an_unknown_verification_state_changes_nothing():
     """A round nobody can read about leaves the plan where it was.
 
@@ -355,3 +404,19 @@ def test_the_verification_stage_phases_are_written_out():
         'verification_failed',
         'verification_repairing',
     })
+
+
+def test_the_auto_repair_phases_are_written_out():
+    """The set of phases the loop repairs in is literal, so a reader can
+    check it by eye.
+
+    It is the repair half of the verification loop — the phase the loop
+    goes back to work in after a round is judged failed — and it is
+    written out rather than derived, because a derived set would hand
+    every newly added phase a place in the rule for free.
+
+    ``verification_failed`` is deliberately **not** in it: that phase is
+    listing-terminal (the sidebar hides it) and it lives for the tick
+    the verdict lands in, so there is nothing in it that keeps running.
+    """
+    assert AUTO_REPAIR_PHASES == frozenset({'verification_repairing'})

@@ -1058,6 +1058,19 @@ def _verification_running_of(row: Any) -> Optional[bool]:
     return None
 
 
+def _verification_stopped_of(row: Any) -> bool:
+    """Return the fact the facts reader wrote about the loop's stop.
+
+    One answer: ``True`` when the row says the verification **loop** was
+    stopped — by the operator, or because it gave up — and ``False``
+    otherwise, including for a row that says nothing about it.  A row
+    that carries something that is not a yes-or-no answer says nothing
+    about the loop, so it is read as "not stopped" — and a plan nobody
+    can read about is grouped the way it was before the fact existed.
+    """
+    return bool(_field(row, "verification_stopped", False))
+
+
 def _visibility_facts(row: Any, phase: str, now: Optional[float] = None) -> PlanFacts:
     """Return the plan's facts, as the visibility control point reads them.
 
@@ -1069,10 +1082,11 @@ def _visibility_facts(row: Any, phase: str, now: Optional[float] = None) -> Plan
 
     Only the facts this read model actually has are gathered: the
     phase, the two sides a plan may hold, the archived flag when the
-    row carries one, and — for a plan that finished — when it finished
-    and whether the operator has cleared it.  A field that is not there
-    reads as absent — which is what the control point already treats as
-    "not known".
+    row carries one, the state of the plan's verification round and
+    whether its loop was stopped, and — for a plan that finished — when
+    it finished and whether the operator has cleared it.  A field that
+    is not there reads as absent — which is what the control point
+    already treats as "not known".
 
     The moment the question is asked is handed over as a fact too
     (``now``), because the finished window is measured against it: the
@@ -1084,6 +1098,7 @@ def _visibility_facts(row: Any, phase: str, now: Optional[float] = None) -> Plan
         has_verification=bool(_field(row, "has_verification", False)),
         has_execution=bool(_field(row, "has_execution", False)),
         verification_running=_verification_running_of(row),
+        verification_stopped=_verification_stopped_of(row),
         archived_flag=bool(_field(row, "archived_flag", False)),
         completed_at=_completed_epoch(_field(row, "completed_at", None)),
         cleared=bool(_field(row, "cleared", False)),

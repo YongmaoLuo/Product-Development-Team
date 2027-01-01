@@ -292,6 +292,20 @@ _TERMINAL_VERIFICATION_STATUSES = frozenset({
     "loop_stopped",
 })
 
+#: The verification status that says the loop was **stopped**.
+#:
+#: It is the one word of the mirrored terminal vocabulary that means the
+#: loop will not carry on by itself: the other two are verdicts the loop
+#: acts on (``passed``) or a verdict it recovers from (``failed``),
+#: while this one is the end of the loop — the operator stopped it, or
+#: the loop gave up on its own.
+#:
+#: It is a member of :data:`_TERMINAL_VERIFICATION_STATUSES`, and that
+#: set is pinned against the repository that owns the column — so a
+#: rename in the repository turns the vocabulary test red, and whoever
+#: re-mirrors the set has this word to change with it.
+_STOPPED_VERIFICATION_STATUS = "loop_stopped"
+
 #: The ``exec_status`` values that mean "the execution subprocess is
 #: running".  The repository clears ``exec_pid`` when the status turns
 #: terminal, but a crash never gets that far — so the status says what
@@ -1005,6 +1019,41 @@ class PlanFactsReader:
         # It says it is running, and the status is the authority.
         return True
 
+    def _verification_stopped_fact(
+        self,
+        status: Any,
+    ) -> bool:
+        """Was this plan's verification loop **stopped**?
+
+        One answer, and the answer is about the **loop** rather than
+        about the round: ``True`` says the loop was stopped — by the
+        operator, or because it gave up on its own
+        (``max_rounds_reached`` / ``same_failure_repeated`` /
+        ``base_drift_conflicts`` …) — and so it will not carry on by
+        itself.  ``False`` says it was not: the round is running, it
+        reached a verdict the loop is going to act on, or there is no
+        verification row at all.
+
+        This is the fact that tells a **stopped** loop from a **failed**
+        one, and it is needed because the card's grouping asks about
+        the two differently.  A round that failed in the repair half of
+        the loop is followed by the loop's own next attempt, so the plan
+        is working; a stopped loop is not, and the plan is the
+        operator's to deal with.  Both are terminal statuses on the row,
+        so the status alone cannot tell them apart.
+
+        The row's **age** is not part of the answer, for the same reason
+        it is not part of :meth:`_verification_round_fact`'s: the stamp
+        is written when a verdict lands, not on every tick.
+
+        The default — ``False`` for a row that carries no such status —
+        is *nobody knows it was stopped*, read as *it was not stopped*:
+        the answer that leaves the plan grouped the way it was before
+        this fact existed.
+        """
+        word = str(status or "").strip().lower()
+        return word == _STOPPED_VERIFICATION_STATUS
+
     def _is_stale(self, updated_at: Any) -> bool:
         """Return whether the verification row is too old to believe.
 
@@ -1057,8 +1106,9 @@ class PlanFactsReader:
         Returns:
             One dict per plan, each a dict of ``plan_id``, ``phase``,
             ``task_count``, ``has_execution``, ``has_verification``,
-            ``started_at``, ``workspace``, ``completed_at`` and
-            ``cleared``, ordered by plan id.
+            ``started_at``, ``workspace``, ``completed_at``,
+            ``cleared``, ``verification_running`` and
+            ``verification_stopped``, ordered by plan id.
 
             ``completed_at`` is the routing row's own last-save stamp,
             passed through as it was written — for a finished plan it is
@@ -1066,6 +1116,16 @@ class PlanFactsReader:
             operator cleared the plan from the scheduler page; it is
             read only for the plans that finished, because a clear is
             offered there and nowhere else.
+
+            ``verification_running`` says whether the round is running
+            right now — ``True``, ``False`` (the round is over) or
+            ``None`` (nobody knows).  ``verification_stopped`` says
+            whether the **loop** was stopped — ``True`` when the row's
+            status says the loop gave up or was stopped by the operator,
+            ``False`` otherwise (including a plan with no verification
+            row at all).  The two facts answer different questions
+            about the same row: a round can be over and its loop still
+            carrying on.
         """
         # The one query every plan's facts are read with.
         #
@@ -1140,6 +1200,17 @@ class PlanFactsReader:
                     # still hold a slot?" — is asked elsewhere, by
                     # ``_verification_is_running``.
                     "verification_running": self._verification_round_fact(
+                        row["verification_status"],
+                    ),
+                    # Whether the verification **loop** was stopped — by
+                    # the operator, or because it gave up.  This is what
+                    # tells a stopped loop from a failed one: a failed
+                    # round in the repair half of the loop is followed by
+                    # the loop's own next attempt, while a stopped loop
+                    # is not, and the card's colour depends on which of
+                    # the two it is.  Read off the row's status, the
+                    # same read the round's own state comes from.
+                    "verification_stopped": self._verification_stopped_fact(
                         row["verification_status"],
                     ),
                 }
