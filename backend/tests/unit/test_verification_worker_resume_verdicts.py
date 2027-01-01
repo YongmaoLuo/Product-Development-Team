@@ -786,18 +786,55 @@ RESET_ROUND = 1
 HISTORY_ROUNDS = (2, 3, 4)
 
 
+def _reset_plan() -> Dict[str, Any]:
+    """复位现场这一轮用的计划：每一轮一个验证点。
+
+    2027-01-01: 提到模块级，是因为**历史轮的结论**要按这份计划算自己的
+    定义指纹（:func:`_history_verdict`）—— 计划在哪算，两边就得用同一份。
+    """
+    return {
+        "plan_id": PLAN_ID,
+        "vps": [
+            {
+                "id": f"VP-R{round_no}",
+                "title": f"验证点 VP-R{round_no}",
+                "related_prd_criteria": ["AC-001"],
+                "verification_method": "api_test",
+                "verification_phase": 1,
+                "priority": "medium",
+                "expected_result": "通过",
+                "covers_paths": ["backend/verification/"],
+            }
+            for round_no in HISTORY_ROUNDS
+        ],
+        "criteria": [{"id": "AC-001", "text": "系统可用"}],
+    }
+
+
 def _history_verdict(vp_id: str, status: str, *, round_no: int) -> Dict[str, Any]:
     """一条**历史轮**的结论（复位现场那几轮）。
 
-    不带 ``definition_fingerprint`` —— 本文件这一节测的是「交接有没有把
-    那些轮次交出去」，指纹是**本轮视图**（续跑跳过集）用的，与此无关。
+    2027-01-01: 它带上**定义指纹** —— 生产上每条结论都带
+    （``_stamp_definition_fingerprint``），而跨轮复用要问「这条结论是不是
+    在**这条定义**下挣出来的」。没有指纹的结论**答不出**这个问题，于是
+    按 fail closed 不复用（与 ``_definition_still_matches`` 同一份口径）。
+    样本不带它，测的就不是复用了。
+
+    指纹取自**这一轮用的那份计划**（:func:`_reset_plan`）—— 计划改了定义，
+    旧结论就不该被搬过来。
     """
+    fingerprint = ""
+    for vp in _reset_plan()["vps"]:
+        if str(vp.get("id")) == vp_id:
+            fingerprint = verification_executor.definition_fingerprint_for_vp(vp)
+            break
     return {
         "vp_id": vp_id,
         "status": status,
         "reasons": [f"{status} in round {round_no}"],
         "evidence": {},
         "round": round_no,
+        "definition_fingerprint": fingerprint,
     }
 
 
@@ -947,23 +984,7 @@ def test_the_reset_counter_scenario_reuses_conclusions(tmp_path: Path) -> None:
 
     # 计划必须**定义**这些验证点：计划没定义的 id，它的裁决会被当成孤儿
     # 隔离掉，那测的就不是轮次作用域了。
-    plan = {
-        "plan_id": PLAN_ID,
-        "vps": [
-            {
-                "id": f"VP-R{round_no}",
-                "title": f"验证点 VP-R{round_no}",
-                "related_prd_criteria": ["AC-001"],
-                "verification_method": "api_test",
-                "verification_phase": 1,
-                "priority": "medium",
-                "expected_result": "通过",
-                "covers_paths": ["backend/verification/"],
-            }
-            for round_no in HISTORY_ROUNDS
-        ],
-        "criteria": [{"id": "AC-001", "text": "系统可用"}],
-    }
+    plan = _reset_plan()
 
     # 每一轮的作用域记录（HEAD / 上一轮 HEAD / 变更集）。本轮改到的文件与
     # 验证点声明的范围**不相交**，也不命中共享面 —— 所以复用判据答"可以

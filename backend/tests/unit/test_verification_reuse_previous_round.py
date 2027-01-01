@@ -64,11 +64,16 @@ from verification_executor import (  # noqa: E402
     REUSED_FROM_ROUND_FIELD,
     VERDICT_INSTANCE_FIELD,
     VerificationExecutor,
+    definition_fingerprint_for_vp,
 )
 from verification_round_scope import (  # noqa: E402
     allocate_round_instance,
     load_round_instances,
     record_round_scope,
+)
+from verification_scope_fingerprint import (  # noqa: E402
+    SCOPE_DIGESTS_FIELD,
+    scope_digests,
 )
 
 pytestmark = pytest.mark.unit
@@ -157,9 +162,19 @@ def _verdict(
     round_no: int,
     instance: int,
     covers: Tuple[str, ...] = COVERS,
+    project_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """A verdict as the ledger stores it: its round, its instance, its scope."""
-    return {
+    """A verdict as the ledger stores it: its round, its instance, its scope.
+
+    2027-01-01: it also carries the **definition fingerprint** and the
+    **content fingerprint** of the files it covers — production stamps both
+    on every conclusion it records (``record_verdict``), and the reuse
+    judgement now asks for both: a conclusion that cannot say which
+    definition and which bytes it was earned under is **not** reusable
+    (fail closed).  A fixture without them measures a path production
+    never takes.
+    """
+    verdict: Dict[str, Any] = {
         "vp_id": vp_id,
         "status": status,
         "reasons": [f"{status} in round {round_no}"],
@@ -167,7 +182,13 @@ def _verdict(
         "round": round_no,
         VERDICT_INSTANCE_FIELD: instance,
         "covers_paths": list(covers),
+        "definition_fingerprint": definition_fingerprint_for_vp(
+            _plan(vp_id)["vps"][0],
+        ),
     }
+    if project_dir is not None:
+        verdict[SCOPE_DIGESTS_FIELD] = scope_digests(covers, project_dir)
+    return verdict
 
 
 async def _runner(vp: Dict[str, Any]) -> Dict[str, Any]:
@@ -271,8 +292,8 @@ def test_after_the_reset_the_previous_round_is_the_old_round_four(content_hub):
         _plan("VP-X"),
         content_hub["project_dir"],
         [
-            ("VP-X", _verdict("VP-X", round_no=4, instance=old[4])),
-            ("VP-X", _verdict("VP-X", round_no=3, instance=old[3])),
+            ("VP-X", _verdict("VP-X", project_dir=content_hub["project_dir"], round_no=4, instance=old[4])),
+            ("VP-X", _verdict("VP-X", project_dir=content_hub["project_dir"], round_no=3, instance=old[3])),
         ],
         round_no=1,
         instance=content_hub["new_1"],
@@ -304,9 +325,9 @@ def test_the_new_round_two_reads_the_new_round_one_not_the_old_round_four(
         content_hub["project_dir"],
         [
             # The old round 4's conclusion is on disk.
-            ("VP-X", _verdict("VP-X", round_no=4, instance=old[4])),
+            ("VP-X", _verdict("VP-X", project_dir=content_hub["project_dir"], round_no=4, instance=old[4])),
             # The new round 1 concluded it too.
-            ("VP-X", _verdict("VP-X", round_no=1, instance=content_hub["new_1"])),
+            ("VP-X", _verdict("VP-X", project_dir=content_hub["project_dir"], round_no=1, instance=content_hub["new_1"])),
         ],
         round_no=2,
         instance=content_hub["new_2"],
@@ -337,10 +358,10 @@ def test_a_point_that_failed_in_the_previous_round_runs_again(content_hub):
         content_hub["project_dir"],
         [
             # The previous round (the new round 2) FAILED it.
-            ("VP-Y", _verdict("VP-Y", status="FAILED", round_no=2,
+            ("VP-Y", _verdict("VP-Y", project_dir=content_hub["project_dir"], status="FAILED", round_no=2,
                               instance=content_hub["new_2"])),
             # The old cycle's round 3 PASSED it — that is the trap.
-            ("VP-Y", _verdict("VP-Y", round_no=3, instance=old[3])),
+            ("VP-Y", _verdict("VP-Y", project_dir=content_hub["project_dir"], round_no=3, instance=old[3])),
         ],
         round_no=3,
         instance=content_hub["new_3"],
@@ -382,8 +403,8 @@ def test_an_older_rounds_verdict_never_enters_the_current_round_bucket(
         _plan("VP-Y"),
         content_hub["project_dir"],
         [
-            ("VP-Y", _verdict("VP-Y", round_no=3, instance=old[3])),
-            ("VP-Y", _verdict("VP-Y", round_no=3, instance=content_hub["new_3"])),
+            ("VP-Y", _verdict("VP-Y", project_dir=content_hub["project_dir"], round_no=3, instance=old[3])),
+            ("VP-Y", _verdict("VP-Y", project_dir=content_hub["project_dir"], round_no=3, instance=content_hub["new_3"])),
         ],
         round_no=3,
         instance=content_hub["new_3"],
@@ -428,9 +449,9 @@ def test_two_instances_with_the_same_round_number_do_not_share_a_bucket(
         _plan("VP-X"),
         content_hub["project_dir"],
         [
-            ("VP-X", _verdict("VP-X", status="FAILED", round_no=3,
+            ("VP-X", _verdict("VP-X", project_dir=content_hub["project_dir"], status="FAILED", round_no=3,
                               instance=old[3])),
-            ("VP-X", _verdict("VP-X", status="PASSED", round_no=3,
+            ("VP-X", _verdict("VP-X", project_dir=content_hub["project_dir"], status="PASSED", round_no=3,
                               instance=content_hub["new_3"])),
         ],
         round_no=3,
@@ -478,8 +499,8 @@ def test_the_handover_carries_the_previous_instance_only(content_hub, tmp_path):
     db_path = _state_db(
         tmp_path / "state.db",
         [
-            _verdict("VP-X", round_no=4, instance=old[4]),
-            _verdict("VP-Y", round_no=1, instance=content_hub["new_1"]),
+            _verdict("VP-X", project_dir=content_hub["project_dir"], round_no=4, instance=old[4]),
+            _verdict("VP-Y", project_dir=content_hub["project_dir"], round_no=1, instance=content_hub["new_1"]),
         ],
     )
 
@@ -511,8 +532,8 @@ def test_a_continued_round_is_handed_its_own_verdicts_too(content_hub, tmp_path)
     db_path = _state_db(
         tmp_path / "state.db",
         [
-            _verdict("VP-X", round_no=1, instance=content_hub["new_1"]),
-            _verdict("VP-Y", round_no=2, instance=content_hub["new_2"]),
+            _verdict("VP-X", project_dir=content_hub["project_dir"], round_no=1, instance=content_hub["new_1"]),
+            _verdict("VP-Y", project_dir=content_hub["project_dir"], round_no=2, instance=content_hub["new_2"]),
         ],
     )
 
@@ -542,8 +563,8 @@ def test_the_worker_view_is_the_instance_not_the_round_number(
     db_path = _state_db(
         tmp_path / "state.db",
         [
-            _verdict("VP-X", round_no=3, instance=old[3]),
-            _verdict("VP-Y", round_no=3, instance=content_hub["new_3"]),
+            _verdict("VP-X", project_dir=content_hub["project_dir"], round_no=3, instance=old[3]),
+            _verdict("VP-Y", project_dir=content_hub["project_dir"], round_no=3, instance=content_hub["new_3"]),
         ],
     )
 

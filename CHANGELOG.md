@@ -47,6 +47,26 @@ and this project adheres to
   out-of-scope occurrences would reintroduce exactly "one place was fixed,
   the rest of the class was left alone". The refiner keeps the occurrence
   list it already holds when a decision point is rewritten, and updates it.
+- **A scope is a list of files, and a directory scope is expanded into one
+  (`backend/verification_round_scope.py`,
+  `backend/verification_executor.py`, `backend/verification_agent.py`,
+  `backend/verification_plan_delta.py`).**
+  `covers_paths` has only ever accepted concrete files (2026-12-28), but the
+  **stored** plans kept writing directories — 44 of the 53 points in one
+  production plan (2027-01-01). The reader treated a directory as "no usable
+  scope" (`covers_missing:not_a_file`) and refused to reuse it, so that
+  round re-ran everything: 52 reruns, 1 reuse.
+  A directory scope is now **expanded into the files it holds**, at exactly
+  one place — `expand_covers_to_files` in
+  `backend/verification_round_scope.py` — so a scope is a file list on the
+  reading side too. The expansion is bounded (a directory holding more than
+  500 files is **not** expanded: a scope that covers part of an area while
+  looking complete is worse than no scope at all) and skips build artefacts
+  and dependency directories.
+  **The generation side still refuses a directory** — a new plan must list
+  files (`verification_agent._authored_covers_paths`); the expansion exists
+  for the plans that are already on disk.
+
 - **`repo_check`: a verification method whose criteria the framework runs
   itself, with no LLM in the loop (`backend/verification_repo_check_runner.py`,
   `backend/verification_subagent.py`, `backend/verification_agent.py`,
@@ -1617,6 +1637,33 @@ and this project adheres to
   expected value. Both the plan generator (`VERIFICATION_PLAN_SYSTEM_PROMPT`)
   and the delta prompt that adds new criteria (`DELTA_SYSTEM_PROMPT`) carry
   them.
+
+- **A cross-round reuse is now backed by the content of the files it covers,
+  not only by the commit range (`backend/verification_scope_fingerprint.py`,
+  `backend/verification_executor.py`).**
+  "It was all verified before; this round only confirms that nothing
+  changed" — the old criterion answered that with the **commit range** (the
+  diff between two commits plus the dirty files). That says *which files were
+  touched*, not *whether the bytes are the same*.
+  A conclusion now carries the **content fingerprint** of the files it
+  covers (`scope_digests`: one sha256 per file), stamped when the verdict is
+  recorded, and the reuse judgement compares the tree as it stands now
+  against that fingerprint. The file is gone → not reused; the bytes differ
+  → not reused; the scope changed → not comparable. Every refusal carries a
+  **named reason** (`scope_fingerprint_missing` /
+  `scope_fingerprint_not_comparable` /
+  `scope_fingerprint_file_missing:<path>` /
+  `scope_fingerprint_changed:<path>`), readable from
+  `VerificationExecutor.scope_fingerprint_reasons()`.
+  **The definition is checked too.** A cross-round reuse used to ignore the
+  definition fingerprint: a plan that rewrote a criterion kept the id and
+  inherited the old conclusion. It does not any more (`definition_changed`).
+  **Old conclusions are checked, not waved through.** A conclusion written
+  before this field existed carries no fingerprint — but it carries the
+  `head_sha` of the tree it was judged on, and that tree's content can
+  still be read, so the fingerprint is **rebuilt** from it. A conclusion
+  with neither is not comparable and is not reused.
+
 - **A criterion the framework can decide is no longer judged by a model
   (`backend/verification_repo_check_runner.py`,
   `backend/verification_subagent.py`, `backend/verification_agent.py`,

@@ -163,6 +163,7 @@ from verification_round_scope import (
     current_head_sha,
     effective_covers_paths,
     evidence_paths,
+    expand_covers_to_files,
     is_shared_surface,
     legacy_round_instances,
     load_round_instances,
@@ -173,6 +174,18 @@ from verification_round_scope import (
     previous_scoped_instance,
     scope_change_set,
     scope_intersects_changes,
+)
+# 2027-01-01（跨轮复用 · 内容指纹）：范围的内容指纹（逐文件 sha256）住在
+# 裁决上 —— 它说的是"这条结论是在**哪一份内容**上挣来的"。写侧盖一次，
+# 读侧比一次；两条复用路径（播种 / 预判）读的是**同一份**事实。
+from verification_scope_fingerprint import (
+    REUSE_REASON_SCOPE_FINGERPRINT_CHANGED,
+    REUSE_REASON_SCOPE_FINGERPRINT_FILE_MISSING,
+    REUSE_REASON_SCOPE_FINGERPRINT_MISSING,
+    REUSE_REASON_SCOPE_FINGERPRINT_NOT_COMPARABLE,
+    SCOPE_DIGESTS_FIELD,
+    compare_scope_digests,
+    scope_digests,
 )
 # 血统：候选实例的 commit 与当前 HEAD 没有共同祖先 = **错误状态**，不是
 # "不知道"。它不中断整个轮次（复用判定失败 = 不复用），但必须留下证据。
@@ -685,6 +698,16 @@ REUSE_REASON_CHANGED_INTERSECT = "changed_intersect"
 #: 这个词说的是"**知道**变了什么，而且那不是同一棵树"。复用被拒，但理由
 #: 得说对，否则读的人以为只是缺记录。
 REUSE_REASON_LINEAGE_UNRELATED = "lineage_unrelated_history"
+
+#: 上一轮这条结论**判的不是现在这条定义** —— 定义指纹变了（或那条结论没
+#: 带指纹，说不清它是在哪条定义下挣来的）。
+#:
+#: 2027-01-01：跨轮复用原来**不查**定义指纹（本轮桶里那份查了，跨轮那份
+#: 没查）—— 计划改写了判据而 id 不变时，旧结论会被原样搬过来替新判据说话。
+#: 定义变了的那条**必须重跑**：它答的是另一个问题。
+#:
+#: 词表是跨模块的契约 —— 父侧按它落库，卡片按它渲染。
+REUSE_REASON_DEFINITION_CHANGED = "definition_changed"
 
 #: 缺范围的两种说法（``covers_missing`` / ``covers_missing:path_not_found:<path>``）
 #: **不另起词表**：判定内核给的就是原文（见
@@ -1277,6 +1300,14 @@ class VerificationExecutor(BaseExecutor):
         # "为什么没复用"。这张表把原因留着，可读（:meth:`covers_missing_reasons`）
         # —— 报告与诊断据此把它当成**计划缺陷**说出来，而不是混进"重跑"里。
         self._covers_missing_reasons: Dict[str, str] = {}
+
+        # 2027-01-01（跨轮复用 · 内容指纹）：因为**内容**而没被复用的验证点
+        # → 原因（``vp_id`` → ``scope_fingerprint_*``）。
+        #
+        # 与缺范围那张表同一个道理：拒绝复用要**读得出来**。内容指纹不可比
+        # （旧结论没有指纹、又没留下能重建它的树）或者内容变了 —— 这些都
+        # 必须是**看得见的**理由，而不是混在"这轮重跑了"里。
+        self._scope_fingerprint_reasons: Dict[str, str] = {}
 
         # 2026-12-21（缺陷 2）：本轮**复用了**哪些结论（``vp_id`` → 来源轮次）。
         #
@@ -2064,6 +2095,10 @@ class VerificationExecutor(BaseExecutor):
         # （``covers_paths``）—— 不盖的话，重启后从 DB 水合回来的结论答不出
         # 「它负责哪一片」，跨轮复用永远不成立（判据 2 直接答不上来）。
         verdict = self._stamp_covers_paths(vp_id, verdict)
+        # 2027-01-01：盖上「它是在**哪一份内容**上挣来的」（范围内容的逐
+        # 文件 sha256）—— 没有它，下一轮答不出「内容变没变」，跨轮复用只
+        # 能靠变更集（提交粒度、看不见没提交的改动）。
+        verdict = self._stamp_scope_digests(vp_id, verdict)
         self._store_verdict(vp_id, verdict)
         # Idempotent removal: ``list.remove`` would raise if the vp
         # is not in the pending list, which would mask a benign
@@ -2138,6 +2173,12 @@ class VerificationExecutor(BaseExecutor):
                     # 只能从自由文本的证据里再猜一遍路径。
                     VERDICT_TOUCHED_PATHS_FIELD: list(
                         verdict.get(VERDICT_TOUCHED_PATHS_FIELD) or [],
+                    ),
+                    # 2027-01-01: 范围的内容指纹同理 —— 不落库的话，水合回来的
+                    # 结论答不出「内容变没变」，跨轮复用就没有判据（要么一律
+                    # 重跑，要么放行一份身份不明的内容）。
+                    SCOPE_DIGESTS_FIELD: dict(
+                        verdict.get(SCOPE_DIGESTS_FIELD) or {},
                     ),
                 },
             )
@@ -3196,6 +3237,11 @@ class VerificationExecutor(BaseExecutor):
         # 2026-11-05（轮次作用域）：范围戳 —— 生产路径写出来的结论也必须带
         # 「它负责哪一片」，否则下一轮的复用判据 2 永远答不上来。
         result = self._stamp_covers_paths(item_id, result)
+        # 2027-01-01: 范围的内容指纹 —— 与 :meth:`record_verdict` **同一份
+        # 规则、同一个入口**。这是**生产路径**（``BaseExecutor.run`` →
+        # ``_record_result``），所以必须在这里也盖上：只盖 ``record_verdict``
+        # 的话，真跑出来的每一条结论都答不出「内容变没变」。
+        result = self._stamp_scope_digests(item_id, result)
         self._store_verdict(item_id, result)
         status = result.get("status", "FAILED")
         # 2026-08-25: contract change — ``completed_vps`` is now
@@ -3307,6 +3353,10 @@ class VerificationExecutor(BaseExecutor):
                     ),
                     VERDICT_TOUCHED_PATHS_FIELD: list(
                         result.get(VERDICT_TOUCHED_PATHS_FIELD) or [],
+                    ),
+                    # 2027-01-01: 范围的内容指纹（理由同 ``record_verdict``）。
+                    SCOPE_DIGESTS_FIELD: dict(
+                        result.get(SCOPE_DIGESTS_FIELD) or {},
                     ),
                 },
             )
@@ -5095,6 +5145,14 @@ class VerificationExecutor(BaseExecutor):
                 project_root=self.project_dir,
             ):
                 continue
+            # 2027-01-01：定义变了 / 内容变了 → 这条结论**现在**说的不是这
+            # 一件事 → 不复用（fail closed）。判据只有**一份**
+            # （:meth:`_scope_reuse_reason`），预判路径问的是同一个方法 ——
+            # 两边不会给出不同的答案。
+            fingerprint_reason = self._scope_reuse_reason(vp_id, verdict)
+            if fingerprint_reason is not None:
+                self._record_scope_fingerprint(vp_id, fingerprint_reason)
+                continue
             # 2026-12-21（缺陷 2）：本轮**自己**已经得出的结论不许被复用盖掉
             # —— 复用是「这一轮没跑，拿上一轮实例的来」，这一轮跑过的不需要。
             current_entry = self._current_round_bucket().get(vp_id)
@@ -5701,6 +5759,38 @@ class VerificationExecutor(BaseExecutor):
             return False
         return recorded == current
 
+    def _scope_reuse_reason(
+        self, vp_id: str, verdict: Optional[Dict[str, Any]],
+    ) -> Optional[str]:
+        """这条结论**现在**还能替这一轮说话吗？不能 → 原因；能 → ``None``。
+
+        两条判据，**一份事实、两个读者** —— 播种路径（:meth:`_seed_reused_
+        verdicts`）与预判路径（:meth:`_reuse_decision`）问的是**同一个**方法，
+        两边不可能给出不同的答案（分叉正是"预判说复用、实际没复用"的成因）。
+
+        1. **定义变了** → :data:`REUSE_REASON_DEFINITION_CHANGED`：这条结论
+           判的是**另一条问题**（:meth:`_definition_still_matches`）。跨轮复用
+           原来不查这一条 —— 计划改写了判据而 id 不变时，旧结论会被原样搬
+           过来替新判据说话。
+        2. **内容变了** → ``scope_fingerprint_*``：范围里的文件不再是当初被
+           验证过的那一份（:mod:`verification_scope_fingerprint`）。变更集是
+           **提交**粒度的（看不见没提交的改动），内容指纹是**字节**粒度的。
+
+        两条都是「答不出来就不复用」（fail closed）：答不出"它还成不成立"
+        时，那一侧是重跑。
+        """
+        if not isinstance(verdict, dict):
+            return REUSE_REASON_DEFINITION_CHANGED
+        if not self._definition_still_matches(vp_id, verdict):
+            return REUSE_REASON_DEFINITION_CHANGED
+        _matched, reason = compare_scope_digests(
+            verdict.get(SCOPE_DIGESTS_FIELD),
+            self._covers_paths_for_vp(vp_id, verdict),
+            self.project_dir,
+            fallback_commit=str(verdict.get(VERDICT_HEAD_SHA_FIELD) or ""),
+        )
+        return reason
+
     def _reuse_decision(
         self,
         vp_id: str,
@@ -5846,6 +5936,15 @@ class VerificationExecutor(BaseExecutor):
             ):
                 verdict_reason = verdict_reason or REUSE_REASON_CHANGED_INTERSECT
                 continue
+            # 2027-01-01：定义变了 / 内容变了 → 不复用（fail closed）。
+            # 判据只有**一份**（:meth:`_scope_reuse_reason`）—— 播种路径
+            # （:meth:`_seed_reused_verdicts`）问的是同一个方法，两边不会给出
+            # 不同的答案。
+            fingerprint_reason = self._scope_reuse_reason(vp_id, verdict)
+            if fingerprint_reason is not None:
+                self._record_scope_fingerprint(vp_id, fingerprint_reason)
+                verdict_reason = verdict_reason or fingerprint_reason
+                continue
             # 复用。
             #
             # 「本轮自己已经有结论了」的那条判断在**本方法的最前面**（见
@@ -5975,6 +6074,12 @@ class VerificationExecutor(BaseExecutor):
             VERDICT_TOUCHED_PATHS_FIELD: list(
                 verdict.get(VERDICT_TOUCHED_PATHS_FIELD) or [],
             ),
+            # 2027-01-01: 范围的内容指纹**沿用来源结论的那一份**，不重盖 ——
+            # 复用的语义是「这一轮没跑，拿上一段的结论来」，它测的是**那一段**
+            # 的内容。重盖成现在的，等于把一份没被验证过的内容说成验证过的。
+            SCOPE_DIGESTS_FIELD: dict(
+                verdict.get(SCOPE_DIGESTS_FIELD) or {},
+            ),
             REUSED_FROM_ROUND_FIELD: verdict.get(REUSED_FROM_ROUND_FIELD, 0),
         }
         try:
@@ -6022,6 +6127,12 @@ class VerificationExecutor(BaseExecutor):
         同样按"没有可用的范围"处理 —— 存在性判定由判定内核做（它知道
         项目树根，见 :meth:`_covers_missing_reason_for_vp`），本方法只负责
         把三个来源的范围并起来。
+
+        2027-01-01：并起来的范围里的**目录条目在这里展开成文件**（唯一控制
+        点：:func:`verification_round_scope.expand_covers_to_files`）。存量
+        计划里大量写的是目录 —— 读侧照旧按"不是文件"拒复用，于是跨轮复用
+        几乎不成立。展开之后「范围」只有一种形状（文件清单），内容指纹
+        （:mod:`verification_scope_fingerprint`）才有得比。
         """
         prefixes: List[str] = []
         if isinstance(verdict, dict):
@@ -6035,7 +6146,14 @@ class VerificationExecutor(BaseExecutor):
         )
         # 三个来源并起来之后按**生效规则**收缩（目录吸收它里面的文件条目）：
         # 被吸收的文件条目不单独生效，报告与证据里也不该把它当成生效范围。
-        return effective_covers_paths(prefixes)
+        covers = effective_covers_paths(prefixes)
+        # 2027-01-01：目录条目在这里**展开成文件**（唯一控制点：
+        # ``verification_round_scope.expand_covers_to_files``）—— 存量计划里
+        # 大量写的是目录，读侧照旧按"不是文件"拒复用，于是跨轮复用几乎
+        # 不成立（现场：53 条里 44 条写的是目录）。展开之后「范围」只有一种
+        # 形状（文件清单），内容指纹（:mod:`verification_scope_fingerprint`）
+        # 才有得比。
+        return expand_covers_to_files(covers, project_root=self.project_dir)
 
     def _covers_missing_reason_for_vp(
         self,
@@ -6070,6 +6188,34 @@ class VerificationExecutor(BaseExecutor):
         说出来，而不是让它混在"这轮重跑了"里。
         """
         return dict(self._covers_missing_reasons)
+
+    def _record_scope_fingerprint(self, vp_id: str, reason: str) -> None:
+        """记下「这条结论因为**内容**而不能复用」，并让日志里读得到。
+
+        2027-01-01：与 :meth:`_record_covers_missing` 同一套做法 —— 拒绝复用
+        的理由要**读得出来**。内容指纹这一族理由（不可比 / 文件没了 / 内容
+        变了）如果不留痕，就混进"这轮重跑了"里，读的人看不出**为什么**。
+
+        同一个验证点只记一次、只喊一次。
+        """
+        key = str(vp_id)
+        first = key not in self._scope_fingerprint_reasons
+        self._scope_fingerprint_reasons[key] = reason
+        if first:
+            logger.warning(
+                "[scope_fingerprint] verification point %s cannot be reused: "
+                "the covered content is not the content it was judged on "
+                "(reason=%s)",
+                key, reason,
+            )
+
+    def scope_fingerprint_reasons(self) -> Dict[str, str]:
+        """因为**内容**而没被复用的验证点 → 原因（``vp_id`` → 原因）。
+
+        可读副本：调用方（报告、诊断）据此把"没复用"说成**有名字的**原因，
+        而不是"这轮重跑了"。
+        """
+        return dict(self._scope_fingerprint_reasons)
 
     def _record_covers_missing(self, vp_id: str, reason: str) -> None:
         """记下"这条验证点没有可用的范围"这件事，并让日志里能读到原因。
@@ -6175,6 +6321,36 @@ class VerificationExecutor(BaseExecutor):
             return verdict
         stamped = dict(verdict)
         stamped[COVERS_PATHS_FIELD] = list(covers)
+        return stamped
+
+    def _scope_digests_for_vp(self, vp_id: str) -> Dict[str, str]:
+        """这个验证点负责的那些文件**现在**的内容指纹（逐文件 sha256）。
+
+        没有项目树根 → 空表（答不出"内容是什么"，不猜）。
+        """
+        if self.project_dir is None:
+            return {}
+        return scope_digests(self._covers_paths_for_vp(vp_id), self.project_dir)
+
+    def _stamp_scope_digests(
+        self, vp_id: str, verdict: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """给一条**做成**的结论盖上「它是在**哪一份内容**上挣来的」。
+
+        2027-01-01（跨轮复用 · 内容指纹）：指纹只盖在 ``PASSED`` 上 ——
+        只有做成的结论会被复用，没做成的结论复用与否与内容无关。
+
+        指纹必须**落库**（``record_verdict`` / ``_record_result`` 一起写）——
+        否则重启后从 DB 水合回来的结论不带指纹，下一轮就答不出"内容变没
+        变"，于是要么一律不复用（白白重跑），要么放行一份身份不明的内容。
+
+        范围为空 → 空表：没有范围就没有可比的内容（"缺范围"那条判据负责
+        回答它）。
+        """
+        if str(verdict.get("status") or "").strip() != "PASSED":
+            return verdict
+        stamped = dict(verdict)
+        stamped[SCOPE_DIGESTS_FIELD] = self._scope_digests_for_vp(vp_id)
         return stamped
 
     def _adopt_loaded_verdicts(self, entries: List[Tuple[Any, Any]]) -> None:

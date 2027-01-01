@@ -81,7 +81,11 @@ from utils import atomic_io
 from verification_phases import PHASE_CORE, PHASE_FINAL_GATE
 # 范围的口径只有这一份：增量新增的 ``covers_paths`` 与生成侧走同一个归一化
 # 与"生效规则"（目录条目吸收落在它里面的文件条目），两边不会分叉。
-from verification_round_scope import effective_covers_paths, normalise_prefix
+from verification_round_scope import (
+    effective_covers_paths,
+    expand_covers_to_files,
+    normalise_prefix,
+)
 
 #: 已废弃 VP 的标记字段（执行器据此跳过，不进任何统计桶）。
 OBSOLETE_FIELD = "obsolete"
@@ -1484,8 +1488,15 @@ def apply_delta(
                 # 读侧由 ``covers_path_not_a_file`` 判无效，fail closed）。
                 raw_covers = item[key]
                 if isinstance(raw_covers, (list, tuple, str)):
+                    covers = effective_covers_paths(normalise_prefix(raw_covers))
+                    # 2027-01-01：目录条目在这里**展开成文件**（唯一控制点：
+                    # ``verification_round_scope.expand_covers_to_files``）——
+                    # 增量是另一个能往计划里写范围的入口，不许它再写目录。
+                    # 给了 ``repo_root`` 才展开（没有树就答不出"这条是文件
+                    # 还是目录"）；给不出时原样留着，读侧照旧按"不是文件"拒
+                    # 复用（fail closed）。
                     vp[key] = list(
-                        effective_covers_paths(normalise_prefix(raw_covers))
+                        expand_covers_to_files(covers, project_root=repo_root)
                     )
                     continue
             vp[key] = item[key]

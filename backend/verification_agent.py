@@ -321,6 +321,7 @@ from verification_round_scope import (  # noqa: E402
     current_head_sha,
     allocate_round_instance,
     effective_covers_paths,
+    expand_covers_to_files,
     load_round_instances,
     load_round_scope,
     load_round_scopes,
@@ -333,6 +334,12 @@ from verification_round_scope import (  # noqa: E402
 # 这里 import 它，两侧因此不会各说各的。
 from verification_round_scope import (  # noqa: E402
     ROUND_PREFLIGHT_MARKER_KEY as _ROUND_PREFLIGHT_MARKER_KEY,
+)
+# 2027-01-01（跨轮复用 · 内容指纹）：范围内容的指纹的**键名**住在指纹模块
+# 里（它是那一份字段名的唯一出处）—— 这里 import 它，重跑那条落库路径
+# 因此与另两个写者写的是同一个键。
+from verification_scope_fingerprint import (  # noqa: E402
+    SCOPE_DIGESTS_FIELD,
 )
 # 2026-12-28（范围自愈）：失败判断时把失败证据点名、却不在 ``covers_paths``
 # 里的仓库文件补进该验证点的范围（只加不减）。见
@@ -1921,7 +1928,19 @@ def _attach_covers_paths(
             # 归一化之后去重保序即可 —— 范围就是一份文件清单（目录条目
             # 已在 ``_authored_covers_paths`` 的严格检查里拒掉；这里不再有
             # 「目录吸收文件条目」的规则）。
-            vp["covers_paths"] = list(effective_covers_paths(authored))
+            covers = list(effective_covers_paths(authored))
+            if not strict:
+                # 2027-01-01：**存量**计划里写的是目录（一次现场：53 条验证
+                # 点里 44 条），读侧照旧按"不是文件"拒复用 —— 跨轮复用于是
+                # 几乎不成立。这里把它们展开成文件（唯一控制点：
+                # ``verification_round_scope.expand_covers_to_files``）。
+                #
+                # 生成路径（``strict=True``）**仍然拒收**目录：新计划不许再
+                # 写目录，展开只用来救存量。
+                covers = list(expand_covers_to_files(
+                    covers, project_root=project_root,
+                ))
+            vp["covers_paths"] = covers
             continue
         # 2. 没声明 → 从任务声明派生（兜底）。
         raw_ids = vp.get("source_task_ids")
@@ -16521,6 +16540,13 @@ class Orchestrator:
             VERDICT_TOUCHED_PATHS_FIELD: list(
                 stamped.get(VERDICT_TOUCHED_PATHS_FIELD) or [],
             ),
+            # 2027-01-01: 范围的内容指纹同理（**同一组键**，与
+            # ``record_verdict`` / ``_record_result`` 一致）—— 不落库的话，
+            # 重跑的结论答不出「内容变没变」，于是它被重跑一遍，而重跑买不到
+            # 任何新信息。
+            SCOPE_DIGESTS_FIELD: dict(
+                stamped.get(SCOPE_DIGESTS_FIELD) or {},
+            ),
         }
         if seq is not None:
             payload["seq"] = seq
@@ -16580,6 +16606,11 @@ class Orchestrator:
         # 成范围失效，于是它被重跑 —— 而重跑买不到任何新信息。
         stamped = executor._stamp_head_sha(stamped)
         stamped = executor._stamp_touched_paths(stamped)
+        # 2027-01-01: 范围的内容指纹 —— 与 ``record_verdict`` /
+        # ``_record_result`` **同一组戳**。重跑的结论同样要能回答「它覆盖的
+        # 那一片现在还是不是它被验证过的那一片」：答不出来的结论会被重跑，
+        # 而重跑买不到任何新信息。
+        stamped = executor._stamp_scope_digests(vp_id, stamped)
         executor._verdict_seq += 1
         return stamped, executor._verdict_seq
 

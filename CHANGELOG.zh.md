@@ -34,6 +34,21 @@
   并注明为什么在范围外，而且不许静默省略。一次不认 scope 的扫描会去改这个任务不许碰的
   文件；一次把范围外出现点丢掉的扫描，正好把"修了一处、其余同类没动"这件事重新引入。
   refiner 在重写一个决策点时保留并更新它已经拿着的那份出现点清单。
+- **范围是一份文件清单，目录范围被展开成文件清单
+  （`backend/verification_round_scope.py`、`backend/verification_executor.py`、
+  `backend/verification_agent.py`、`backend/verification_plan_delta.py`）。**
+  `covers_paths` 从来只接受具体文件（2026-12-28），但**存着的**计划里大量写的是
+  目录 —— 现场一次有 53 条验证点里 44 条（2027-01-01）。读侧把目录当成
+  「没有可用的范围」（`covers_missing:not_a_file`）并拒绝复用，于是那一轮把一切
+  重跑了一遍：52 条重跑、1 条复用。
+  现在目录范围被**展开成它下面的文件**，展开只有**一个地方**
+  （`backend/verification_round_scope.py` 的 `expand_covers_to_files`）—— 于是读侧的
+  范围也只有一种形状（文件清单）。展开是有上限的（一个目录超过 500 个文件就
+  **不**展开：一份只覆盖了一部分、却看起来齐全的范围比没有范围更坏），并跳过
+  构建产物与依赖目录。
+  **生成侧仍然拒收目录** —— 新计划必须逐条写文件
+  （`verification_agent._authored_covers_paths`）；展开是给**已经在盘上**的计划用的。
+
 - **`repo_check`：判据由框架自己跑、判定里没有 LLM 的验证方法
   （`backend/verification_repo_check_runner.py`、
   `backend/verification_subagent.py`、`backend/verification_agent.py`、
@@ -1137,6 +1152,24 @@
   易漂的细节（行号 / docstring 措辞）作锚点、「与 X 一致」必须写出权威源 X 和
   期望值。生成计划（`VERIFICATION_PLAN_SYSTEM_PROMPT`）与增量新增判据
   （`DELTA_SYSTEM_PROMPT`）两处同步写进去。
+
+- **跨轮复用现在由它覆盖的文件的内容支撑，不再只由提交区间支撑
+  （`backend/verification_scope_fingerprint.py`、`backend/verification_executor.py`）。**
+  「之前都校验过了，这一轮只是确认没改掉」 —— 旧判据用**提交区间**回答这句话
+  （两个 commit 之间的 diff ∪ 脏文件）。那说的是*哪些文件被动过*，不是
+  *字节是不是一样*。
+  一条结论现在带着它覆盖的那些文件的**内容指纹**（`scope_digests`：每个文件一个
+  sha256），在结论落账时盖上；复用判定拿**现在的树**去比那份指纹。文件没了 →
+  不复用；字节变了 → 不复用；范围变了 → 不可比。每一次拒绝都带一个**具名理由**
+  （`scope_fingerprint_missing` / `scope_fingerprint_not_comparable` /
+  `scope_fingerprint_file_missing:<path>` / `scope_fingerprint_changed:<path>`），
+  从 `VerificationExecutor.scope_fingerprint_reasons()` 读得出来。
+  **定义也要查。** 跨轮复用原来**不查**定义指纹：计划改写了判据而 id 不变时，旧
+  结论会被原样搬过来替新判据说话。现在查了（`definition_changed`）。
+  **旧结论是被查的，不是被放行的。** 这个字段出现之前写的结论没有指纹 —— 但它
+  带着判定时那棵树的 `head_sha`，那份树上的内容还读得到，于是指纹可以**重建**
+  出来。既没有指纹又没有树的结论不可比，不复用。
+
 - **框架答得了的判据，不再由模型来判
   （`backend/verification_repo_check_runner.py`、
   `backend/verification_subagent.py`、`backend/verification_agent.py`、

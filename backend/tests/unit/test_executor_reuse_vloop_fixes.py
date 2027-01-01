@@ -64,6 +64,7 @@ from state_machine.repositories.verification_repository import (  # noqa: E402
 from verification_executor import (  # noqa: E402
     REUSED_FROM_ROUND_FIELD,
     VerificationExecutor,
+    definition_fingerprint_for_vp,
 )
 from verification_round_scope import (  # noqa: E402
     load_round_instances,
@@ -135,6 +136,11 @@ def _verdict(
 
     带着三样东西：轮次号、它负责的范围（``covers_paths``）、以及状态 ——
     复用判据（``may_reuse``）要的就是这三样。
+
+    2027-01-01：还带着**定义指纹** —— 生产上每条结论都带它
+    （``record_verdict`` 盖的），而跨轮复用要问「这条结论判的还是不是现在
+    这条定义」。一条说不清自己是在哪条定义下挣出来的结论**不可复用**
+    （fail closed）：样本不带它，测的就不是生产走的那条路。
     """
     return {
         "vp_id": vp_id,
@@ -143,6 +149,9 @@ def _verdict(
         "evidence": {},
         "round": round_no,
         "covers_paths": list(covers if covers is not None else COVERS),
+        "definition_fingerprint": definition_fingerprint_for_vp(
+            _plan(vp_id)["vps"][0],
+        ),
     }
 
 

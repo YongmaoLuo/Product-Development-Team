@@ -36,7 +36,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 
@@ -51,9 +51,14 @@ from verification_executor import (  # noqa: E402
     REUSE_REASON_REUSED_FROM_ROUND,
     REUSED_FROM_ROUND_FIELD,
     VerificationExecutor,
+    definition_fingerprint_for_vp,
     vps_requiring_dispatch,
 )
 from verification_round_scope import record_round_scope  # noqa: E402
+from verification_scope_fingerprint import (  # noqa: E402
+    SCOPE_DIGESTS_FIELD,
+    scope_digests,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -163,9 +168,19 @@ def _verdict(
     round_no: int,
     covers: Tuple[str, ...],
     instance: int = 0,
+    project_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """A verdict as the ledger stores it: its own round and its own scope."""
-    return {
+    """A verdict as the ledger stores it: its own round and its own scope.
+
+    2027-01-01: it also carries the **definition fingerprint** and the
+    **content fingerprint** of the files it covers — production stamps both
+    on every conclusion it records (``record_verdict``), and the reuse
+    judgement now asks for both: a conclusion that cannot say which
+    definition and which bytes it was earned under is **not** reusable
+    (fail closed).  A fixture without them measures a path production
+    never takes.
+    """
+    verdict: Dict[str, Any] = {
         "vp_id": vp_id,
         "status": status,
         "reasons": [f"{status} in round {round_no}"],
@@ -173,7 +188,13 @@ def _verdict(
         "round": round_no,
         "covers_paths": list(covers),
         "instance": instance,
+        "definition_fingerprint": definition_fingerprint_for_vp(
+            _plan(vp_id)["vps"][0],
+        ),
     }
+    if project_dir is not None:
+        verdict[SCOPE_DIGESTS_FIELD] = scope_digests(covers, project_dir)
+    return verdict
 
 
 async def _runner(vp: Dict[str, Any]) -> Dict[str, Any]:
@@ -264,7 +285,8 @@ def test_the_previous_round_is_reachable_after_the_counter_was_reset(
         reset_counter.plan_dir,
         plan,
         reset_counter.project_dir,
-        [("VP-D", _verdict("VP-D", round_no=4, covers=COVERS_B, instance=4))],
+        [("VP-D", _verdict("VP-D", round_no=4, covers=COVERS_B, instance=4,
+                      project_dir=reset_counter.project_dir))],
         instance=reset_counter.instance,
     )
 
@@ -292,7 +314,8 @@ def test_a_reused_conclusion_is_not_dispatched_again(reset_counter):
         reset_counter.plan_dir,
         plan,
         reset_counter.project_dir,
-        [("VP-D", _verdict("VP-D", round_no=4, covers=COVERS_B, instance=4))],
+        [("VP-D", _verdict("VP-D", round_no=4, covers=COVERS_B, instance=4,
+                      project_dir=reset_counter.project_dir))],
         instance=reset_counter.instance,
     )
     ex._seed_reused_verdicts_for_current_round()
@@ -320,7 +343,8 @@ def test_an_older_round_is_not_the_previous_one(reset_counter):
         reset_counter.plan_dir,
         plan,
         reset_counter.project_dir,
-        [("VP-D", _verdict("VP-D", round_no=3, covers=COVERS_B, instance=3))],
+        [("VP-D", _verdict("VP-D", round_no=3, covers=COVERS_B, instance=3,
+                      project_dir=reset_counter.project_dir))],
         instance=reset_counter.instance,
     )
 
@@ -344,8 +368,10 @@ def test_the_previous_round_wins_over_an_older_one(reset_counter):
         plan,
         reset_counter.project_dir,
         [
-            ("VP-A", _verdict("VP-A", round_no=4, covers=COVERS_A, instance=4)),
-            ("VP-A", _verdict("VP-A", round_no=3, covers=COVERS_B, instance=3)),
+            ("VP-A", _verdict("VP-A", round_no=4, covers=COVERS_A, instance=4,
+                       project_dir=reset_counter.project_dir)),
+            ("VP-A", _verdict("VP-A", round_no=3, covers=COVERS_B, instance=3,
+                       project_dir=reset_counter.project_dir)),
         ],
         instance=reset_counter.instance,
     )
@@ -381,7 +407,8 @@ def test_a_previous_round_without_a_head_is_skipped(tmp_path):
         plan_dir,
         plan,
         repo,
-        [("VP-D", _verdict("VP-D", round_no=1, covers=COVERS_B, instance=1))],
+        [("VP-D", _verdict("VP-D", round_no=1, covers=COVERS_B, instance=1,
+                      project_dir=repo))],
         instance=2,
     )
 
@@ -412,7 +439,8 @@ def test_a_shared_surface_change_still_refuses(reset_counter):
         reset_counter.plan_dir,
         plan,
         reset_counter.project_dir,
-        [("VP-D", _verdict("VP-D", round_no=4, covers=COVERS_B, instance=4))],
+        [("VP-D", _verdict("VP-D", round_no=4, covers=COVERS_B, instance=4,
+                      project_dir=reset_counter.project_dir))],
         instance=reset_counter.instance,
     )
 
@@ -463,8 +491,10 @@ def test_the_judgement_names_the_real_source_round(reset_counter):
         plan,
         reset_counter.project_dir,
         [
-            ("VP-A", _verdict("VP-A", round_no=4, covers=COVERS_A, instance=4)),
-            ("VP-B", _verdict("VP-B", round_no=4, covers=COVERS_C, instance=4)),
+            ("VP-A", _verdict("VP-A", round_no=4, covers=COVERS_A, instance=4,
+                       project_dir=reset_counter.project_dir)),
+            ("VP-B", _verdict("VP-B", round_no=4, covers=COVERS_C, instance=4,
+                       project_dir=reset_counter.project_dir)),
         ],
         instance=reset_counter.instance,
     )
@@ -493,7 +523,8 @@ def test_a_point_with_no_previous_conclusion_is_named_as_such(reset_counter):
         reset_counter.plan_dir,
         plan,
         reset_counter.project_dir,
-        [("VP-D", _verdict("VP-D", round_no=4, covers=COVERS_B, instance=4))],
+        [("VP-D", _verdict("VP-D", round_no=4, covers=COVERS_B, instance=4,
+                      project_dir=reset_counter.project_dir))],
         instance=reset_counter.instance,
     )
 

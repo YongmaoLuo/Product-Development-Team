@@ -29,6 +29,35 @@ criterion that mixes a mechanical half with a judgement has its mechanical
 half declared as `mechanical_checks` and run by the framework **before** any
 model is asked.
 
+## What a cross-round reuse has to prove
+
+A round may inherit the previous round's conclusion instead of running the
+point again. The request that makes this worth having is plain: *it was all
+verified before; this round only has to confirm that nothing changed.*
+
+Two things have to hold for that to be true, and they are different things.
+
+**The scope has to be a list of files.** A scope that names a directory says
+*which part of the tree*, not *which bytes* — and the reader cannot compare
+"a directory" with anything. A directory scope is therefore expanded into the
+files it holds, at one place
+(`verification_round_scope.expand_covers_to_files`), before anything else
+looks at it. A new plan still has to list files: the expansion is for the
+plans that are already on disk.
+
+**The bytes have to be the same.** The conclusion carries the content
+fingerprint of the files it covers (one sha256 per file), and the reuse
+judgement compares the tree as it stands now against that fingerprint. The
+change set answers the same question at commit granularity; the fingerprint
+answers it byte by byte, which is what "nothing changed" means.
+
+Everything the judgement cannot answer is a refusal, and every refusal has a
+name: `scope_fingerprint_missing`, `scope_fingerprint_not_comparable`,
+`scope_fingerprint_file_missing:<path>`, `scope_fingerprint_changed:<path>`,
+`definition_changed`. A conclusion that cannot say which definition and
+which bytes it was earned under is not reused — it is re-run.
+
+
 ## It runs in parallel, bounded by the fleet
 
 Points are **partitioned by method** into groups. Groups run concurrently,
