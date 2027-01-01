@@ -285,6 +285,9 @@ def test_missing_facts_are_zero(
             # No verification row: nobody knows whether a round is
             # running, and "nobody knows" is an answer of its own.
             "verification_running": None,
+            # No verification row: nobody knows that the loop was
+            # stopped either, and that is read as "it was not stopped".
+            "verification_stopped": False,
         }
     finally:
         conn.close()
@@ -482,6 +485,7 @@ def test_row_keys_are_exactly_the_contract(
             "completed_at",
             "cleared",
             "verification_running",
+            "verification_stopped",
         }
     finally:
         conn.close()
@@ -548,5 +552,55 @@ def test_the_verification_fact_is_read_off_the_row(
         assert by_id["p-old-row"]["verification_running"] is True
         # No verification row at all: nothing is known.
         assert by_id["p-no-row"]["verification_running"] is None
+    finally:
+        conn.close()
+
+
+def test_the_stopped_fact_is_read_off_the_row(
+    db_factory: Any, tmp_path: Path
+) -> None:
+    """The loop's stop is read off the verification row.
+
+    One answer, and it is about the **loop** rather than about the
+    round: the row says the loop was stopped — by the operator, or
+    because it gave up — and a stopped loop will not carry on by itself,
+    so the plan is the operator's to deal with.
+
+    The row's **status** is the whole of the answer.  A failed round is
+    not a stopped loop: the repair half of the loop carries on by
+    itself after a failure, so the plan is working, and the card is
+    drawn in the working group rather than the attention one.
+
+    A plan with no verification row at all says nothing about the loop:
+    *nobody knows it was stopped* is read as *it was not stopped*, which
+    is the answer that leaves the plan grouped the way it was before the
+    fact existed.
+    """
+    db = db_factory()
+    conn = db.connect()
+    try:
+        plans_root = tmp_path / "plans"
+        _routing(conn, "p-running", "verification_running")
+        _routing(conn, "p-passed", "verification_repairing")
+        _routing(conn, "p-failed", "verification_repairing")
+        _routing(conn, "p-stopped", "verification_repairing")
+        _routing(conn, "p-no-row", "verification_repairing")
+
+        _verification(conn, "p-running", "running")
+        _verification(conn, "p-passed", "passed")
+        _verification(conn, "p-failed", "failed")
+        _verification(conn, "p-stopped", "loop_stopped")
+
+        facts = _reader(conn, plans_root).plan_facts()
+        by_id = {row["plan_id"]: row for row in facts}
+
+        assert by_id["p-running"]["verification_stopped"] is False
+        assert by_id["p-passed"]["verification_stopped"] is False
+        # A failed round is not a stopped loop: the loop goes on to
+        # repair by itself.
+        assert by_id["p-failed"]["verification_stopped"] is False
+        assert by_id["p-stopped"]["verification_stopped"] is True
+        # No verification row at all: nobody knows.
+        assert by_id["p-no-row"]["verification_stopped"] is False
     finally:
         conn.close()

@@ -389,6 +389,37 @@ and this project adheres to
 
 ### Fixed
 
+- **A plan the verification loop is repairing is no longer drawn as a plan
+  that needs the operator
+  (`backend/plan_visibility.py`, `backend/plan_scheduler/facts.py`,
+  `backend/plan_scheduler/snapshot.py`).**
+  The scheduler page draws a card per plan, and the group the card is drawn in
+  is its colour: running (blue), queued (yellow), attention (red), finished
+  (green). A plan in the verification stage whose round was over went to the
+  attention group — and a round that has just failed **is** over, because
+  `failed` is a terminal status.
+  **But the verification loop does not stop when a round fails.** It goes back
+  to work by itself: it generates the repair tasks and hands the plan on to
+  `executing` to run them. The plan sits in `verification_repairing` for the
+  whole of that window, and the card was drawn in the attention group — red —
+  while the loop was still working on the plan (2027-01-01: a repair window of
+  nine minutes and twenty-one seconds was drawn as a plan that needed a
+  decision).
+  **The card now asks whether the loop was stopped.** `scheduler_span`'s rule 4
+  reads the round's own state, and a stopped loop and a failed round are both
+  terminal statuses — so the status alone cannot tell them apart. A new fact,
+  `verification_stopped`, says the loop was stopped (the verification row's
+  status is `loop_stopped`: the operator stopped it, or the loop gave up on
+  its own); `failed`, `passed`, `running` and a plan with no verification row
+  are not stopped. The phases the loop repairs in by itself
+  (`AUTO_REPAIR_PHASES`: `verification_repairing`) are therefore let through
+  when the loop was not stopped, and the plan is drawn in the working group —
+  blue — while the loop carries on. A repair the operator stopped is still
+  drawn in the attention group, because a stopped loop will not carry on by
+  itself.
+  The rest of the rule is unchanged: a round that is over in `verification`,
+  `verify_first_pass`, `verify_recheck` or `verification_failed` still needs
+  the operator, and `verification_failed` is still hidden from the listing.
 - **A verification round that is still working is no longer drawn as a plan
   that needs the operator
   (`backend/plan_scheduler/facts.py`, `backend/plan_visibility.py`).**

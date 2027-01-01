@@ -136,6 +136,17 @@ The rules
     is what it is: work that stopped and that the operator has to
     decide about.
 
+    **The repair half of the loop is the exception.**  A round that
+    failed there is not the end of the plan: the loop goes back to work
+    by itself, generates the repair tasks and hands the plan on to
+    ``executing`` to run them — so the plan is working, and is drawn in
+    the working group, even though its round is over.  The round's own
+    status cannot tell the two apart (``failed`` and ``loop_stopped``
+    are both terminal), so the **stopped** fact is asked as well: a loop
+    that was stopped — by the operator, or because it gave up — will not
+    carry on by itself, and that plan is drawn in the attention group
+    like any other stopped round.
+
     A fact that is **not known** — no verification row, or a status
     nobody can read — changes nothing: the plan is grouped the way it
     was before the fact existed.
@@ -208,6 +219,7 @@ __all__ = [
     "SPAN_FINISHED",
     "ATTENTION_PHASES",
     "VERIFICATION_STAGE_PHASES",
+    "AUTO_REPAIR_PHASES",
     "FINISHED_PHASE",
     "FINISHED_WINDOW_SECONDS",
     "DETAIL_LIVE",
@@ -359,7 +371,9 @@ ATTENTION_PHASES = frozenset({
 #: says so itself (``verification_running``).  So the phase here is only
 #: the *narrowing*: it says which plans the round's own state is asked
 #: about.  A plan outside this set is grouped by its phase alone, and a
-#: plan in it whose round is over is drawn in the attention group.
+#: plan in it whose round is over is drawn in the attention group —
+#: unless the plan is in the **repair** half of the loop, where the
+#: loop carries on by itself (see :data:`AUTO_REPAIR_PHASES`).
 #:
 #: This set is deliberately **not** the same as the set of phases that
 #: hold compute (:data:`plan_scheduler.facts.VERIFICATION_PHASES`): that
@@ -373,6 +387,29 @@ VERIFICATION_STAGE_PHASES = frozenset({
     "verify_first_pass",
     "verify_recheck",
     "verification_failed",
+    "verification_repairing",
+})
+
+#: The phases in which the verification loop **repairs on its own**.
+#:
+#: ``verification_repairing`` is the repair half of the verification
+#: loop: once a round has been judged failed, the loop does not stop —
+#: it goes back to work by itself, generating the repair tasks and
+#: handing the plan on to ``executing`` to run them.  A plan in this
+#: phase is therefore **in the middle of its next attempt**, not
+#: waiting for the operator.
+#:
+#: The round's own status cannot say that: ``failed`` is a terminal
+#: status, so for the whole length of the repair the round read as
+#: over — and a plan the loop was still working on was drawn in the
+#: attention group, red, for as long as the repair took.  The phase is
+#: what says the loop is carrying on.
+#:
+#: ``verification_failed`` is deliberately **not** in this set.  It is
+#: the phase a failed round leaves behind, it is listing-terminal (the
+#: sidebar hides it), and it lives for the tick the verdict lands in —
+#: so there is nothing in it that keeps running.
+AUTO_REPAIR_PHASES = frozenset({
     "verification_repairing",
 })
 
@@ -456,6 +493,24 @@ class PlanFacts:
         asked — by the capacity ledger, which has to be able to give a
         slot back — but that question is asked somewhere else, and a
         card is a picture of the work rather than of the resources.
+    ``verification_stopped``
+        Whether the plan's verification loop was **stopped** — the loop
+        gave up on its own (``max_rounds_reached`` /
+        ``same_failure_repeated`` / ``base_drift_conflicts`` …) or the
+        operator stopped it by hand.  ``True`` says the loop will not
+        carry on by itself: the work is over, and the operator is the
+        one who has to say what happens next.  ``False`` says the round
+        is not stopped — it is running, it reached a verdict that the
+        loop is going to act on, or there is no verification row at
+        all.  The default is ``False``: *nobody knows it was stopped* is
+        read as *it was not stopped*, which is the answer that leaves
+        the plan grouped the way it was before this fact existed.
+
+        This is the fact that tells a **stopped** loop from a **failed**
+        one.  Both are terminal statuses on the row, and both leave the
+        phase behind them — but a failed round in the repair half of
+        the loop is followed by the loop's own next attempt, while a
+        stopped loop is not.
     ``completed_at``
         When the plan finished, in epoch seconds.  ``None`` means
         nobody knows: a plan whose completion time cannot be read is
@@ -476,6 +531,7 @@ class PlanFacts:
     archived_flag: bool = False
     has_execution: bool = False
     verification_running: Optional[bool] = None
+    verification_stopped: bool = False
     completed_at: Optional[float] = None
     cleared: bool = False
     now: Optional[float] = None
@@ -626,6 +682,13 @@ def scheduler_span(facts: PlanFacts) -> Optional[str]:
        itself — the operator is the one who has to say what happens
        next.  A plan whose round nobody can read (``None``) is not
        moved by this rule;
+
+       The one exception is the **repair** half of the loop
+       (:data:`AUTO_REPAIR_PHASES`): a round that failed there is
+       followed by the loop's own next attempt, so the plan is working
+       even though its round is over.  A loop that was **stopped**
+       (the ``verification_stopped`` fact) is not working, and is drawn
+       in the attention group like any other stopped round;
     5. otherwise a plan that is not in play is not drawn;
     6. otherwise the working and the waiting groups answer as before.
     """
@@ -641,6 +704,10 @@ def scheduler_span(facts: PlanFacts) -> Optional[str]:
     if (
         facts.phase in VERIFICATION_STAGE_PHASES
         and facts.verification_running is False
+        and not (
+            facts.phase in AUTO_REPAIR_PHASES
+            and not facts.verification_stopped
+        )
     ):
         return SPAN_ATTENTION
 
