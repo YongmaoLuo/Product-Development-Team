@@ -3255,8 +3255,23 @@ FROZEN_R10_SURFACE_SHA256: dict[str, str] = {
     # 它们的提交号在写这段记录时**已经可知**，所以账本这一次跟得上），最新一条按本
     # gate 的配对写法记为 `6913ac39 → fa81711c01c6`，与现钉值一致；前移后的全值是
     # `fa81711c01c684a507612596e6a531c563a10b9191d19be04a665b2e9a8a2ae3`。
+    # 2027-01-01（自动验证入口的轮次预算按 VP 数推导）：本次改动落在
+    # `backend/verification_loop.py` —— 生产上最主要的自动验证入口
+    # （`routes/execution.py` 的两处）调 `_run_auto_verification_loop` 时**不带**预算，
+    # 于是落进默认参数 `max_rounds = DEFAULT_MAX_VERIFICATION_ROUNDS`（4）；上一条提交
+    # （`cad95ed5`）把「按 VP 数推导」接进了两条 reset 路由与手动 `/start`，唯独漏了这条
+    # 入口。现在两个入口的 `max_rounds` 默认值改成 `Optional[int] = None`，由
+    # `_resolve_verification_max_rounds` 按 VP 总数推导，读不到 VP 清单才回落 4。
+    #
+    # 按本 gate 的既定流程把冻结基线前移到当前工作区字节的哈希（`shasum -a 256
+    # backend/verification_loop.py` 的实测输出，也是本记录里最后一个 sha256）：
+    # 改动该文件的提交清单因此新增一条（由 54 条增至 `共 55 条` —— 新增的是
+    # `2d732309`（自动验证入口的轮次预算按 VP 数推导）；它的提交号在写这段记录时
+    # **已经可知**（记录写在提交之后），所以账本这一次跟得上），最新一条按本
+    # gate 的配对写法记为 `2d732309 → 67278875834a`，与现钉值一致；前移后的全值是
+    # `67278875834aa8b2eae1576540a5e030380d30cf45aa247d10fb0e0e0f26611d`。
     "backend/verification_loop.py": (
-        "fa81711c01c684a507612596e6a531c563a10b9191d19be04a665b2e9a8a2ae3"
+        "67278875834aa8b2eae1576540a5e030380d30cf45aa247d10fb0e0e0f26611d"
     ),
 }
 
@@ -4434,6 +4449,10 @@ def test_the_r10_record_ends_at_the_value_it_pins() -> None:
 #: caught by the byte comparison; a pin that moves forward while the
 #: ledger and the record stay behind is caught by the gate below.
 R10_LEDGER_COMMITS: tuple[str, ...] = (
+    # 2027-01-01：最新一条是改 `backend/verification_loop.py` 的那个提交 ——
+    # 自动验证入口的轮次预算按 VP 数推导（见钉值旁那段记录）。它的提交号在写这段
+    # 记录时**已经可知**（记录写在提交之后），所以账本这一次跟得上。
+    "2d732309",
     # 2026-12-31：最新一条是改 `backend/verification_loop.py` 的那个提交 ——
     # 重判的一轮不算新一轮（见钉值旁那段记录）。它的提交号在写这段记录时
     # **已经可知**（记录写在提交之后），所以账本这一次跟得上。
