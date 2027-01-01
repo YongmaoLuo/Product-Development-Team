@@ -298,6 +298,26 @@
 
 ### 修复
 
+- **验证循环正在自动修复的计划不再被画成「要操作员处理」的计划
+  （`backend/plan_visibility.py`、`backend/plan_scheduler/facts.py`、
+  `backend/plan_scheduler/snapshot.py`）。**
+  调度页每个计划一张卡片，卡片所在的组就是它的颜色：running（蓝）、queued（黄）、
+  attention（红）、finished（绿）。处于验证阶段、而验证轮已结束的计划会落进
+  attention 组 —— 而刚判失败的那一轮确实已经结束了，因为 `failed` 是终态。
+  **但验证循环不会因为一轮失败就停下来。** 它自己回去干活：生成修复任务，把计划
+  交给 `executing` 去跑。整个这个窗口里计划都待在 `verification_repairing`，而卡片
+  被画进 attention 组 —— 红的 —— 明明循环还在这个计划上继续干活（2027-01-01：
+  一个 9 分 21 秒的修复窗口被画成了「需要决策」的计划）。
+  **现在卡片问的是「循环有没有被停掉」。** `scheduler_span` 的规则 4 读的是这一轮
+  自己的状态，而「停掉的循环」和「失败的轮次」都是终态 —— 光看状态分不出来。
+  新事实 `verification_stopped` 说的是循环被停掉了（验证行状态是 `loop_stopped`：
+  操作员停的，或循环自己放弃的）；`failed` / `passed` / `running` 以及没有验证行的
+  计划都不算被停。于是循环自己续跑的那些相位（`AUTO_REPAIR_PHASES`：
+  `verification_repairing`）在「没被停」时被放行，卡片画进工作组 —— 蓝的 ——
+  循环还在干活的时候。被操作员停掉的修复仍然是红的，因为停掉的循环不会自己续跑。
+  规则的其余部分没变：`verification`、`verify_first_pass`、`verify_recheck`、
+  `verification_failed` 里结束的轮次仍然要操作员处理，`verification_failed`
+  仍然不进侧栏。
 - **还在跑的验证轮不再被画成「要操作员处理」的计划
   （`backend/plan_scheduler/facts.py`、`backend/plan_visibility.py`）。**
   调度页每个计划一张卡片，卡片所在的组就是它的颜色：running（蓝）、queued（黄）、

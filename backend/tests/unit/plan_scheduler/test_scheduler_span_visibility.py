@@ -260,6 +260,54 @@ def test_a_paused_verification_is_not_drawn_as_work() -> None:
     assert spans["p-verifying"] == "running", cards
 
 
+def test_a_repair_the_loop_is_running_is_drawn_as_work() -> None:
+    """A plan the loop is repairing is working, even with its round over.
+
+    The repair half of the loop does not stop at a failed round: it
+    generates the repair tasks and hands the plan on to ``executing`` to
+    run them.  The round's own status cannot say that — ``failed`` is a
+    terminal status — so for the whole length of the repair the round
+    read as over, and the card was drawn in the attention group, red,
+    while the loop was still working on the plan.
+
+    A loop that was **stopped** is the contrast: it will not carry on by
+    itself, so that plan is drawn in the attention group, beside the
+    plans that need the operator — and the paused round beside them is
+    the same shape of thing.
+    """
+    cards = _cards(
+        [
+            _fact(
+                "p-repairing",
+                phase="verification_repairing",
+                has_verification=True,
+                verification_running=False,
+            ),
+            _fact(
+                "p-repair-stopped",
+                phase="verification_repairing",
+                has_verification=True,
+                verification_running=False,
+                verification_stopped=True,
+            ),
+            _fact(
+                "p-paused",
+                phase="verification",
+                has_verification=True,
+                verification_running=False,
+            ),
+        ]
+    )
+
+    spans = {card["plan_id"]: card["span"] for card in cards}
+
+    assert spans["p-repairing"] == "running", cards
+    assert spans["p-repair-stopped"] == "attention", cards
+    # The contrast: the round is over and the loop was not stopped, so
+    # the plan is the operator's to deal with.
+    assert spans["p-paused"] == "attention", cards
+
+
 def test_a_row_that_says_nothing_about_the_round_is_left_alone() -> None:
     """A card written before the round's state was known draws as before.
 

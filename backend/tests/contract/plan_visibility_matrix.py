@@ -265,6 +265,40 @@ DECISIONS: list[dict] = [
         "span": "running",
         "detail": "live",
     },
+    # A plan in the **repair** half of the loop, with its round over.
+    # The loop does not stop at a failed round: it goes back to work by
+    # itself, generates the repair tasks and hands the plan on to
+    # ``executing`` to run them.  The round's own status cannot say that
+    # — ``failed`` is a terminal status — so for the whole length of the
+    # repair the round read as over, and the card was drawn in the
+    # attention group while the loop was still working on the plan.
+    {
+        "id": "verification-repairing-round-over-continuing",
+        "facts": {
+            "phase": "verification_repairing",
+            "has_verification": True,
+            "verification_running": False,
+        },
+        "sidebar": True,
+        "span": "running",
+        "detail": "live",
+    },
+    # The same plan, with its loop **stopped** — by the operator, or
+    # because the loop gave up on its own.  A stopped loop will not
+    # carry on by itself, so the plan is the operator's to deal with, and
+    # it is drawn in the attention group like any other stopped round.
+    {
+        "id": "verification-repairing-round-stopped",
+        "facts": {
+            "phase": "verification_repairing",
+            "has_verification": True,
+            "verification_running": False,
+            "verification_stopped": True,
+        },
+        "sidebar": True,
+        "span": "attention",
+        "detail": "live",
+    },
     # -- one row per phase --------------------------------------------------
     #
     # The phase alone, with nothing else recorded about the plan.  These
