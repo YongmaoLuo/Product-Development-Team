@@ -824,6 +824,7 @@ def _unified_phase_section(
     progress_view: Optional[Any] = None,
     tasks_info: Optional[Dict[str, Any]] = None,
     execution_in_flight: bool = False,
+    verification_in_flight: bool = False,
 ) -> List[Dict[str, Any]]:
     """Build a single, normalized "where am I now" header line.
 
@@ -857,6 +858,18 @@ def _unified_phase_section(
     cannot disagree about the same plan.  Without it the line falls
     back to the phase argument alone — what a caller that holds no
     snapshot can honestly render.
+
+    2027-01-01: ``verification_in_flight`` names the round that is
+    LIVE right now.  It is what lets this line say 「🔎 预检中」 in
+    the window between "the round was entered" and "the round wrote
+    its own verdict" — the window the header reads as the preflight
+    (see ``_resolve_header``).  Without it the line would print the
+    PREVIOUS round's verdict (「❌ 失败」) under a header that says
+    「🔎 预检中」, which is the one thing a card must never do: two
+    names for one state.  A degraded snapshot (rebuilt out of
+    process) carries the flag as ``False`` and keeps the verdict's
+    own wording — the safe direction, and the same answer the header
+    gives there.
 
     Returns ``[]`` when ``phase`` is absent (a brand-new plan before
     any state row was written).
@@ -908,7 +921,27 @@ def _unified_phase_section(
         # in the unified line so the user does not have to read
         # the round N/M count to figure out the loop is
         # suspended.
-        if verification_stop_reason == "max_rounds_reached":
+        # 2027-01-01: the preflight window comes FIRST, because it is
+        # the one in which the column below is STALE — the round is
+        # live but has not written its own verdict yet, so the column
+        # still carries the PREVIOUS round's answer.  Printing that
+        # answer here would put 「❌ 失败」 under a header that says
+        # 「🔎 预检中」: two names for one state, which is the one
+        # thing a card must never do.
+        #
+        # The same window used to print 「⏹ round 上限,等待
+        # /reset_rounds」 for a stale ``max_rounds_reached`` — the
+        # previous round's stop reason, read as the current one.  The
+        # preflight wording replaces it: the operator is told what is
+        # happening now.
+        _in_preflight = (
+            code == "verification"
+            and verification_in_flight
+            and verification_status not in ("running", "in_progress")
+        )
+        if _in_preflight:
+            sub_parts.append("🔎 预检中")
+        elif verification_stop_reason == "max_rounds_reached":
             sub_parts.append("⏹ round 上限,等待 /reset_rounds")
         elif verification_status in ("running", "in_progress") and isinstance(
             current_vp, dict,
@@ -1632,6 +1665,28 @@ def _resolve_header(
          verification verdicts on purpose: it is the one phase whose
          verdict is not about the plan but about the round the loop is
          still working on.
+      3b. The round-start preflight (2027-01-01): a plan whose phase
+         is ``verification`` **while the verification loop is running**
+         sits in the window between "the round was entered" and "the
+         round wrote its own verdict".  The loop's order is
+         ``lease → preflight → (allowed) init_round → dispatch``
+         (``verification_loop``): the preflight — the branch and
+         freshness check — runs BEFORE the round writes ``running``,
+         so the verdict column still carries the PREVIOUS round's
+         answer in that window.  A stale ``failed`` may not paint the
+         card red there: the loop is working, the plan is not over, and
+         the card says 「🔎 预检中」 in the working colour.  The page
+         agrees — ``plan_visibility.scheduler_span`` draws a plan
+         whose round is still running in the RUNNING group — so the
+         card and the page stopped disagreeing about the same plan.
+      3c. The waiting bucket (2027-01-01): ``queued`` (and its
+         historical alias ``ready``) is a plan that is WAITING for its
+         turn — neither working nor done.  It gets a colour of its
+         own (``yellow``), because it used to share the working colour
+         with a running plan and the operator could not tell the two
+         apart.  A plan in this bucket may not be preempted by the
+         verification column either: a verdict from an earlier round
+         says nothing about a plan that is waiting to start.
       4. Verification active (running/repairing/rerunning/...) →
          "🔧 正在生成修复任务" / "🔁 重跑验证" / "🔍 初次验证" / "🔄 验证中".
          2026-12-27: the generic 「🔄 验证中」 is for a plan whose PHASE
@@ -1645,6 +1700,23 @@ def _resolve_header(
     「失败（failed）」 — the card contradicting itself, which is the one
     thing a card must never do.  The phase decides now; the
     verification columns speak only where the phase has not spoken.
+
+    The DEGRADED snapshot (2027-01-01)
+    ----------------------------------
+    ``verification_in_flight`` is a per-process record: a snapshot
+    rebuilt OUT of process (the ``build_progress_card`` /
+    ``build_verification_card`` shims, ``cards._status_from_summary``)
+    carries it as ``False``, always.  So a degraded snapshot of a plan
+    in the preflight window reads ``phase="verification"`` with a
+    stale ``failed`` and **cannot confirm** that a round is live.
+    It therefore keeps the SAFE reading: the verdict column speaks
+    (「❌ 验证失败」, red) — the same answer the page gives a plan
+    whose round is over (``scheduler_span`` puts it in the attention
+    group).  Claiming 「🔎 预检中」 from a snapshot that cannot see a
+    live round would be claiming work that may not be running, and
+    that is the direction this function has never taken.  The live
+    serving process is the one that has the record, and it is the one
+    that says 「🔎 预检中」.
 
     Returns ``{"title": str, "color": str}`` — the caller wraps the
     title in the Feishu header JSON. Pure function — no I/O.
@@ -1681,6 +1753,14 @@ def _resolve_header(
     # running" from "the server died with a task stuck at
     # ``in_progress``".
     execution_in_flight = status.execution_in_flight
+    # 2027-01-01: the same reading for the verification loop — a round
+    # that is LIVE is a plan that is working, and it is what tells the
+    # preflight window (branch 3b) apart from a stale verdict column.
+    # It is a per-process record, so it is False in every out-of-process
+    # rebuild; see the docstring's degraded-snapshot paragraph.
+    verification_in_flight = bool(
+        getattr(status, "verification_in_flight", False)
+    )
 
     total = tasks_info.get("total", 0) or 0
     completed_n = tasks_info.get("completed", 0) or 0
@@ -1925,6 +2005,82 @@ def _resolve_header(
             "color": "blue",
         }
 
+    # 3b. The round-start preflight — 2027-01-01.
+    #
+    # The loop's order is ``lease → preflight → (allowed) init_round →
+    # dispatch`` (``verification_loop``).  The phase has already been
+    # moved to ``verification`` by then, but the round has NOT yet
+    # written its own verdict — ``init_round`` is what writes
+    # ``running`` — so the verdict column still carries the PREVIOUS
+    # round's answer for the whole preflight window.
+    #
+    # That is the window the operator saw on 2027-01-01: a plan whose
+    # previous round had failed showed 「❌ 验证失败」 in RED while the
+    # loop was working out that the branch had drifted, and the card
+    # went red → blue → red once per round.  The plan was not over:
+    # the preflight handed it to a repair round a few seconds later.
+    #
+    # So: while the round is live (``verification_in_flight``), the
+    # stale verdict may not paint the card.  The card says what is
+    # happening — the preflight — in the working colour, which is the
+    # colour the page draws the very same plan in
+    # (``plan_visibility.scheduler_span`` puts a plan whose round is
+    # running in the RUNNING group).
+    #
+    # The verdict has to be STALE for this to apply.  Once ``init_round``
+    # has written ``running``, the column is the round's own answer and
+    # the card says 「🔍 初次验证」 (below) — which is what a plan
+    # actually being verified should read.  A live round with a stale
+    # column is the preflight; a live round with ``running`` is the
+    # round itself.
+    #
+    # The degraded snapshot (a plan rebuilt out of process) cannot
+    # confirm a live round, so it never reaches this branch: it keeps
+    # the verdict column's answer, which is the safe direction.  See
+    # the docstring.
+    if (
+        phase == "verification"
+        and verification_in_flight
+        and verification_status not in ("running", "in_progress")
+    ):
+        return {
+            "title": f"🔎 预检中 · {plan_id}{_round_suffix}",
+            "color": "blue",
+        }
+
+    # 3c. The waiting bucket — 2027-01-01.
+    #
+    # ``queued`` (and its historical alias ``ready``) is a plan that is
+    # WAITING for its turn: it is not working, and it is not done.  It
+    # used to wear the colour of a running plan (``ready`` fell through
+    # to the default blue) or the colour of a finished one
+    # (``queued`` was green), so the operator could not tell a plan
+    # that was about to start from a plan that was running or from one
+    # that had finished.
+    #
+    # The colour is Feishu's ``yellow`` — a waiting colour that no
+    # other branch of this function uses (``blue`` is working,
+    # ``green`` is finished, ``red`` is failed, ``orange`` is partial
+    # or paused).  The page draws the same bucket in its own waiting
+    # colour (``--warning``), so the two surfaces answer the same
+    # question in the same colour.
+    #
+    # The bucket is the phase's own verdict, so it may not be preempted
+    # by the verification column: a verdict from an earlier round says
+    # nothing about a plan that is waiting to start.  A plan that is
+    # WAITING is one with nothing live — no execution in flight, no
+    # verification round running — which is also what the page asks
+    # before it draws a plan in its waiting group.
+    if (
+        phase in ("queued", "ready")
+        and not execution_in_flight
+        and not verification_in_flight
+    ):
+        return {
+            "title": f"{_phase_wording(phase)} · {plan_id}",
+            "color": "yellow",
+        }
+
     # 3. Verification terminal — the strongest signal of plan outcome.
     # 2026-09-11 (header staleness): only
     # honor the verification verdict when execution is NOT currently
@@ -2080,12 +2236,17 @@ def _resolve_header(
     # still says WHICH phase this is.
     base = _phase_wording(phase)
     # Color: red if any failed task; orange if in-flight; else default blue.
+    #
+    # 2027-01-01: the waiting bucket is NOT here any more — it has a
+    # colour of its own and is answered by the branch above (「排队中」
+    # in ``yellow``).  A plan that reaches this branch in the waiting
+    # bucket is one with something LIVE (an execution in flight, a
+    # verification round running), so it is working: the working colour
+    # is the right one, and the page draws it in the running group too.
     failed = tasks_info.get("failed", 0) or 0
     in_progress = tasks_info.get("in_progress", 0) or 0
     color = "blue"
-    if phase == "queued":
-        color = "green"
-    elif phase == "completed":
+    if phase == "completed":
         color = "green"
     elif phase == "failed":
         color = "red"
@@ -3875,6 +4036,10 @@ def build_card(
         # counts the header read.
         tasks_info=tasks_info,
         execution_in_flight=bool(plan_status.execution_in_flight),
+        # 2027-01-01: the same snapshot fact, read the same way: it is
+        # what tells the line apart from the PREVIOUS round's verdict
+        # in the preflight window (see ``_unified_phase_section``).
+        verification_in_flight=bool(plan_status.verification_in_flight),
     )
     elements.extend(status_elements)
     # Separator only when the banner actually rendered — a brand-new
@@ -4073,6 +4238,70 @@ def card_payload(card: Dict[str, Any]) -> Dict[str, Any]:
         key: value
         for key, value in (card or {}).items()
         if key in CARD_TOP_LEVEL_KEYS
+    }
+
+
+#: The colour a retired card is drawn in.  ``grey`` is the one Feishu
+#: template that says "this is over" without saying "this failed": a
+#: retired card is not an error, it is a card from a run that has been
+#: replaced.
+RETIRED_CARD_TEMPLATE = "grey"
+
+#: The line the retired card's body carries.  It says two things an
+#: operator needs: that this card is not being updated any more, and
+#: where the live card is.
+RETIRED_CARD_NOTE = (
+    "这张卡片属于上一轮运行，已停止更新；"
+    "最新状态以本会话最新的那张卡片为准。"
+)
+
+
+def build_retired_card(plan_id: str) -> Dict[str, Any]:
+    """The card a plan's OLD card is patched into when a new run starts.
+
+    2027-01-01: every time a plan was started again the notifier sent a
+    NEW card and left the OLD one in the chat, frozen on whatever frame
+    it happened to be on — most often a blue 「🔧 修复执行中」, which
+    reads as "this plan is running" long after it stopped.  With 51
+    cards for one plan, the operator had no way to tell which card was
+    the live one.
+
+    So the old card is **retired**: patched into a card that says
+    plainly that it belongs to an earlier run and is no longer updated.
+    It is grey — not red: nothing went wrong, the card is simply old.
+
+    The card is a minimal, legal Card JSON 2.0 card: a header with the
+    retired title and the ``grey`` template, and one body line.  It is
+    built here rather than in the notifier so that the one-shot
+    backfill (``backend.notifications.card_retirement``) retires a card
+    into **exactly** the same thing the live path does.
+
+    Returns the card dict (the caller wraps it with
+    :func:`card_payload` before it goes to the API).
+    """
+    return {
+        "schema": CARD_SCHEMA_VERSION,
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "title": {
+                "tag": "plain_text",
+                "content": f"🗄 旧卡片 · {plan_id}（已被新卡片取代）",
+            },
+            "template": RETIRED_CARD_TEMPLATE,
+        },
+        "body": {
+            "elements": [
+                {
+                    "tag": "div",
+                    "text": {
+                        "tag": "plain_text",
+                        "content": RETIRED_CARD_NOTE,
+                        "text_size": "notation",
+                        "text_color": "grey",
+                    },
+                },
+            ],
+        },
     }
 
 
@@ -4993,6 +5222,11 @@ def build_progress_sections(
             current_activity=context["activity"],
             verification_activity=context["verification_activity"],
             progress_view=context["progress_view"],
+            # 2027-01-01: the snapshot's own liveness reading — the
+            # panel and the card must name the preflight the same way.
+            verification_in_flight=bool(
+                context["status"].verification_in_flight
+            ),
         )))
         if phase_text:
             sections.append({"kind": "phase", "text": phase_text})
@@ -5088,6 +5322,11 @@ def build_progress_lines(payload: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             current_activity=context["activity"],
             verification_activity=context["verification_activity"],
             progress_view=context["progress_view"],
+            # 2027-01-01: the snapshot's own liveness reading — see
+            # ``build_progress_sections``.
+            verification_in_flight=bool(
+                context["status"].verification_in_flight
+            ),
         ))
     )
     lines.extend(
