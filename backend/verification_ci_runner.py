@@ -839,6 +839,14 @@ _PYTEST_NARROWING_FLAGS = ("-k", "--keyword", "-m", "--markexpr")
 #: 否则 → 它是 pytest 自己的选择器，照旧判为收窄。
 _PYTHON_INTERPRETER_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$")
 
+#: python 解释器**自己带值**的 flag —— ``python3 -W ignore -c …``。
+#:
+#: ``-W`` (warning) 和 ``-X`` (implementation-specific) 各跟一个属于自己
+#: 的值，扫描时要连值一起跳过，否则那个值会被当成下一个 flag 读。
+#:
+#: Python options that take a value of their own.
+_PYTHON_FLAGS_WITH_VALUE = frozenset({"-W", "-X"})
+
 #: cargo test 的收窄选择器。
 _CARGO_NARROWING_FLAGS = ("--test", "--lib", "--bins", "--examples", "--doc")
 
@@ -1121,6 +1129,10 @@ def _referenced_paths(entry: str, project_dir: Optional[Path] = None) -> List[st
     * the payload of a shell's ``-c`` flag (``bash -c 'cd backend && …'``)
       is a command **string**, not an argument: it is split again, and
       the paths inside it are read as paths;
+    * the payload of a python interpreter's ``-c`` flag (``python3 -c
+      "…code…"``) is **code**, not a path: it is skipped whole, so
+      neither it nor the strings inside it are looked up — the arguments
+      *after* it are still read as paths;
     * a ``cd <dir>`` moves the commands that follow it into ``<dir>``, so
       a relative path named after it is relative to that directory, not
       to the repository root (``state_machine/tests`` after
@@ -1239,6 +1251,50 @@ def _shell_command_payload(tokens: List[str], index: int) -> Optional[int]:
     return None
 
 
+def _python_command_payload(tokens: List[str], index: int) -> Optional[int]:
+    """Index of the code string a python invocation carries, if any.
+
+    ``python3 -c "…code…"`` — the payload is **code**: not an argument,
+    not a path, and not a command line.  The path reader skips it whole
+    (a shell's ``-c`` payload is the opposite — a command *string*, which
+    is split again; see :func:`_shell_command_payload`).
+
+    The flag has to belong to *this* invocation: the scan stops at the
+    first word that is not a flag, so the ``-c`` of a *later* command in
+    the chain is never mistaken for this one's payload — and the ``-m``
+    of ``python3 -m pytest …`` is the interpreter's own flag, not a
+    payload at all.
+
+    Only a standalone ``-c`` is recognised.  A bundled form (``-uc``)
+    is **not** one: the scan reads it as an ordinary flag, so the code
+    behind it is not treated as a payload.
+
+    ``python3 -c`` 的载荷是**代码**，不是路径 —— 路径读取器整段跳过它，
+    而不是把它当成一条"仓库相对路径"去查存在性（载荷里的
+    ``"/opt/homebrew/bin/blender"``、``"qa/shell_check.py"`` 是代码自己
+    的字符串，不是仓库的路径）。载荷必须属于**这一次**调用：扫描停在
+    第一个非 flag 的词上，所以链条里**后面**那条命令的 ``-c`` 不会被
+    当成这一条的载荷，``python3 -m pytest …`` 的 ``-m`` 也不会。
+    """
+    if not _PYTHON_INTERPRETER_RE.match(
+        os.path.basename(_normalize_token(tokens[index]))
+    ):
+        return None
+    offset = index + 1
+    while offset < len(tokens):
+        flag = _normalize_token(tokens[offset])
+        if not flag.startswith("-"):
+            # A command word — this python invocation carries no -c.
+            return None
+        if flag == "-c":
+            return offset + 1 if offset + 1 < len(tokens) else None
+        if flag in _PYTHON_FLAGS_WITH_VALUE:
+            offset += 2  # skip the flag and its value
+            continue
+        offset += 1
+    return None
+
+
 def _looks_like_path(token: str) -> bool:
     """Is this token a repo-local path the gate names?"""
     if token.startswith("-") or "://" in token or token.startswith("#"):
@@ -1344,6 +1400,14 @@ def _collect_referenced_paths(
     (``ln -sfn … backend/.venv``); the caller exempts them from the
     existence check, because an entry that builds the path it then reads
     is runnable by definition.
+
+    A python interpreter's ``-c`` payload (``python3 -c "…code…"``) is
+    **code**, not a path: it is skipped whole — unlike a shell's ``-c``
+    payload, which is a command *string* and is split again.  The
+    arguments that follow it are read as usual.
+
+    python 解释器的 ``-c`` 载荷是**代码**不是路径 —— 整段跳过，载荷里
+    的字符串不是仓库的路径；载荷**之后**的参数照旧要读。
     """
     out: List[str] = []
     if created is None:
@@ -1376,6 +1440,27 @@ def _collect_referenced_paths(
                 _split_command_text(tokens[payload_index]), base, created,
             ))
             index = payload_index + 1
+            at_command_start = False
+            continue
+
+        code_index = _python_command_payload(tokens, index)
+        if code_index is not None:
+            # A python ``-c`` payload is **code**, not a command string:
+            # the paths inside it are the code's own strings, not the
+            # repository's paths, so it is skipped whole — it is not
+            # split again, and nothing inside it is looked up.
+            #
+            # The interpreter token itself is still read as usual: it may
+            # be a path the command depends on (``backend/.venv/bin/python3``)
+            # and that path has to exist — skipping it would relax the
+            # existence check instead of fixing it.
+            if at_command_start:
+                _collect_created_paths(token, tokens, index + 1, base, created)
+            if _looks_like_path(token):
+                out.append(_join_base(base, token))
+            # The arguments after the payload are still read: they are
+            # this command's own arguments (``python3 -c "…" -- rounds/…``).
+            index = code_index + 1
             at_command_start = False
             continue
 
