@@ -958,9 +958,24 @@ DEFAULT_VP_CONCURRENCY_CAP = 5
 #: whose failure set is *shrinking* one more repair round to close
 #: out, while a plan going in circles is still cut at round 2.
 #:
-#: This is only the *default*; an individual plan's budget is frozen
-#: in ``plan_verification.max_rounds`` at start time and is not
-#: retroactively changed by editing this constant.
+#: 2027-01-01: this is no longer the budget a plan gets — it is the
+#: **floor / fallback**.  How many rounds a verification needs is
+#: strongly correlated with how many verification points the plan has
+#: (147 historical plans: ``cum = 0.537 × n_vps − 5.2``, R² = 0.67;
+#: task count R² = 0.53; code lines only 0.19 and not even knowable at
+#: start time), and a flat 4 covered only 44% of them.  So a plan that
+#: has never been budgeted gets its budget **derived** from its
+#: verification-point count — ``max(4, ceil(0.75 × n_vps))`` — by
+#: :func:`verification_round_budget.derived_max_rounds`, which is the
+#: single control point for that formula.  This constant is what the
+#: derivation falls back to when the plan's verification points cannot
+#: be read at all, and it is the floor the derivation never goes below.
+#:
+#: An individual plan's budget is still frozen once it is installed:
+#: it is written to ``plan_verification.max_rounds`` at start time and
+#: is not changed by editing this constant.  A ``/reset`` re-derives it
+#: from the verification points that have not passed yet — by the same
+#: formula, not by this constant.
 DEFAULT_MAX_VERIFICATION_ROUNDS = 4
 
 
@@ -4755,8 +4770,12 @@ class StartVerificationRequest(BaseModel):
     #:
     #: ``None`` (the default when the body omits it) means "leave the
     #: budget alone" — the endpoint keeps ``plan_verification.max_rounds``
-    #: as the plan was set up with, and only a plan that has never run
-    #: gets ``DEFAULT_MAX_VERIFICATION_ROUNDS``. An explicit integer is
+    #: as the plan was set up with.  A plan that has never been budgeted
+    #: gets a budget **derived from its verification-point count**
+    #: (``max(4, ceil(0.75 × n_vps))``, see
+    #: :func:`verification_round_budget.derived_max_rounds`), and falls
+    #: back to ``DEFAULT_MAX_VERIFICATION_ROUNDS`` only when that count
+    #: cannot be read at all.  An explicit integer is
     #: how a task gets its own budget — ``/start`` may pass one per run, so
     #: different plans can carry different iteration budgets).
     max_rounds: Optional[int] = None
@@ -4910,7 +4929,11 @@ class ResetVerificationRequest(BaseModel):
             Nothing is ever deleted — see the task-data rule.
         restart_at_round: the 1-based round the next ``/start`` begins
             at (same numbering the card shows). Default 1 = the full
-            batch. May not exceed the plan's immutable ``max_rounds``.
+            batch. May not exceed the plan's ``max_rounds`` — which a
+            reset re-derives from the verification points that have not
+            passed yet (``max(4, ceil(0.75 × n_unresolved))``), and
+            which falls back to the budget the plan already had when
+            neither the VP list nor the report can be read.
     """
 
     force: bool = False
@@ -4935,11 +4958,21 @@ class ResetRoundsRequest(BaseModel):
     the counter is the part that legitimately needs to be rewound, and
     only with the operator's authorization.
 
-    So: ``max_rounds`` is the plan's budget and is immutable (raising it
-    makes rounds unbounded — the 2026-08-25 incident; lowering it
-    silently rewrites the plan's setup contract). What the operator
+    2027-01-01: the budget DOES move now — but it moves on its own, not
+    by request. It is re-derived from the verification points that have
+    **not** passed yet (``max(4, ceil(0.75 × n_unresolved))``, see
+    :func:`verification_round_budget.derived_max_rounds`): a plan with
+    33 VPs of which 31 have passed gets a budget of 4, not another 25
+    rounds of work it does not need.  What stays immutable is the
+    request's own ``new_max_rounds`` field: it is accepted only when it
+    equals the plan's current budget, and any other value is refused
+    with 400 ``max_rounds_immutable`` — a caller still cannot hand the
+    plan a budget of its own.
+
+    So: ``max_rounds`` is the plan's budget, and this endpoint resets
+    the round COUNTER and re-derives that budget. What the operator
     actually needs is another *batch*: reset the round counter and the
-    auto-loop may iterate up to ``max_rounds`` again. "reset_rounds"
+    auto-loop may iterate up to the budget again. "reset_rounds"
     says exactly that.
     """
 
@@ -4950,9 +4983,11 @@ class ResetRoundsRequest(BaseModel):
     #: **the round number the next iteration starts at**, in the same
     #: 1-based numbering the operator sees on the card ("重置回 1" →
     #: rounds 1, 2, 3 run). ``None``/``1`` → a full fresh batch of
-    #: ``max_rounds`` rounds. Internally stored as completed-rounds =
+    #: rounds. Internally stored as completed-rounds =
     #: ``value - 1`` so ``/start``'s ``next_round = counter + 1`` lands
-    #: on exactly this round. Must not exceed the immutable cap.
+    #: on exactly this round. Must not exceed the plan's budget (which
+    #: the reset re-derives from the verification points that have not
+    #: passed yet).
     reset_round_to: Optional[int] = Field(default=None, ge=1, le=1000)
     #: 2026-12-24 (the terminal-state incident): the explicit opt-in that
     #: lets a reset reach a plan whose phase is ``completed`` (or

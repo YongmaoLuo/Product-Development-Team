@@ -1,4 +1,4 @@
-"""``max_rounds`` 是计划的预算，不可自增（2026-09-15）。
+"""``max_rounds`` 是计划的预算：自动循环不得自增，reset 时由 VP 数重算。
 
 背景
 ----
@@ -10,9 +10,19 @@
 
 上限是预算，不随消耗一起抬高；每轮都自增等于没有上限。
 
-这条与 ``reset_rounds`` 的语义（2026-09-14 决定：上限不可修改，只有
-计数器在授权下可重置）必须一致。两处说法打架时，**没有授权的那一边**
-（自动循环）在改预算，正是要禁掉的。
+2027-01-01（按 VP 数推导）
+-------------------------
+预算的**上限**不再在计划的一生里冻住，但它仍然不随消耗抬高 —— 两条规矩要
+分清：
+
+* **自动循环不得自增**：补修重入每跑一次就 +1，那条自增路线仍然是被禁掉的
+  （下面那条回归锁还在钉它）。
+* **reset 时由 VP 数重算**：``/reset`` 与 ``/reset_rounds`` 会按「还没 PASSED
+  的验证点数量」重新推导预算（``max(4, ceil(0.75 × n_unresolved))``，
+  见 ``backend/verification_round_budget.py``）。这是**授权**的改动，且改的
+  依据是计划自己的验证点，不是调用者的一句话。
+
+两处说法打架时，**没有授权的那一边**（自动循环）在改预算，正是要禁掉的。
 
 注意：只删自增是不够的 —— "仍有修复任务 → 再跑一轮修复"那条分支自身没有
 任何上限判断，所以还必须在下一次重入前判死，否则链条会永远轮下去。
@@ -165,15 +175,25 @@ def test_the_stale_self_extend_docstring_is_gone() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_reset_and_the_reentry_agree_that_the_cap_is_immutable() -> None:
-    """``reset_rounds`` 的 docstring 明确写了上限不可变。
+def test_reset_and_the_reentry_agree_about_who_may_move_the_budget() -> None:
+    """两处说法必须一致：自动循环不动它，reset 按 VP 数重算。
 
-    这条断言把两处的措辞绑在一起：任何一边改主意，另一边必须同步。
+    2026-09-15（当时的说法）：上限不可修改，只有计数器在授权下可重置。
+
+    2027-01-01（现在的说法）：预算是**推导**出来的 ——
+    ``max(4, ceil(0.75 × n_unresolved))`` —— 所以 reset 会重算它；不变的
+    是「谁有资格动它」：自动循环不得自增，调用者也不能用请求体指定，
+    只有 reset（授权的、按验证点重算的）会动它。
     """
     from server import ResetRoundsRequest  # noqa: F401  (存在性)
     doc = server.reset_rounds.__doc__ or ""
+    assert "re-derived" in doc, (
+        "reset_rounds 的语义不见了 —— 预算现在是由验证点数量重算的 "
+        "(re-derived)，不再是计划一生不变的那个数"
+    )
+    # 调用者仍然不能自己指定预算：那个字段仍然不可变。
     assert "immutable" in doc.lower() or "不可" in doc, (
-        "reset_rounds 的不可变语义不见了"
+        "reset_rounds 里「调用者不得自带预算」的语义不见了"
     )
     # 而自动循环那边也不再改它。
     _, cap, _ = server._plan_next_round({"round": 1, "max_rounds": 4})
