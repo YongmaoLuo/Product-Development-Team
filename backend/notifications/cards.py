@@ -1600,6 +1600,17 @@ def _resolve_header(
          masked by 「✅ 已完成」; a PASSED one is not announced either
          (2026-11-30: 「✅ 验证通过」 is the state BEFORE the finishing
          stage — a plan that has finished says what it is done with).
+      3a. The repair half of the loop (2027-01-01):
+         ``verification_repairing`` is the phase in which the loop is
+         ACTING on a failed round — it generates the repair tasks and
+         hands the plan on to ``executing``.  A failed verification
+         there is not the plan's outcome, so the card says
+         「🔧 正在生成修复任务」 in BLUE (the working colour), not
+         「❌ 验证失败」 in red.  A loop that was STOPPED stays red —
+         it will not carry on by itself.  This branch sits ABOVE the
+         verification verdicts on purpose: it is the one phase whose
+         verdict is not about the plan but about the round the loop is
+         still working on.
       4. Verification active (running/repairing/rerunning/...) →
          "🔧 正在生成修复任务" / "🔁 重跑验证" / "🔍 初次验证" / "🔄 验证中".
          2026-12-27: the generic 「🔄 验证中」 is for a plan whose PHASE
@@ -1705,7 +1716,13 @@ def _resolve_header(
     if phase == "postprocess_failed":
         return {
             "title": f"⚠️ 收尾失败（待决定是否续跑）· {plan_id}",
-            "color": "orange",
+            # 2027-01-01: red, not orange.  The finishing stage failed a
+            # required item: the plan is PARKED and the operator is the
+            # one who has to decide whether it runs again.  That is
+            # what red is for, and it is the colour the scheduler page
+            # draws a parked plan in (``plan_visibility`` puts
+            # ``postprocess_failed`` in the attention group — red).
+            "color": "red",
         }
     if phase == "completed" and post_processing_seen:
         return {"title": f"✅ 收尾成功 · {plan_id}", "color": "green"}
@@ -1767,9 +1784,14 @@ def _resolve_header(
         # conclusion, the line under it the details.
         if phase == "failed":
             return {"title": f"❌ 失败 · {plan_id}", "color": "red"}
+        # 2027-01-01: red, not orange.  A stopped plan waits for the
+        # operator: it will not run again by itself, and it is drawn in
+        # the attention group on the scheduler page (``plan_visibility``
+        # puts ``stopped`` in the attention group — red).  Orange said
+        # "waiting", and a plan that is not waiting is red.
         return {
             "title": f"⏸ {_phase_wording('stopped')} · {plan_id}",
-            "color": "orange",
+            "color": "red",
         }
     if phase == "completed":
         # A plan with no tasks is the smoke-test case — the empty-plan
@@ -1856,6 +1878,32 @@ def _resolve_header(
             }
         return {"title": f"⏹ 循环停止 · {plan_id}", "color": "red"}
 
+    # 3a. The repair half of the verification loop — 2027-01-01.
+    #
+    # ``verification_repairing`` is the half of the loop that does NOT
+    # stop at a failed round: the loop goes back to work by itself,
+    # generates the repair tasks and hands the plan on to ``executing``
+    # to run them.  A failed verification in this phase is therefore not
+    # the plan's outcome — it is the round the loop is acting on.
+    #
+    # The header used to say 「❌ 验证失败」 (red) here, because the
+    # verification-verdict branch below sat ABOVE the phase branch and
+    # took the card first.  The scheduler page had already learned the
+    # difference — ``plan_visibility.scheduler_span`` draws a repairing
+    # plan in the RUNNING group while the loop is working on it — so
+    # the very same plan was blue on the page and red on the card, and
+    # the card went red → blue → red once per round.
+    #
+    # A loop that was STOPPED is the exception: it will not carry on by
+    # itself, the operator is the one who has to say what happens next,
+    # and the card stays red — with the loop-stop wording the branches
+    # below already own.
+    if phase == "verification_repairing" and verification_status != "loop_stopped":
+        return {
+            "title": f"🔧 正在生成修复任务 · {plan_id}{_round_suffix}",
+            "color": "blue",
+        }
+
     # 3. Verification terminal — the strongest signal of plan outcome.
     # 2026-09-11 (header staleness): only
     # honor the verification verdict when execution is NOT currently
@@ -1916,13 +1964,15 @@ def _resolve_header(
 
     # 4. Verification active — header shows the active sub-stage.
     if phase == "verification_repairing":
-        return {
-            "title": f"🔧 正在生成修复任务 · {plan_id}{_round_suffix}",
-            "color": "orange",
-        }
+        # The loop was STOPPED (the branch above speaks for the working
+        # loop): it is not working, and the operator is the one who has
+        # to deal with it.  Only reachable with an execution still in
+        # flight — the loop-stop branches above speak for the rest.
+        return {"title": f"⏹ 循环停止 · {plan_id}", "color": "red"}
     # 2026-10-22: ``verification_rerunning`` is gone (dead state); a
     # residual row reads back as ``verification_repairing`` and is
-    # rendered by the branch above. The "🔁 重跑验证" header moves to
+    # rendered by the repairing branch above (the repair half of the
+    # loop). The "🔁 重跑验证" header moves to
     # ``verify_recheck`` — the LIVE phase that the one label table
     # (``plan_state.phase_label``) spells that way and that the
     # orchestrator really enters (unstable-VP recheck).

@@ -409,6 +409,34 @@ and this project adheres to
 
 ### Fixed
 
+- **The Feishu card's header colour now agrees with the group the scheduler
+  page draws the plan in (`backend/notifications/cards.py`).**
+  The page draws a card per plan and the group it is drawn in is its colour:
+  running (blue), queued (yellow), attention (red), finished (green). The
+  Feishu progress card colours its header the same way — but the two had
+  drifted apart on the one plan that sits in the verification loop's repair
+  half.
+  **The repair half of the loop does not stop at a failed round.** The loop
+  goes back to work by itself: it generates the repair tasks and hands the
+  plan on to `executing` to run them, and the plan stays in
+  `verification_repairing` for the whole of that window — with the
+  verification column still reading `failed`. The page learned this first
+  (the entry below): a repairing plan whose loop was not stopped is drawn in
+  the working group. The card's header still asked the verification column,
+  and the terminal-verdict branch sat **above** the phase branch — so the
+  card said 「❌ 验证失败」 in red while the very same plan was blue on the
+  page, and the card went red → blue → red once per round (production: four
+  rounds of one plan, four red flashes).
+  **The card now reads the phase.** `verification_repairing` with a loop that
+  was not stopped is drawn blue — 「🔧 正在生成修复任务」, the working
+  colour; a loop that was stopped (`loop_stopped`) stays red, with the
+  loop-stop wording it always had. The two phases that wait for the operator
+  — `stopped` and `postprocess_failed` — are red too: the page draws both in
+  the attention group, and orange said "waiting" about plans that are not
+  going to run again. Nothing else moved: `queued` is still green, the
+  verification chain and `executing` are still blue, a failed plan is still
+  red, and a completed plan is still green.
+
 - **A plan the verification loop is repairing is no longer drawn as a plan
   that needs the operator
   (`backend/plan_visibility.py`, `backend/plan_scheduler/facts.py`,
