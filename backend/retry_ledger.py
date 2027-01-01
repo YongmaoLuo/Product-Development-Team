@@ -88,9 +88,21 @@ Re-launching does not touch the workspace
 A re-launch is a **continuation**, not a redo.  The half-finished work
 of the attempt that died is the most valuable thing on disk and the
 re-launched attempt is meant to inherit it.  So nothing here stashes,
-checks out, resets or patches: the only git command this module runs is
-``git status --porcelain``, and it runs it to *count* what the
-re-launch inherited so the audit trail can say so.
+checks out, resets or patches.
+
+The git commands this module runs are **read-only**, and there are
+exactly two of them:
+
+* ``git status --porcelain`` — to *count* what the re-launch
+  inherited, so the audit trail can say so;
+* ``git log`` — to *read* whether a ``[task-<id>]`` commit exists.
+  :func:`task_commits_present` asks that question for a whole plan in
+  one call, because asking it per task means one ``git log`` per task
+  and a plan with two hundred completed tasks pays for two hundred
+  repository walks before it can dispatch anything.
+
+Neither writes anything: ``git log`` opens no index, and ``git
+status`` only reports.
 
 Nothing here raises
 -------------------
@@ -110,7 +122,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Set
 
 logger = logging.getLogger(__name__)
 
@@ -164,9 +176,12 @@ __all__ = [
     "apply_retry_brake",
     "count_uncommitted_changes",
     "task_commit_exists",
+    "task_commits_present",
     "record_retry",
     "read_crash_records",
     "death_class_for_task",
+    "FactsIndex",
+    "build_facts_index",
 ]
 
 
@@ -740,7 +755,153 @@ def _parse_timestamp(value: Any) -> Optional[datetime]:
     return parsed
 
 
-def _latest_completion(plan_dir: Any, task_id: str) -> Optional[datetime]:
+#: The fact kinds this module reads out of the plan's fact file.  They
+#: are the wire vocabulary of :mod:`executor_facts`: a ``task_started``
+#: says the executor began the task, a ``task_completed`` says it
+#: finished it (and carries the pre-flight flag when the completion went
+#: through the gate).
+_FACT_KIND_TASK_STARTED = "task_started"
+_FACT_KIND_TASK_COMPLETED = "task_completed"
+
+#: "The caller did not pre-read this."  It is NOT ``None``: ``None`` is a
+#: real answer ("there is no completion"), and the two must not be
+#: confused — a ``None`` that silently fell through to a disk read would
+#: be the bug this index exists to remove.
+_NOT_PRE_READ = object()
+
+
+class FactsIndex:
+    """The plan's fact file, read **once** and indexed by task id.
+
+    Why this exists
+    ---------------
+    The terminal-state audit asks the same question about every task the
+    plan claims is ``completed``, and the answer for most of them comes
+    out of the plan's fact file.  Reading that file per task is how a
+    plan with a long history spends minutes before it dispatches
+    anything: the file of a plan that has run for weeks is hundreds of
+    megabytes, and the audit walked it once per task — a hundred and
+    eighty times over the same bytes.
+
+    So the file is read **once**, here, and what the audit needs to know
+    about each task is kept in a map keyed by task id.  The answers are
+    the same ones the per-task reader gave; they are just obtained
+    without re-reading the file.
+
+    What the index holds
+    ---------------------
+    Per task: whether it was ``started``, whether it was ``completed``,
+    whether its completion came through the pre-flight gate, and when it
+    last completed.  File-wide: ``records_available`` — whether the fact
+    file could be read **at all**.
+
+    ``records_available`` is the distinction the whole audit rests on:
+    "the records show nothing" and "the records could not be read" are
+    different answers, and collapsing them re-dispatches every task of a
+    plan whose fact file is missing.  A file that exists and holds no
+    fact whatsoever proves nothing either way, so it counts as
+    unavailable.
+
+    **Never raises.**  A fact file that cannot be read answers "no
+    evidence", not a crash.
+    """
+
+    __slots__ = ("records_available", "_tasks")
+
+    def __init__(
+        self,
+        records_available: bool = False,
+        tasks: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> None:
+        self.records_available = bool(records_available)
+        self._tasks: Dict[str, Dict[str, Any]] = tasks or {}
+
+    def entry(self, task_id: Any) -> Dict[str, Any]:
+        """What the index holds about ``task_id`` — empty when it holds nothing."""
+        return self._tasks.get(str(task_id), {})
+
+    def started(self, task_id: Any) -> bool:
+        """Whether the task was ever started."""
+        return bool(self.entry(task_id).get("started"))
+
+    def completed(self, task_id: Any) -> bool:
+        """Whether the task was ever completed."""
+        return bool(self.entry(task_id).get("completed"))
+
+    def preflight_passed(self, task_id: Any) -> bool:
+        """Whether the completion came through the pre-flight gate."""
+        return bool(self.entry(task_id).get("preflight_passed"))
+
+    def latest_completed_ts(self, task_id: Any) -> Optional[datetime]:
+        """When the task last completed, as the fact file records it."""
+        value = self.entry(task_id).get("latest_completed_ts")
+        return value if isinstance(value, datetime) else None
+
+
+def build_facts_index(plan_dir: Any) -> FactsIndex:
+    """Read the plan's fact file **once** and index it by task id.
+
+    One pass over the file, one map out.  The map answers, for every
+    task, the questions the terminal-state audit asks:
+
+    * was it started?
+    * was it completed?
+    * did that completion come through the pre-flight gate?
+    * when did it last complete?
+
+    A damaged line is skipped, exactly as :func:`executor_facts.read_facts`
+    skips it — one broken byte must not stop the reader.  A file that
+    cannot be read at all yields an index whose ``records_available`` is
+    ``False``: "we cannot tell", which is a different answer from "the
+    records show nothing".
+
+    **Never raises.**
+    """
+    tasks: Dict[str, Dict[str, Any]] = {}
+    saw_any_fact = False
+    try:
+        from executor_facts import read_facts
+
+        for fact in read_facts(plan_dir):
+            if not isinstance(fact, dict):
+                continue
+            # Any fact at all makes the file *available*: it records
+            # something, so its silence about a task is meaningful.
+            saw_any_fact = True
+            kind = str(fact.get("kind") or "")
+            if kind not in (_FACT_KIND_TASK_STARTED, _FACT_KIND_TASK_COMPLETED):
+                continue
+            task_id = str(fact.get("task_id") or "")
+            entry = tasks.setdefault(task_id, {
+                "started": False,
+                "completed": False,
+                "preflight_passed": False,
+                "latest_completed_ts": None,
+            })
+            if kind == _FACT_KIND_TASK_STARTED:
+                entry["started"] = True
+                continue
+            entry["completed"] = True
+            if fact.get("preflight_passed"):
+                entry["preflight_passed"] = True
+            moment = _parse_timestamp(fact.get("ts"))
+            if moment is None:
+                # A stamp that cannot be read is not evidence of a time;
+                # the other rows of the task's history still are.
+                continue
+            latest = entry["latest_completed_ts"]
+            if latest is None or moment > latest:
+                entry["latest_completed_ts"] = moment
+    except Exception:  # noqa: BLE001 — an unreadable fact file is not a verdict
+        return FactsIndex()
+    return FactsIndex(records_available=saw_any_fact, tasks=tasks)
+
+
+def _latest_completion(
+    plan_dir: Any,
+    task_id: str,
+    latest_completed_ts: Any = _NOT_PRE_READ,
+) -> Optional[datetime]:
     """When the task last completed, as the plan's own fact file records it.
 
     The fact file is the plan's record of what the executor did: one
@@ -748,7 +909,15 @@ def _latest_completion(plan_dir: Any, task_id: str) -> Optional[datetime]:
     cannot be read is skipped rather than guessed at, and a file that
     cannot be read at all answers ``None`` — "we do not know", which
     leaves the caller on its old behaviour.
+
+    ``latest_completed_ts`` is the **pre-read** answer: a caller that
+    has already indexed the fact file hands it down instead of paying
+    for another read of the same file.  It is ``None`` when the index
+    knows of no completion — a real answer, and not the same thing as
+    "not pre-read", which is what the default means.
     """
+    if latest_completed_ts is not _NOT_PRE_READ:
+        return latest_completed_ts
     try:
         from executor_facts import read_facts
 
@@ -770,7 +939,12 @@ def _latest_completion(plan_dir: Any, task_id: str) -> Optional[datetime]:
         return None
 
 
-def _death_is_stale(plan_dir: Any, task_id: str, record: Dict[str, Any]) -> bool:
+def _death_is_stale(
+    plan_dir: Any,
+    task_id: str,
+    record: Dict[str, Any],
+    latest_completed_ts: Any = _NOT_PRE_READ,
+) -> bool:
     """Whether this crash record was overtaken by the task's own completion.
 
     A crash record says the executor died **while this task was
@@ -790,17 +964,29 @@ def _death_is_stale(plan_dir: Any, task_id: str, record: Dict[str, Any]) -> bool
     behaviour in place: the record is used as it always was.  A record
     with no ``crashed_at`` at all cannot be placed on the timeline, so
     it is not treated as stale.
+
+    ``latest_completed_ts`` is the **pre-read** completion time (see
+    :func:`_latest_completion`): a caller that has already indexed the
+    fact file hands it down instead of reading the same file again.
     """
     crashed_at = _parse_timestamp(record.get("crashed_at"))
     if crashed_at is None:
         return False
-    completed_at = _latest_completion(plan_dir, task_id)
+    completed_at = _latest_completion(
+        plan_dir, task_id, latest_completed_ts=latest_completed_ts,
+    )
     if completed_at is None:
         return False
     return completed_at > crashed_at
 
 
-def death_class_for_task(plan_dir: Any, task_id: Any) -> Optional[str]:
+def death_class_for_task(
+    plan_dir: Any,
+    task_id: Any,
+    *,
+    crash_records: Optional[List[Dict[str, Any]]] = None,
+    latest_completed_ts: Any = _NOT_PRE_READ,
+) -> Optional[str]:
     """The ``death_class`` of the newest crash record naming ``task_id``.
 
     ``None`` means no crash record names this task, or none of them
@@ -812,19 +998,35 @@ def death_class_for_task(plan_dir: Any, task_id: Any) -> Optional[str]:
     :mod:`stop_intent` already classified the death and this module must
     not second-guess it.
 
+    ``crash_records`` and ``latest_completed_ts`` are the **pre-read**
+    answers.  Both default to "not pre-read", and in that case this
+    function reads the disk exactly as it always did — so every other
+    caller and every other test is unaffected.  A caller that asks the
+    same question about two hundred tasks hands the crash records down
+    once instead of reading the same directory two hundred times.
+
     **Never raises.**
     """
     if not _non_empty_text(task_id):
         return None
     wanted = str(task_id)
-    for record in read_crash_records(plan_dir):
+    records = (
+        read_crash_records(plan_dir)
+        if crash_records is None
+        else list(crash_records)
+    )
+    for record in records:
+        if not isinstance(record, dict):
+            continue
         active = record.get("active_task_id")
         if not _non_empty_text(active) or str(active) != wanted:
             continue
         death_class = record.get("death_class")
         if not _non_empty_text(death_class):
             return None
-        if _death_is_stale(plan_dir, wanted, record):
+        if _death_is_stale(
+            plan_dir, wanted, record, latest_completed_ts=latest_completed_ts,
+        ):
             return None
         return str(death_class)
     return None
@@ -1510,6 +1712,82 @@ def task_commit_exists(project_dir: Any, task_id: Any) -> bool:
     if completed.returncode != 0:
         return False
     return bool((completed.stdout or "").strip())
+
+
+#: The ``[task-<id>]`` marker inside a commit message.  It is matched as
+#: a **literal**: to a regular expression ``[task-x]`` is a character
+#: class, and it would match every commit whose message happens to
+#: contain one of those letters.
+_TASK_MARKER_RE = re.compile(r"\[task-([^\]\n]*)\]")
+
+
+def task_commits_present(
+    project_dir: Any, task_ids: Iterable[Any],
+) -> Set[str]:
+    """Which of ``task_ids`` have a ``[task-<id>]`` commit in ``project_dir``.
+
+    The same question :func:`task_commit_exists` asks, asked of a whole
+    plan in **one** ``git log``.  Asking it per task means one
+    repository walk per task, and the terminal-state audit asks it about
+    every task the plan claims is ``completed`` — on a plan with a long
+    history that is hundreds of walks before the executor can dispatch
+    anything.
+
+    The answer is the same one the single-task reader gives, because it
+    is the same test: ``[task-<id>]`` appears in a commit message, as a
+    literal substring.  ``git log --grep`` searches the whole message —
+    subject and body — so reading ``%B`` (subject plus body) and looking
+    for the marker answers exactly the same question.
+
+    A git that fails, times out, or is not there answers **"none of
+    them"**: the same answer :func:`task_commit_exists` gives, and the
+    same answer a missing repository gives.  **Never raises.**
+    """
+    wanted: List[str] = []
+    for task_id in task_ids or ():
+        if not _non_empty_text(task_id):
+            continue
+        text = str(task_id)
+        if text not in wanted:
+            wanted.append(text)
+    if not wanted:
+        return set()
+    try:
+        completed = subprocess.run(
+            # ``%H`` and ``%B`` are separated by NUL so that a commit
+            # message cannot run into the next one; the NULs become
+            # newlines below, which no marker contains, so a marker can
+            # never be split across two commits.
+            ["git", "log", "--all", "--format=%H%x00%B%x00"],
+            cwd=str(project_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001 — a missing git is not a failure
+        return set()
+    if completed.returncode != 0:
+        return set()
+    output = completed.stdout or ""
+    if not output.strip():
+        return set()
+
+    haystack = output.replace("\x00", "\n")
+    markers = set(_TASK_MARKER_RE.findall(haystack))
+    found: Set[str] = set()
+    for task_id in wanted:
+        if task_id in markers:
+            found.add(task_id)
+        elif "]" in task_id or "\n" in task_id:
+            # An id the marker pattern cannot express — it contains the
+            # closing bracket itself.  Fall back to the literal test
+            # ``task_commit_exists`` uses, so the two agree on every id.
+            if f"[task-{task_id}]" in haystack:
+                found.add(task_id)
+    return found
 
 
 def record_retry(

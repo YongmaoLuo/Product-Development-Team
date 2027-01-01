@@ -698,6 +698,10 @@ def _phase_wording(code: Optional[str]) -> str:
 _ACTIVITY_LABEL = {
     "refine": "🧩 正在精化任务列表",
     "layer_boundary": "🔀 正在切换任务层",
+    # 2027-01-01: the startup terminal-state audit.  It runs before the
+    # first task is dispatched, so there is no task row to name and the
+    # card would otherwise say "正在跑 tasks" and name nothing.
+    "audit": "🔎 正在审计历史任务",
 }
 
 #: Shown when the executor's last recorded activity was a handoff and
@@ -950,8 +954,25 @@ def _unified_phase_section(
         # The phase's own name is the table's ("执行中"); this part
         # says what the executor is doing RIGHT NOW, which is a
         # different fact and not a second spelling of the phase.
+        #
+        # 2027-01-01: the startup terminal-state audit comes first.  It
+        # runs before the first task is dispatched and reads the plan's
+        # whole history, so on a long plan it takes minutes — and in
+        # that window the card said "正在跑 tasks" while nothing was
+        # running.  A task row left "in_progress" by a dead executor
+        # makes it worse: the card names a task that is not running.
+        # The audit's own activity is the truth, so it outranks both.
+        audit_activity = (
+            current_activity
+            if isinstance(current_activity, dict)
+            and str(current_activity.get("kind") or "") == "audit"
+            else None
+        )
         exec_label = "正在跑 tasks"
-        if current_task:
+        if audit_activity is not None:
+            audit_line = _activity_line(audit_activity)
+            exec_label = audit_line or "🔎 执行器启动审计中"
+        elif current_task:
             tid, ttitle = current_task
             if ttitle:
                 exec_label = f"正在跑 `[{tid}]` {ttitle}"

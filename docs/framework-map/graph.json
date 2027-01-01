@@ -2306,7 +2306,7 @@
       "file": "backend/agent.py",
       "id": "exec-completion",
       "label": "完成判据",
-      "line": 12208,
+      "line": 12371,
       "stage": "execution"
     },
     {
