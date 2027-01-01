@@ -110,10 +110,18 @@ _STYLED_CLASSES = _SECTION_CLASSES + _SIDECAR_CLASSES
 #: The colours a plan's status can be, and the variable each one is
 #: drawn in.  The colour is the backend's — the panel draws it, it does
 #: not decide it.
+#:
+#: 2027-01-01: the waiting bucket has a colour of its own (``yellow``)
+#: — the backend sends it for a plan that is waiting for its turn.  A
+#: colour the panel does not know falls back to the quiet grey, so a
+#: missing one here would draw a waiting plan as "nothing to see here".
+#: It shares the amber with ``orange`` (the partial/paused one): both
+#: are the panel's ``--warning``.
 _STATUS_COLOR_VARS = {
     "green": "--success",
     "red": "--danger",
     "orange": "--warning",
+    "yellow": "--warning",
     "blue": "--info",
     "grey": "--text-dim",
 }
@@ -297,7 +305,7 @@ def check_status_colors_use_existing_vars(css: str) -> None:
     """The status colours must be drawn with the palette's own variables.
 
     The colour is the backend's — it says what state the plan is in —
-    so the panel has to have a colour for each of the five it sends,
+    so the panel has to have a colour for each of the six it sends,
     and each of them has to be one of the panel's own variables.  A
     colour the panel does not know falls back to the quiet one, so an
     unknown state is drawn as "nothing to see here" rather than as
@@ -314,7 +322,7 @@ def check_status_colors_use_existing_vars(css: str) -> None:
         used = _vars_in([body for _, body in rules])
         assert variable in used, (
             f"the {attribute} rule does not use {variable}; it uses "
-            f"{sorted(used)}. Each of the five colours the backend sends "
+            f"{sorted(used)}. Each of the six colours the backend sends "
             "is drawn in its own variable."
         )
 
@@ -538,10 +546,10 @@ def test_every_section_class_is_styled() -> None:
 
 
 def test_status_colors_use_existing_vars() -> None:
-    """The five status colours must each be drawn in a panel variable.
+    """The six status colours must each be drawn in a panel variable.
 
     The colour is the backend's, so the panel needs a colour for each
-    of the five it sends — and each of them has to be one of the
+    of the six it sends — and each of them has to be one of the
     panel's own variables, so the card is drawn in the same palette as
     the rest of the page.
     """

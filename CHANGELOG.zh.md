@@ -11,6 +11,30 @@
 
 ### 新增
 
+- **两个卡片窗口都显示另一半的状态
+  （`backend/notifications/cards.py`、`backend/notifications/feishu_notifier.py`）。**
+  验证窗口带着执行侧 —— 任务进度条、最近完成的任务、失败的任务 —— 而执行窗口关于上一
+  验证轮一个字都没有，于是每个窗口都只讲了一半。
+  **执行窗口现在带着上一轮验证的结论**，折在一个「🔍 上一次验证」面板里：验证点的进度、
+  最近判过的 / 失败的 / 跳过的验证点，以及复用判据。只在实时的那些块留在验证窗口，而
+  历史那一块永远不说"有一轮在跑" —— 它是历史。
+
+- **生成器起草之前先扫一遍整类问题
+  （`backend/prompts.py`、`backend/prd_generator.py`、
+  `backend/arch_generator.py`、`backend/test_design_generator.py`、
+  `backend/tasks_generator.py`、`backend/repair_generator.py`、
+  `backend/prd_refiner.py`）。**
+  一个问题就是一类问题：只修了被报上来的那一个实例，这一类问题的其余部分还留在产品里。
+  **提示词现在要求先做整类扫描再起草** —— 计划必须说清整一类是什么、这一遍扫覆盖了什
+  么，而不只是说一个实例长什么样。
+  每个会起草东西的生成器都带着同一条规矩 —— PRD、架构、测试设计、任务、修复任务和
+  refiner —— 因为一条只有部分生成器有、邻居没有的规矩，会在下一次改动里回来。
+  **扫描守着自己所在的那个 scope。** 一个任务的声明必须带上这一类问题落在该任务自己
+  scope 内的全部出现点，出现点的清单要逐条点名；落在 scope 外的出现点写进 description
+  并注明为什么在范围外，而且不许静默省略。一次不认 scope 的扫描会去改这个任务不许碰的
+  文件；一次把范围外出现点丢掉的扫描，正好把"修了一处、其余同类没动"这件事重新引入。
+  refiner 在重写一个决策点时保留并更新它已经拿着的那份出现点清单。
+
 - **base 合并类 repair 任务改回在项目目录里跑，合并提交因此活了下来
   （`backend/agent.py`、`backend/base_drift.py`）。**
   base 合并任务的交付物不是一批改过的文件，而是一个**合并提交** —— 有两个父提交、
@@ -297,6 +321,106 @@
   403（请求没带 `X-PDT-Request` 头）。清除是单向的：没有恢复按钮。
 
 ### 修复
+
+- **429 流停顿熔断器数的是 CLI 真正发出来的那个状态，而且默认武装全部场景
+  （`backend/coding_tool.py`）。**
+  熔断器原来数的是 **`api_error`** 事件，数到一串就跳闸。上游返回 429 时 CLI 发的不是
+  `api_error`：它发的是 `system/api_retry`，带 `error_status=429`。于是熔断器数的是
+  CLI 从不发出的那个状态，而它存在的意义 —— 那个流停顿 —— 从没发生过；一道从没跳过的
+  闸门，和一道正在好好工作的闸门，长得一模一样。
+  **带 429 的 `api_retry` 现在和错误事件一样计入**，而 `api_retry` 的其它状态既不计入、
+  也不清零 —— 一个不是限流引起的重试，既不是"对方在限流我们"的证据，也不是"对方已经
+  不限流了"的证据。
+  **熔断器默认武装所有场景**（`PDT_429_BREAKER_SCENES` 为 `None` 表示全部）；这个环境
+  变量仍然可以把它收窄到点名的场景。
+
+- **live fact pump 不再吞掉 round report（`backend/routes/verification.py`）。**
+  一轮验证在子进程里跑，子进程把结论写成 fact，父进程负责把 fact 应用到状态库。父进
+  程有两个 pump：一个 **live** pump，每隔几秒读一次 fact；还有一个是子进程退出之后的
+  最终 pump。
+  live pump 拿到 round report 之后把它丢掉了，只推进了游标。它的 tick 如果落在"子进程
+  写完 report"和"子进程退出"之间的窗口里，那份 report 就被它消费掉了 —— 最终 pump 读到
+  的是空的，于是这一轮被判成"什么都没量过"，post-repair 的那一轮把计划带崩成失败，而
+  验证 worker 那边明明记下了全部裁决。
+  **live pump 现在把 report 留下来**（没有 report 的 tick 不会抹掉已经拿着的那一份），
+  **最终 pump 回退到它**；两边都拿不到时，最后从 fact 文件里读本轮的最后一条
+  `verification_round_report` —— 这一条覆盖父进程重启、handle 丢失的情况。游标说明的是
+  哪些 fact **已被应用**，不是哪些 fact **已被写入**。
+  有意没改的：每个 fact 仍然只应用一次；真的什么都没量到的空轮仍然被拦下。
+
+- **诊断 hooks 跑在一个进程里，post 那个 hook 现在也留下心跳
+  （`backend/coding_tool_hooks/pre_tool_use.sh`、
+  `backend/coding_tool_hooks/post_tool_use.sh`）。**
+  记录每一次工具调用的两个 hooks 原来是 shell 脚本。每一次调用都要 fork 好几个解释器
+  再加若干工具程序 —— shell 自己、一个解析载荷的 Python 进程、一个格式化一行的 Python
+  进程 —— 而这份 fan-out 在 subagent 沙箱里占掉了 hook 的绝大部分墙上时间，那个沙箱里
+  hooks 是每一次工具调用都跑的。
+  **它们现在是跑在一个进程里、不再起任何子进程的 Python 脚本。** 载荷在进程内解析，时间
+  戳在进程内格式化，那一行在进程内写出；输出没变。
+  post 那个 hook 还有第二个缺陷：它会拒掉缺少必填字段的载荷，**在写下活动日志那一行之前
+  就退出了**，于是"这个 subagent 还活着"的心跳从来没有从这一侧写出来过 —— 而 hook 每次
+  调用照样为整条路径付满时间。**即使载荷被拒，心跳那一行现在也照样写下来**，于是看门狗
+  要读的存活信号总是被写出来。
+
+- **纯 Python 项目重建成功后不再被误降级为失败（`backend/binary_rebuild_agent.py`）。**
+  agent 输出的解析里有一条无条件的守卫：agent 说成功但没给 `binary_path` —— 降级为失败。
+  这条守卫本意是给"有单一编译产物"的那几类用的。**纯 Python** 项目没有单一二进制路径
+  —— 它的产物是 `__pycache__` 下的编译模块，而新鲜度检查对纯 Python 按设计就不报二进制
+  路径（通过和失败两个分支都不报）。
+  于是纯 Python 的计划只要 agent 的 JSON 里 `binary_path` 是 null，即使重建真的成功也会
+  被降级为失败；新鲜度检查的结论被丢掉；本轮第二次检查命中了缓存里的过期结论；整轮被
+  判 BLOCKED（`binary_freshness_preflight_failed`）—— 计划失败，而重建其实成功了、新鲜
+  度检查其实通过了。
+  **这条守卫现在只对有单一二进制路径的那几类生效。** kind 被传进解析器；kind 不知道的
+  时候，行为和改动前逐字一致。
+
+- **搬不动的端口搬移在起任何东西之前就失败，而这一轮自己那个改过名的子进程被认了出来
+  （`backend/service_manager.py`）。**
+  搬移的做法是改写启动命令里的端口字面量。命令里没写着端口的声明，改写不动，于是每次
+  尝试都起了一个只能再绑一次那个声明端口的副本 —— 而错误里一个字都没说原因。
+  **这个问题现在在起任何进程之前就问**：命令搬不动的时候，什么都不起，runtime 报不可
+  用，detail 里点名原因和改法。
+  另一半是归属。有的服务框架会给自己起的进程改名字，于是整个声明和程序 token 都没匹配
+  上，占着那个声明端口的进程被当成陌生人 —— 那一轮于是绕开了一个自己起的进程去搬移。
+  **账本本来就知道**：它记下了这一轮起的那个进程的 pid 和进程组，而那个组里的成员无论
+  叫什么都是我们的后代。我们自己起的、还在服务的实例不动；凡是不能被正面认出来的，都
+  不发信号、也不接管。
+
+- **崩溃按它跌穿的栈帧归属，启动期崩溃路由到框架修复通道
+  （`backend/crash_analysis.py`、`backend/crash_forensics.py`、
+  `backend/provider_order.py`）。**
+  一个 executor 进程在开跑两秒后死了，死在向 provider chain 提问时的一次瞬时超时上；
+  那个计划在等人决策的状态上坐了好几天，因为终态审计怪罪的是一个早就干完的任务。这次
+  崩溃是**框架**的过错，但流水线里没有任何东西能说出来，也没有任何东西能把它路由到那
+  条专门修框架故障的通道。
+  **判定来自 traceback 的栈帧**：在框架 checkout 之下的栈帧是框架代码，在计划自己的项
+  目目录之下的栈帧是计划代码，别的忽略掉；栈帧从最里面往外走，第一个属于某一方说了算。
+  没有活跃任务的崩溃是**启动期**崩溃。
+  **分析与路由分开**：分析崩溃是纯的 —— 它读一份报告，什么都不改；而路由才会把分析写
+  下来，并把框架代码里的启动期崩溃交给框架修复通道。对哪一方都什么都没说的 traceback
+  给出 `unknown`，那是一个答案，不是失败。
+  同一处改动的另一半是让崩溃不再发生：**provider chain 的读取会把它连不上的那条路多问
+  几次**，因为那才是瞬时的那类失败。只重试那一条路 —— 状态行、坏掉的 body、和一份没有
+  可用名称的清单，这些都是答案，而答案不会因为再问一遍就变成别的答案。
+
+- **这个计划的逃逸进程不再被算成别的计划的 executor（`backend/process_reaper.py`）。**
+  逃逸扫描原来是这样归属的：候选进程的某个祖先是拥有这个计划的那个进程，就算这个计划
+  的。一个后端同时跑很多计划，它们每一个的 executor、验证 worker 和修复 executor 都是
+  它的直接子进程，所以"祖先是主人"这句话对别的计划的进程同样成立。再加上形状上的其余
+  几条，一个兄弟计划的 executor 被报成了这个计划的逃逸进程。
+  于是只要另一个计划碰巧在跑，停掉一个计划总是答 `kill_incomplete`：执行行被恢复成
+  running，验证轮没有收敛，暂停检查点也没有写下来。
+  **主人不是计划。** 归属集合是这个计划自己的进程 —— 它的账本记着的那些、以及清理时处
+  理过的那些 —— 所以候选进程只有沿着这些进程往下捋下来才算我们的。真正的逃逸进程（这
+  个计划自己的某个进程的后代跑出了自己的进程组，或者它的孤儿）仍然会被报出来。
+
+- **对话式访谈的 `continue` 现在会推进计划阶段（`backend/routes/phases.py`）。**
+  `POST /api/interview/{id}/continue` 让访谈结束了 —— 访谈文件写着完成 —— 但从不推进
+  计划的阶段，于是紧接着的那一次调用就死在一个非法状态迁移上。直接作答那条路本来就会
+  推进计划；现在两条路都走同一个 helper，并且由当前阶段守着：一个已经往前走过的计划
+  会被原样留下，而不是被推回后面。
+  文档现在说清哪条门是默认的：澄清对话用 `/continue`；只有当任务本身已经清楚、而且用户
+  明确要求直接生成 PRD 时，才用 `/answer`。
 
 - **飞书卡片的标题颜色现在与调度页把该计划画进哪一组一致
   （`backend/notifications/cards.py`）。**
@@ -3858,11 +3982,11 @@
     sha256（`c8acd284f0ee46ca0c9cb868a982f23e37bcd428b422f77bf555eb8e98235624`；
     本次合并落地时本分支批准态的值是
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`），位置在
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3691`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3709`
     —— `FROZEN_WRITE_PATH_SURFACE_SHA256` 表里
     `backend/state_machine/repositories/verification_repository.py` 那一项 ——
     以及
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3800`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3818`
     —— `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` 表里同一文件那一项 ——
     于是 `test_write_path_surface_is_frozen` 与
     `test_verification_repository_surface_is_frozen` 今天是绿的 ——

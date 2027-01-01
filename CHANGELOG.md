@@ -12,6 +12,42 @@ and this project adheres to
 
 ### Added
 
+- **The card shows the other half's state in both card windows
+  (`backend/notifications/cards.py`, `backend/notifications/feishu_notifier.py`).**
+  The verification window carried the execution side — the task bar, the
+  recently finished tasks, the failed tasks — and the execution window
+  carried nothing at all about the last verification round, so each window
+  was half a story.
+  **The execution window now carries the last round's verdict**, under a
+  folded 「🔍 上一次验证」 panel: the verification-point progress, the
+  recently judged, failed and skipped points, and the reuse judgement.
+  Live-only blocks stay in the verification window, and the historical
+  block never says a round is running — it is history.
+
+- **The generators sweep the whole class of a problem before drafting
+  (`backend/prompts.py`, `backend/prd_generator.py`,
+  `backend/arch_generator.py`, `backend/test_design_generator.py`,
+  `backend/tasks_generator.py`, `backend/repair_generator.py`,
+  `backend/prd_refiner.py`).**
+  One problem is one class of problems: a fix that only covers the instance
+  that was reported leaves the rest of the class in the product.
+  **The prompts now require the class-wide sweep before the draft** — the
+  plan has to say what the whole class is and what the sweep covers, not
+  just what one instance looks like.
+  Every generator that drafts something carries the same rule — the PRD, the
+  architecture, the test design, the tasks, the repair tasks and the
+  refiner — because a rule that one generator has and its neighbours do not
+  is a rule that comes back with the next change.
+  **The sweep respects the scope it runs in.** A task's declaration has to
+  carry every occurrence of the class that falls inside the task's own scope,
+  and the occurrence listings have to name each one; an occurrence that falls
+  outside the scope goes into the description with the reason it is out of
+  scope, and is not silently dropped. A sweep that ignored the scope would
+  propose rewriting files the task must not touch; a sweep that dropped the
+  out-of-scope occurrences would reintroduce exactly "one place was fixed,
+  the rest of the class was left alone". The refiner keeps the occurrence
+  list it already holds when a decision point is rewritten, and updates it.
+
 - **Base-merge repair tasks run in the project tree, so the merge commit
   survives (`backend/agent.py`, `backend/base_drift.py`).**
   A base-merge repair task's deliverable is not a set of edited files: it is a
@@ -408,6 +444,156 @@ and this project adheres to
   `X-PDT-Request` header. The clear is one way: there is no restore button.
 
 ### Fixed
+
+- **The 429 stream breaker counts the retry event the CLI actually emits,
+  and it is armed in every scene by default (`backend/coding_tool.py`).**
+  The breaker counted **`api_error`** events and tripped on a streak of
+  them. The CLI does not emit `api_error` for an upstream 429: it emits
+  `system/api_retry` with `error_status=429`. The breaker was therefore
+  counting a status the CLI never sends, and the stream pause it exists to
+  insert never happened — a breaker that has never fired looks exactly like
+  a breaker that is working.
+  **A retry carrying a 429 now counts like an error does**, and the other
+  statuses of a retry neither count nor clear the streak: a retry for
+  something other than a rate limit is not evidence that the provider is
+  rate-limiting us, and it is not evidence that it has stopped either.
+  **The breaker is armed in every scene by default** (`PDT_429_BREAKER_SCENES`
+  set to `None` means all of them); the environment variable still narrows
+  it to named scenes.
+
+- **The live fact pump no longer swallows the round report
+  (`backend/routes/verification.py`).**
+  A round runs in a child process, the child writes its conclusion as a
+  fact, and the parent applies facts to the state database. The parent has
+  two pumps: a **live** pump, which reads the facts every few seconds, and
+  a final pump after the child exits.
+  The live pump took the round report and threw it away, advancing only the
+  cursor. If its tick landed in the window between the child writing the
+  report and the child exiting, the report was consumed there and the final
+  pump read nothing — so the round was reported as having measured nothing,
+  and the post-repair round crashed the plan into `failed` while the
+  verification worker had logged every verdict.
+  **The live pump keeps the report** (a tick with no report does not erase
+  one that is already held), **the final pump falls back to it**, and when
+  neither has it, the last `verification_round_report` fact for this round
+  is read from the fact file — which covers a parent that restarted and
+  lost its handle. A cursor says which facts were **applied**; it does not
+  say which facts were **written**.
+  Unchanged on purpose: each fact is still applied exactly once, and a round
+  that genuinely measured nothing is still refused.
+
+- **The diagnostic hooks run in one process, and the post-tool hook now
+  leaves a heartbeat behind (`backend/coding_tool_hooks/pre_tool_use.sh`,
+  `backend/coding_tool_hooks/post_tool_use.sh`).**
+  The two hooks that log every tool invocation were shell scripts. Each
+  invocation forked several interpreters plus utility binaries — the shell
+  itself, a Python process to parse the payload, another to format a row —
+  and that fan-out dominated the hook's wall-clock cost in the subagent
+  sandbox, where the hooks run on every tool call.
+  **They are now Python scripts that run as one process and start no child
+  processes.** The payload is parsed in-process, the timestamp is formatted
+  in-process, the row is written in-process; the output is the same.
+  The post-tool hook had a second defect: it rejected a payload whose
+  required fields were missing and **exited before writing its activity-log
+  line**, so the heartbeat that says "this subagent is still alive" was
+  never written from that side at all — while the hook still paid for its
+  whole path on every call. **The heartbeat is now appended even when the
+  rest of the hook rejects the payload**, so the liveness signal the
+  watchdog reads is always written.
+
+- **A pure-Python project is no longer downgraded to failure when its
+  rebuild succeeded (`backend/binary_rebuild_agent.py`).**
+  The agent's output parser had an unconditional guard: the agent said
+  success but gave no `binary_path`, so the rebuild was downgraded to a
+  failure. That guard belongs to the kinds whose deliverable is a single
+  binary. A **pure-Python** project has no such path — its artefacts are
+  the compiled modules under `__pycache__`, and the freshness check reports
+  no binary path for it by design, in both the passing and the failing
+  branch.
+  So for a pure-Python plan a successful rebuild was downgraded to a
+  failure, the freshness check's verdict was discarded, the round's second
+  freshness check hit the cached stale verdict, and the whole round was
+  blocked with `binary_freshness_preflight_failed` — the plan failed
+  although the rebuild had worked and the freshness check had passed.
+  **The guard now applies only to the kinds that have a single binary
+  path.** The kind is handed to the parser, and when it is not known the
+  behaviour is exactly what it was before.
+
+- **A relocation that cannot move the port fails before anything is
+  started, and the round's own renamed child is recognised as ours
+  (`backend/service_manager.py`).**
+  Relocation works by rewriting the port literal inside the start command.
+  A declaration whose command does not spell its port is unchanged by the
+  rewrite, so every attempt started a copy that could only bind the
+  declared port again — and the error said nothing about the cause.
+  **The question is now asked before anything is spawned**: when the
+  command does not move, nothing is started, the runtime says unusable, and
+  the detail names the cause and the fix.
+  The other half is about ownership. A server framework may rename the
+  process it runs, so neither the whole declaration nor the program tokens
+  matched it, and the holder of the declared port was counted as a stranger
+  — the round then relocated around a process it had started itself. **The
+  ledger already knows**: it recorded the pid and the process group of the
+  process this round started, and a member of that group is a descendant of
+  ours whatever it calls itself. An instance of ours that is serving is
+  left alone, and nothing that cannot be positively identified is signalled
+  or adopted.
+
+- **A crash is attributed by the frames it fell through, and a startup
+  crash in framework code is routed to the framework-fix lane
+  (`backend/crash_analysis.py`, `backend/crash_forensics.py`,
+  `backend/provider_order.py`).**
+  An executor process died two seconds into its run, on a transient
+  timeout while asking for the provider chain, and the plan sat in a
+  human-decision state for days, because the terminal-state audit blamed a
+  task that had finished long before. The crash was a **framework** fault,
+  but nothing in the pipeline could say so and nothing could route it.
+  **The verdict comes from the traceback's frames**: a frame under the
+  framework checkout is framework code, a frame under the plan's own project
+  directory is plan code, anything else is ignored; the frames are walked
+  innermost first and the first one that belongs to somebody decides. A
+  crash with no active task is a **startup** crash.
+  **Analysis and routing are kept apart**: analysing a crash is pure — it
+  reads a report and changes nothing — while routing writes the analysis
+  down and hands a startup crash in framework code to the framework-fix
+  lane. A traceback that says nothing about either side yields `unknown`,
+  which is an answer, not a failure.
+  The other half stops the crash happening: **the provider-chain read asks
+  its unreachable path more than once**, because that is the failure that
+  is transient. Only that path is retried — a status line, a bad body and a
+  list with no usable name are answers, and an answer does not become a
+  different answer by being asked again.
+
+- **An escapee of this plan is no longer another plan's executor
+  (`backend/process_reaper.py`).**
+  The escape scan attributed a candidate process to a plan when one of the
+  candidate's ancestors was the process that owns the plan — the backend.
+  One backend runs many plans at once, and every one of their executors,
+  verification workers and repair executors is a direct child of it, so
+  "an ancestor is the owner" was true of every other plan's processes too.
+  Combined with the rest of the shape, a sibling plan's executor was
+  reported as this plan's escapee.
+  The stop of one plan then always answered `kill_incomplete` whenever
+  another plan happened to be running: the execution row was restored to
+  running, the verification round was not converged and the pause
+  checkpoint was not written.
+  **The owner is not the plan.** The attribution set is the plan's own
+  processes — the ones its ledger holds and the ones the sweep dealt with —
+  so a candidate is ours only when its ancestry passes through one of them.
+  A real escapee (a descendant of one of this plan's own processes that
+  left its group, or an orphan of it) is still reported.
+
+- **The conversational interview's `continue` now advances the plan's
+  phase (`backend/routes/phases.py`).**
+  `POST /api/interview/{id}/continue` let the interview finish — the
+  interview file said complete — but never moved the plan's phase, so the
+  very next call died on an illegal transition. The direct-answer path
+  already moved the plan; both now go through one helper, guarded by the
+  current phase so a plan that has already moved on is left alone instead
+  of being pushed backwards.
+  The docs now say which door is the default: `/continue` for the
+  conversational clarification, and `/answer` only when the task is already
+  clear and a PRD was explicitly asked for.
 
 - **The Feishu card's header colour now agrees with the group the scheduler
   page draws the plan in (`backend/notifications/cards.py`).**
@@ -5518,10 +5704,10 @@ half the readers never see.*
     (`c8acd284f0ee46ca0c9cb868a982f23e37bcd428b422f77bf555eb8e98235624`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3691`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3709`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3800`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3818`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the
