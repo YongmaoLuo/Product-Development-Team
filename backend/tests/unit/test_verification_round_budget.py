@@ -20,6 +20,7 @@ DEFERRED / UNKNOWN 等等一切都算**未解决**。这条口径与
 
 from __future__ import annotations
 
+import inspect
 import json
 import math
 from pathlib import Path
@@ -27,6 +28,11 @@ from pathlib import Path
 import pytest
 
 import verification_round_budget as vrb
+# ``server`` first: ``verification_loop`` imports it, and ``server`` imports
+# back — importing the inner one first trips that cycle.
+import server  # noqa: E402
+import verification_loop as vl  # noqa: E402
+import round_process_ledger  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -218,3 +224,125 @@ def test_derived_max_rounds_uses_the_unresolved_count(tmp_path: Path) -> None:
 def test_derived_max_rounds_is_none_without_data(tmp_path: Path) -> None:
     assert vrb.derived_max_rounds(tmp_path) is None
     assert vrb.derived_max_rounds(tmp_path, unresolved_only=True) is None
+
+
+# ---------------------------------------------------------------------------
+# 自动验证入口：预算的解析（2027-01-01）
+#
+# 生产上最主要的自动验证入口是 ``routes/execution.py`` 里的
+# ``_server._run_auto_verification_loop(plan_id, plan_dir, project_dir,
+# tool=req.tool)`` —— 它**不带**预算。旧契约下这个入口落进
+# ``max_rounds = server.DEFAULT_MAX_VERIFICATION_ROUNDS``（固定 4），而 4 只
+# 覆盖 44% 的历史 plan。所以这条入口必须自己推导预算。
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _clean_ledger():
+    """The round ledger is process-wide state — one test must not lend its
+    round to the next one."""
+    round_process_ledger.reset_for_tests()
+    yield
+    round_process_ledger.reset_for_tests()
+
+
+def test_the_resolver_derives_the_budget_from_the_vp_count(tmp_path: Path) -> None:
+    """33 个验证点 → 25 轮。"""
+    _write_plan(tmp_path, [f"VP-{i:03d}" for i in range(33)])
+    assert vl._resolve_verification_max_rounds("plan-33", tmp_path, None) == 25
+
+
+def test_the_resolver_falls_back_to_the_default_without_a_plan(
+    tmp_path: Path,
+) -> None:
+    """读不到验证点 → 回落 ``DEFAULT_MAX_VERIFICATION_ROUNDS``（4）。"""
+    assert vl._resolve_verification_max_rounds(
+        "plan-empty", tmp_path, None,
+    ) == server.DEFAULT_MAX_VERIFICATION_ROUNDS
+    assert server.DEFAULT_MAX_VERIFICATION_ROUNDS == 4
+
+
+def test_the_resolver_keeps_an_explicit_budget(tmp_path: Path) -> None:
+    """调用者明说的预算照用 —— 推导只发生在「没人说预算」的时候。"""
+    _write_plan(tmp_path, [f"VP-{i:03d}" for i in range(33)])
+    assert vl._resolve_verification_max_rounds("plan-33", tmp_path, 7) == 7
+
+
+@pytest.mark.parametrize("func_name", [
+    "_run_auto_verification_loop",
+    "_run_auto_verification_loop_inner",
+])
+def test_the_auto_loop_names_no_budget_by_default(func_name: str) -> None:
+    """两个入口的 ``max_rounds`` 默认值必须是 ``None``。
+
+    旧契约的默认值是 ``server.DEFAULT_MAX_VERIFICATION_ROUNDS``（4），
+    于是自动入口永远拿固定 4 跑。默认值改了，这条锁就红了。
+    """
+    default = inspect.signature(
+        getattr(server, func_name)
+    ).parameters["max_rounds"].default
+    assert default is None, (
+        f"{func_name} 的 max_rounds 默认值必须是 None（没人说预算），"
+        f"现在是 {default!r} —— 自动入口会永远拿固定预算跑"
+    )
+
+
+def test_the_auto_entry_hands_the_derived_budget_to_the_loop(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """生产入口走一遍：推导出来的预算必须真的到达循环本体。
+
+    ``routes/execution.py`` 的自动入口调的是
+    ``_server._run_auto_verification_loop(plan_id, plan_dir, project_dir,
+    tool=...)`` —— 不带预算。这里从那个入口进去，断言循环本体收到的是
+    推导出来的 25，而不是固定的 4。
+    """
+    plan_id = "20270101-vp-33"
+    plan_dir = tmp_path / "plans" / plan_id
+    plan_dir.mkdir(parents=True, exist_ok=True)
+    _write_plan(plan_dir, [f"VP-{i:03d}" for i in range(33)])
+
+    seen: dict = {}
+
+    def fake_inner(plan_id_, plan_dir_, project_dir_, **kwargs):
+        seen["max_rounds"] = kwargs.get("max_rounds")
+        return None
+
+    monkeypatch.setattr(server, "_run_auto_verification_loop_inner", fake_inner)
+    monkeypatch.setattr(
+        server, "_reap_managed_services", lambda *a, **k: None,
+    )
+
+    outcome = vl._run_auto_verification_loop(plan_id, plan_dir, tmp_path)
+
+    assert outcome.refused is False, (
+        f"这一轮被拒绝了：{outcome!r} —— 那就没有预算可言"
+    )
+    assert seen["max_rounds"] == 25, (
+        f"自动入口没有把推导出来的预算交给循环：{seen['max_rounds']!r}"
+    )
+
+
+def test_the_auto_entry_falls_back_without_a_plan(tmp_path: Path, monkeypatch) -> None:
+    """没有验证点清单 → 自动入口回落固定 4，而不是没有预算。"""
+    plan_id = "20270101-vp-none"
+    plan_dir = tmp_path / "plans" / plan_id
+    plan_dir.mkdir(parents=True, exist_ok=True)
+
+    seen: dict = {}
+
+    def fake_inner(plan_id_, plan_dir_, project_dir_, **kwargs):
+        seen["max_rounds"] = kwargs.get("max_rounds")
+        return None
+
+    monkeypatch.setattr(server, "_run_auto_verification_loop_inner", fake_inner)
+    monkeypatch.setattr(
+        server, "_reap_managed_services", lambda *a, **k: None,
+    )
+
+    vl._run_auto_verification_loop(plan_id, plan_dir, tmp_path)
+
+    assert seen["max_rounds"] == server.DEFAULT_MAX_VERIFICATION_ROUNDS, (
+        f"没有 VP 清单时自动入口拿到的是 {seen['max_rounds']!r}"
+    )
+
