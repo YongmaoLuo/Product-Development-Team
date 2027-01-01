@@ -210,8 +210,13 @@ body {
 .phase-interviewed { background: var(--info-bg); color: var(--info); }
 .phase-prd { background: var(--warning-bg); color: var(--warning); }
 .phase-reviewed { background: var(--success-bg); color: var(--success); }
-.phase-ready { background: var(--primary-bg); color: var(--primary); }
-.phase-queued { background: var(--primary-bg); color: var(--primary); }
+/* 2027-01-01: the waiting bucket wears the WAITING colour, not the
+   working one.  It used to be the same indigo as the running pill, so
+   a plan waiting for its turn and a plan that was running looked the
+   same — the one thing an operator reads the page for.  `--warning` is
+   the colour the scheduler page already draws its queued group in. */
+.phase-ready { background: var(--warning-bg); color: var(--warning); }
+.phase-queued { background: var(--warning-bg); color: var(--warning); }
 .phase-running { background: var(--primary-bg); color: var(--primary); }
 .phase-failed { background: var(--danger-bg); color: var(--danger); }
 .phase-completed { background: var(--success-bg); color: var(--success); }
@@ -404,11 +409,15 @@ main#app > .loading {
 .plan-status.interviewed { background: var(--info-bg); color: var(--info); }
 .plan-status.prd { background: var(--warning-bg); color: var(--warning); }
 .plan-status.reviewed { background: var(--success-bg); color: var(--success); }
-.plan-status.ready { background: var(--primary-bg); color: var(--primary); }
-/* The waiting bucket was renamed to `queued`; the badge keeps the same
-   colours it had under the old name, so a renamed bucket does not lose
-   its colour. */
-.plan-status.queued { background: var(--primary-bg); color: var(--primary); }
+/* 2027-01-01: same rule as the sidebar pill — the waiting bucket wears
+   the waiting colour, so a queued plan is not mistaken for a running
+   one.  `ready` is `queued`'s historical alias: the two words name the
+   same situation and must wear the same colours. */
+.plan-status.ready { background: var(--warning-bg); color: var(--warning); }
+/* The waiting bucket was renamed to `queued`; the badge and the
+   sidebar pill wear the same colours under either name, so a renamed
+   bucket does not lose its colour. */
+.plan-status.queued { background: var(--warning-bg); color: var(--warning); }
 
 .plan-requirement {
     font-size: 14px;
@@ -2121,6 +2130,11 @@ main#app > .loading {
 [data-status-color="green"] .scheduler-detail-status-dot { background: var(--success); }
 [data-status-color="red"] .scheduler-detail-status-dot { background: var(--danger); }
 [data-status-color="orange"] .scheduler-detail-status-dot { background: var(--warning); }
+/* The waiting bucket's own colour (2027-01-01).  The backend sends it
+   for a plan that is waiting for its turn, and without a rule for it
+   the dot falls back to the quiet grey — the panel would say "nothing
+   to see here" about a plan that is waiting. */
+[data-status-color="yellow"] .scheduler-detail-status-dot { background: var(--warning); }
 [data-status-color="blue"] .scheduler-detail-status-dot { background: var(--info); }
 [data-status-color="grey"] .scheduler-detail-status-dot { background: var(--text-dim); }
 
