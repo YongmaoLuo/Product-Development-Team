@@ -1330,6 +1330,27 @@ and this project adheres to
   nothing to answer.
 
 ### 判定语义变更
+- **The verification-plan prompts now carry five criteria-writing rules
+  (`backend/prompts.py`, `backend/verification_plan_delta.py`).**
+  A verification point's criteria are the lines in `expected_result` that the
+  executor and the judge check one by one. Three writing habits kept
+  producing false defects: a criterion repeating a metric in its pre-ruling
+  wording while a sibling VP already carries the post-ruling one
+  (top/left/right gating, bottom arc report-only) — two criteria in one plan
+  contradicting each other; a criterion anchored on a line number
+  (`STATE.md:80`) that drifts to 75-76 as soon as the file changes; and
+  "consistent with the implementation" with neither an authoritative source
+  nor an expected value. Five of the six human-in-the-loop decisions on one
+  plan between 2026-12-31 and 2027-01-01 came from stale or
+  self-contradictory criteria.
+  **The prompts now spell out five rules**: write only the currently
+  effective ruling (new ruling first, cite it; one wording for every VP),
+  criteria must not contradict each other, gating and informational items are
+  written separately, no drifting anchors (line numbers, docstring wording),
+  and "consistent with X" must name the authoritative source X and the
+  expected value. Both the plan generator (`VERIFICATION_PLAN_SYSTEM_PROMPT`)
+  and the delta prompt that adds new criteria (`DELTA_SYSTEM_PROMPT`) carry
+  them.
 - **A plan's verification round budget is derived from how many verification
   points it has (`backend/verification_round_budget.py`,
   `backend/verification_loop.py`, `backend/routes/verification.py`,
