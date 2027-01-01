@@ -289,6 +289,18 @@ from verification_ac_coverage import (  # noqa: E402
     find_uncovered_criteria,
     render_gap_feedback as render_acceptance_gap_feedback,
 )
+# 2027-01-01：机械可判的判据（冲突标记 / 两侧保留 / sha256 pin / 行号锚点 /
+# 台账并集）由框架自己跑。判据的**词表**住在运行器里，生成侧的提示词与
+# 审计层都从它读 —— 两处各抄一份必然漂移，而漂移的方向是「审计认不出
+# 它本来要拦的东西」。
+from verification_repo_check_runner import (  # noqa: E402
+    CHECK_KINDS,
+)
+from verification_mechanical_criteria import (  # noqa: E402
+    annotate_plan as annotate_mechanical_criteria_plan,
+    detect_mechanical_criteria_violations,
+    render_mechanical_criteria_feedback,
+)
 # 2026-11-05（VP 范围派生）：``covers_paths`` 的派生口径只写一遍 ——
 # 文件所在的目录、去重保序、不跨目录合并，哨兵不是路径。范围的口径由
 # :mod:`verification_round_scope` 说了算（它同时是复用判据那一侧的口径），
@@ -309,6 +321,7 @@ from verification_round_scope import (  # noqa: E402
     current_head_sha,
     allocate_round_instance,
     effective_covers_paths,
+    expand_covers_to_files,
     load_round_instances,
     load_round_scope,
     load_round_scopes,
@@ -321,6 +334,12 @@ from verification_round_scope import (  # noqa: E402
 # 这里 import 它，两侧因此不会各说各的。
 from verification_round_scope import (  # noqa: E402
     ROUND_PREFLIGHT_MARKER_KEY as _ROUND_PREFLIGHT_MARKER_KEY,
+)
+# 2027-01-01（跨轮复用 · 内容指纹）：范围内容的指纹的**键名**住在指纹模块
+# 里（它是那一份字段名的唯一出处）—— 这里 import 它，重跑那条落库路径
+# 因此与另两个写者写的是同一个键。
+from verification_scope_fingerprint import (  # noqa: E402
+    SCOPE_DIGESTS_FIELD,
 )
 # 2026-12-28（范围自愈）：失败判断时把失败证据点名、却不在 ``covers_paths``
 # 里的仓库文件补进该验证点的范围（只加不减）。见
@@ -1058,6 +1077,29 @@ class ApiTestSchemaViolation(RuntimeError):
     Carries a structured ``violations`` list so callers and tests can
     inspect the offending VPs and their schema issues without re-walking
     the plan.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        violations: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        super().__init__(message)
+        self.violations: List[Dict[str, Any]] = list(violations or [])
+
+
+class RepoCheckSchemaViolation(RuntimeError):
+    """A plan whose ``repo_check`` VPs cannot be graded by the runner.
+
+    2027-01-01。同一性质、同一理由（见 :class:`ApiTestSchemaViolation`）：
+    一条 ``repo_check`` 验证点的 ``checks`` 运行器认不出来时，它**注定
+    FAILED** —— 无论树长什么样。那种 FAILED 是计划缺陷伪装成的交付缺陷，
+    所以宁可拒绝落盘，也不让它进执行阶段。
+
+    与 :class:`ApiTestSchemaViolation` 的分工：那一条管「``api_test`` 的
+    断言不合规」，这一条管「``repo_check`` 的检查不合规」—— 两者的运行器
+    不同，词表不同，但「运行器判不了就不许跑」是同一条规则。
     """
 
     def __init__(
@@ -1886,7 +1928,19 @@ def _attach_covers_paths(
             # 归一化之后去重保序即可 —— 范围就是一份文件清单（目录条目
             # 已在 ``_authored_covers_paths`` 的严格检查里拒掉；这里不再有
             # 「目录吸收文件条目」的规则）。
-            vp["covers_paths"] = list(effective_covers_paths(authored))
+            covers = list(effective_covers_paths(authored))
+            if not strict:
+                # 2027-01-01：**存量**计划里写的是目录（一次现场：53 条验证
+                # 点里 44 条），读侧照旧按"不是文件"拒复用 —— 跨轮复用于是
+                # 几乎不成立。这里把它们展开成文件（唯一控制点：
+                # ``verification_round_scope.expand_covers_to_files``）。
+                #
+                # 生成路径（``strict=True``）**仍然拒收**目录：新计划不许再
+                # 写目录，展开只用来救存量。
+                covers = list(expand_covers_to_files(
+                    covers, project_root=project_root,
+                ))
+            vp["covers_paths"] = covers
             continue
         # 2. 没声明 → 从任务声明派生（兜底）。
         raw_ids = vp.get("source_task_ids")
@@ -8954,6 +9008,43 @@ class Orchestrator:
             })
         return report
 
+    def _repo_check_schema_report(self, plan_data: dict) -> List[Dict[str, Any]]:
+        """``repo_check`` VPs whose ``checks`` the runner cannot grade.
+
+        Shaped like :meth:`_api_schema_report` so both ride the same
+        regeneration loop.  The runner owns the vocabulary, so this asks
+        the runner (2027-01-01) rather than keeping a second copy of the
+        rules — a copy that drifts is a copy that stops recognising the
+        thing it was written for.
+        """
+        if not isinstance(plan_data, dict):
+            return []
+        try:
+            from verification_repo_check_runner import validate_vp
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(
+                "[repo_check_runner] schema validator unavailable: %s", exc,
+            )
+            return []
+        report: List[Dict[str, Any]] = []
+        vps = plan_data.get("verification_points")
+        if not isinstance(vps, list):
+            return report
+        for vp in vps:
+            if not isinstance(vp, dict):
+                continue
+            if str(vp.get("verification_method") or "") != "repo_check":
+                continue
+            issues = validate_vp(vp)
+            if not issues:
+                continue
+            report.append({
+                "id": str(vp.get("id", "unknown")),
+                "title": str(vp.get("title", "")),
+                "issues": [i.detail for i in issues],
+            })
+        return report
+
     def _ci_entry_report(self, plan_data: dict) -> List[Dict[str, Any]]:
         """``full_ci`` VPs whose ``ci_entry`` cannot be run as written.
 
@@ -9090,6 +9181,8 @@ class Orchestrator:
         gate_gaps: Optional[List[Dict[str, Any]]] = None,
         ci_entry_violations: Optional[List[Dict[str, Any]]] = None,
         service_port_violations: Optional[List[Dict[str, Any]]] = None,
+        repo_check_schema_violations: Optional[List[Dict[str, Any]]] = None,
+        mechanical_criteria_violations: Optional[List[Dict[str, Any]]] = None,
     ) -> str:
         """The "how to fix it" half of the regeneration prompt.
 
@@ -9179,6 +9272,34 @@ class Orchestrator:
                 "  如果项目里的门禁脚本不叫 `scripts/ci_gate.sh`，就写它自己的"
                 "路径（同样必须是仓库内的相对路径），但**只能调用一次**。"
                 + self._detected_ci_entry_hints()
+            )
+        if repo_check_schema_violations:
+            parts.append(
+                "对「repo_check 检查不合规」的那些：`repo_check` 由框架执行、"
+                "没有 LLM 参与判定，所以每条 VP 必须给出非空的 `checks` 列表，"
+                "每条检查写明 `kind`（"
+                + " / ".join(CHECK_KINDS)
+                + "）与它自己的字段：\n"
+                "  · `no_conflict_markers`：`paths`（可省略 = 整棵树）；\n"
+                "  · `merge_keeps_both_sides`：`base` / `ours` / `theirs` 三个 "
+                "commit + `paths`；\n"
+                "  · `sha256_pin_equals`：`path` + `sha256`（64 位十六进制）；\n"
+                "  · `line_anchor_exists`：`path` + `line`（1 起的行号）+ "
+                "`contains`（非空）；\n"
+                "  · `ledger_union`：`path` + `entries`（或 `sides`）。\n"
+                "  **没有 `checks` 的 repo_check 什么都验不了**，会被判为计划不合规。"
+            )
+        if mechanical_criteria_violations:
+            parts.append(
+                "对「机械可判的判据没有写成机械断言」的那些：这些判据的答案由 "
+                "git 与文件系统直接给出，不需要模型去读几百轮。两种写法：\n"
+                "  · 判据**全部**机械可判 → 整条用 "
+                "`verification_method: \"repo_check\"` + `checks`；\n"
+                "  · 判据**混合** → 机械部分写进 `mechanical_checks`（与 "
+                "`repo_check` 的 `checks` 同一套写法），剩余模糊部分才留 "
+                "`code_review`。\n"
+                "  框架会先跑机械部分：它不过就直接判 FAILED；它过了，"
+                "子 agent 只需要判剩余的模糊项（结果会作为已判定的事实交给它）。"
             )
         return "".join("\n\n" + p for p in parts)
 
@@ -9899,6 +10020,27 @@ class Orchestrator:
                             f"{_ids}. First issues: {_first_issues}",
                             violations=_disk_api_violations,
                         )
+                    # 2027-01-01：``repo_check`` 的检查在同一处把关 ——
+                    # 同一性质（运行器永远判不了那条检查）、同一强度。
+                    _disk_repo_check_violations = self._repo_check_schema_report(
+                        disk_plan,
+                    )
+                    if _disk_repo_check_violations:
+                        _ids = ", ".join(
+                            v["id"] for v in _disk_repo_check_violations
+                        )
+                        _first_issues = "; ".join(
+                            f"{v['id']}: {d}"
+                            for v in _disk_repo_check_violations
+                            for d in v["issues"]
+                        )
+                        raise RepoCheckSchemaViolation(
+                            f"on-disk plan has repo_check VPs that fail schema "
+                            f"validation (runner vocabulary drift, hand edit, "
+                            f"or stale persisted plan): offending VPs: "
+                            f"{_ids}. First issues: {_first_issues}",
+                            violations=_disk_repo_check_violations,
+                        )
                     # 2026-11-06：复用路径上的 ``ci_entry`` 形态检查 ——
                     # **只标注、不阻断**。
                     #
@@ -10046,6 +10188,19 @@ class Orchestrator:
                 # 2026-09-18（VP 判定重构）：api_test 由框架执行，断言不合规
                 # 的计划跑起来只会烧掉一轮。跟上面两类走同一条重生成回路。
                 _api_schema_violations = self._api_schema_report(plan_data)
+                # 2027-01-01：``repo_check`` 的检查不合规 —— 运行器认不出来的
+                # 检查注定 FAILED，与 api_test 同一性质、同一回路。
+                _repo_check_schema_violations = self._repo_check_schema_report(
+                    plan_data,
+                )
+                # 2027-01-01：**机械可判的判据被留成了散文**。现场
+                # （2027-01-01 的 read-efficiency 计划）：37 条 code_review 并发，
+                # 12 条撞墙钟上限被杀，而它们的判据几乎全是机械可判的 ——
+                # 冲突标记 / 两侧保留 / sha256 pin / 行号锚点。那种判据若
+                # 仍以散文形态交给子 agent，缺陷原封不动地回到现场。
+                _mechanical_criteria_violations = (
+                    detect_mechanical_criteria_violations(plan_data)
+                )
                 # 2026-11-06：整仓门禁的入口形态（第 5 类违规）。
                 # 入口是整仓门禁**唯一的判定依据** —— 它不合法，VP 就跑不成；
                 # 而它在执行期第一次被看见的代价是整整一轮。计划期打回，
@@ -10076,6 +10231,8 @@ class Orchestrator:
                     len(_service_violations) + len(_api_schema_violations)
                     + len(_ci_entry_violations) + len(_gate_gaps)
                     + len(_ac_gaps) + len(_service_port_violations)
+                    + len(_repo_check_schema_violations)
+                    + len(_mechanical_criteria_violations)
                 )
                 if _violation_count:
                     _sections: List[str] = []
@@ -10112,6 +10269,23 @@ class Orchestrator:
                                 for f in _ci_entry_violations
                             )
                         )
+                    if _repo_check_schema_violations:
+                        _sections.append(
+                            "### repo_check 检查不合规\n"
+                            + "\n".join(
+                                f"  - {f['id']}「{f['title']}」"
+                                + "".join(
+                                    f"\n      · {d}" for d in f["issues"]
+                                )
+                                for f in _repo_check_schema_violations
+                            )
+                        )
+                    if _mechanical_criteria_violations:
+                        _sections.append(
+                            render_mechanical_criteria_feedback(
+                                _mechanical_criteria_violations,
+                            )
+                        )
                     if _service_port_violations:
                         _sections.append(
                             "### 服务 start_cmd 未写出端口\n"
@@ -10141,7 +10315,10 @@ class Orchestrator:
                         f"issue(s), {len(_service_port_violations)} service "
                         f"start_cmd port-literal issue(s), {len(_gate_gaps)} "
                         f"missing Phase-2 gate(s), {len(_ac_gaps)} uncovered "
-                        f"PRD acceptance criterion/criteria):\n{_report}"
+                        f"PRD acceptance criterion/criteria, "
+                        f"{len(_repo_check_schema_violations)} repo_check "
+                        f"schema issue(s), {len(_mechanical_criteria_violations)} "
+                        f"mechanical criterion/criteria left as prose):\n{_report}"
                     )
                     if (
                         _best_violations is None
@@ -10165,6 +10342,8 @@ class Orchestrator:
                                 _service_violations, _api_schema_violations,
                                 _gate_gaps, _ci_entry_violations,
                                 _service_port_violations,
+                                _repo_check_schema_violations,
+                                _mechanical_criteria_violations,
                             )
                         )
                         continue
@@ -10193,6 +10372,26 @@ class Orchestrator:
                             f"grade. Offending VPs: {_ids}. First issues: "
                             f"{_first_issues}",
                             violations=_api_schema_violations,
+                        )
+                    # 2027-01-01：``repo_check`` 的检查不合规 —— 同一性质。
+                    # 运行器认不出那条检查时，这条 VP 注定 FAILED：那是计划
+                    # 缺陷伪装成的交付缺陷，所以同样**不许**带着它进执行阶段。
+                    if _repo_check_schema_violations:
+                        _ids = ", ".join(
+                            v["id"] for v in _repo_check_schema_violations
+                        )
+                        _first_issues = "; ".join(
+                            f"{v['id']}: {d}"
+                            for v in _repo_check_schema_violations
+                            for d in v["issues"]
+                        )
+                        raise RepoCheckSchemaViolation(
+                            f"repo_check VPs failed schema validation after "
+                            f"{retry_llm} retries — refusing to persist or "
+                            f"execute a plan the deterministic runner cannot "
+                            f"grade. Offending VPs: {_ids}. First issues: "
+                            f"{_first_issues}",
+                            violations=_repo_check_schema_violations,
                         )
                     # 重试额度用尽：保存「最不坏」的那一版，并把违规标注
                     # 留在计划里（``annotate_plan`` 已就地写入
@@ -10241,6 +10440,31 @@ class Orchestrator:
                 # **顺序**：先裁 ``ui_validation``、再归一化 —— 被裁掉的那条
                 # 验证点不该再进归一化。
                 plan_data = _apply_method_policy(plan_data, surface)
+
+                # 2027-01-01：重试额度用尽后仍有**机械可判的判据留在散文里**
+                # → 标注在计划上（``mechanical_criteria_gap``）并大声记录。
+                #
+                # **标注，不阻断** —— 与仓库既有的规矩同一条：一条留成散文的
+                # 判据**仍然跑得起来**（``code_review`` 答得了，只是贵），所以
+                # 阻断计划等于把「一轮很慢」换成「一轮失败」。真正被**拒收**
+                # 的是另一种：``api_test`` 断言不合规 —— 那条判据注定 FAILED，
+                # 留着它等于把计划缺陷伪装成交付缺陷。
+                #
+                # 标注买到的东西是：一份「全绿但很慢」的报告说得清**为什么**
+                # 慢 —— 那条本该机械的判据没有机械。
+                _mechanical_gap = annotate_mechanical_criteria_plan(
+                    plan_data,
+                    detect_mechanical_criteria_violations(plan_data),
+                )
+                if _mechanical_gap:
+                    logger.warning(
+                        "[Verification] %d verification point(s) carry a "
+                        "mechanically decidable criterion that was left as "
+                        "prose — the round will spend a sub-agent on each: "
+                        "%s",
+                        len(_mechanical_gap),
+                        [item["id"] for item in _mechanical_gap],
+                    )
 
                 # Enrich each VP with execution metadata (timeout_seconds
                 # + execution_group) so the orchestrator and the bridge
@@ -10379,13 +10603,13 @@ class Orchestrator:
                 print(f"[Verification] LLM API error (attempt {attempt + 1}/{retry_llm}): {e}")
                 if attempt == retry_llm - 1:
                     raise
-            except ApiTestSchemaViolation:
-                # Hard gate: a plan with api_test VPs the runner cannot
-                # grade must NEVER fall back to a minimal plan or get
-                # saved as 'best of bad'. Surface the violation straight
-                # through so the operator sees exactly which spellings
-                # the LLM produced and which the runner rejects (a
-                # downstream of the 2026-09-27 contract: the framework
+            except (ApiTestSchemaViolation, RepoCheckSchemaViolation):
+                # Hard gate: a plan with api_test / repo_check VPs the
+                # runner cannot grade must NEVER fall back to a minimal
+                # plan or get saved as 'best of bad'. Surface the violation
+                # straight through so the operator sees exactly which
+                # spellings the LLM produced and which the runner rejects
+                # (a downstream of the 2026-09-27 contract: the framework
                 # refuses to ship an unjudgeable plan).
                 raise
             except CoversPathsContractError:
@@ -14460,6 +14684,50 @@ class Orchestrator:
         )
         return verdict
 
+    def _run_repo_check_vp(self, vp: dict) -> dict:
+        """Grade a ``repo_check`` VP without an LLM (2027-01-01).
+
+        The Phase-1 sibling of :meth:`_run_api_test_vp`: the framework
+        runs the declared checks against the tree, and the verdict is a
+        pure function of (tree, declared checks).  Same reason for being
+        LLM-free — the verdict must be reproducible across rounds, and
+        nothing about it rests on a sub-agent's self-report.
+
+        Never raises — :func:`verification_repo_check_runner.
+        run_repo_check_verification` turns every failure mode into a
+        FAILED verdict carrying its reason.
+        """
+        from verification_repo_check_runner import run_repo_check_verification
+
+        vp_id = str(vp.get("id", "unknown"))
+        try:
+            result = run_repo_check_verification(
+                vp,
+                project_dir=Path(self.project_dir),
+                artifact_dir=self.plan_dir / "vp_artifacts",
+            )
+        except Exception as exc:  # noqa: BLE001 - runner never raises
+            logger.exception(
+                "[repo_check_runner] unexpected failure for %s", vp_id,
+            )
+            return {
+                "status": "FAILED",
+                "reasons": [
+                    f"repo_check runner crashed: {type(exc).__name__}: {exc}"
+                ],
+                "evidence": {"vp_id": vp_id},
+            }
+
+        verdict = result.to_verdict_dict()
+        self._safe_log_freshness_event(
+            vp_id, "repo_check_executed",
+            {
+                "status": verdict["status"],
+                "checks_failed": result.evidence.get("checks_failed"),
+            },
+        )
+        return verdict
+
     def _classify_transport_failure(
         self, vp_id: str, verdict: dict,
     ) -> dict:
@@ -16272,6 +16540,13 @@ class Orchestrator:
             VERDICT_TOUCHED_PATHS_FIELD: list(
                 stamped.get(VERDICT_TOUCHED_PATHS_FIELD) or [],
             ),
+            # 2027-01-01: 范围的内容指纹同理（**同一组键**，与
+            # ``record_verdict`` / ``_record_result`` 一致）—— 不落库的话，
+            # 重跑的结论答不出「内容变没变」，于是它被重跑一遍，而重跑买不到
+            # 任何新信息。
+            SCOPE_DIGESTS_FIELD: dict(
+                stamped.get(SCOPE_DIGESTS_FIELD) or {},
+            ),
         }
         if seq is not None:
             payload["seq"] = seq
@@ -16331,6 +16606,11 @@ class Orchestrator:
         # 成范围失效，于是它被重跑 —— 而重跑买不到任何新信息。
         stamped = executor._stamp_head_sha(stamped)
         stamped = executor._stamp_touched_paths(stamped)
+        # 2027-01-01: 范围的内容指纹 —— 与 ``record_verdict`` /
+        # ``_record_result`` **同一组戳**。重跑的结论同样要能回答「它覆盖的
+        # 那一片现在还是不是它被验证过的那一片」：答不出来的结论会被重跑，
+        # 而重跑买不到任何新信息。
+        stamped = executor._stamp_scope_digests(vp_id, stamped)
         executor._verdict_seq += 1
         return stamped, executor._verdict_seq
 
@@ -22644,6 +22924,10 @@ class Orchestrator:
             # LLM 判断的成分，也没有自报环节。
             if str(vp.get("verification_method") or "") == "full_ci":
                 return self._run_full_ci_vp(vp)
+            # 2027-01-01：``repo_check`` 同样由框架确定性地执行 —— 判据是
+            # 声明式检查，答案在树与 git 里，没有需要模型判断的成分。
+            if str(vp.get("verification_method") or "") == "repo_check":
+                return self._run_repo_check_vp(vp)
             # 2026-09-18（method 收敛）：退役/未知 method 的 VP 本应在计划
             # 归一化时就被标 obsolete，这里再兜一层 —— `MethodTemplateRegistry`
             # 找不到模板会抛 ValueError，那会让一条本该"干净地不跑"的 VP
@@ -27983,6 +28267,11 @@ class Orchestrator:
                     # request/assertions 的 VP，只能判 schema 失败。
                     "request": vp.get("request"),
                     "assertions": vp.get("assertions"),
+                    # 2027-01-01：repo_check 的判定输入（声明式检查清单）。
+                    # 不带过去的话 `_run_repo_check_vp` 会看到一份没有 checks
+                    # 的 VP，只能判 schema 失败 —— 和上面 request/assertions
+                    # 同一个坑。
+                    "checks": vp.get("checks"),
                     # 2026-09-18（D2）：full_ci 的判定输入。不带过去的话
                     # `_run_full_ci_vp` 会看到一份没有 ci_entry 的 VP，
                     # 只能判 schema 失败 —— 和上面 request/assertions 同

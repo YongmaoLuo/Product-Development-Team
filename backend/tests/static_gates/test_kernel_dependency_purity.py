@@ -118,13 +118,17 @@ STDLIB_MODULES: FrozenSet[str] = frozenset(sys.stdlib_module_names) | {"dataclas
 #:   in as many words — "掩码**不另造第二套**" — and the pinned symbols are
 #:   exactly the six primitives it borrows.  Copying them into the
 #:   kernel would create the second set the docstring forbids.
-#: * ``verification_api_runner.validate_vp`` and
-#:   ``verification_ci_runner.validate_vp`` are the framework's own
+#: * ``verification_api_runner.validate_vp``,
+#:   ``verification_ci_runner.validate_vp`` and
+#:   ``verification_repo_check_runner.validate_vp`` are the framework's own
 #:   predicates.  ``scan.py``'s docstring explains why it calls them
 #:   instead of writing its own: "口径**直接调用**那两个 runner 的
 #:   ``validate_vp``" — the scan and the runner must not be able to drift
 #:   apart.  Only the predicate is pinned; the runners' execution entry
-#:   points are not reachable from the kernel.
+#:   points are not reachable from the kernel.  The repository check
+#:   joins them for the same reason (2027-01-01): a third deterministic
+#:   method whose criteria are declared data, validated by the same
+#:   predicate its runner grades with.
 #:
 #: A first-party import that is not in this table, or a symbol that is not
 #: in the pinned set, fails :func:`test_imports_are_stdlib_only`.  So does
@@ -145,6 +149,7 @@ ALLOWED_FIRST_PARTY: Dict[str, Dict[str, FrozenSet[str]]] = {
     "backend/verification/scan.py": {
         "verification_api_runner": frozenset({"validate_vp"}),
         "verification_ci_runner": frozenset({"validate_vp"}),
+        "verification_repo_check_runner": frozenset({"validate_vp"}),
     },
 }
 

@@ -77,6 +77,7 @@ from verification_executor import (  # noqa: E402
     REUSE_REASON_REUSED_FROM_ROUND,
     VERDICT_INSTANCE_FIELD,
     VerificationExecutor,
+    definition_fingerprint_for_vp,
 )
 from verification_lineage import LineageUnrepairableError  # noqa: E402
 from verification_round_scope import (  # noqa: E402
@@ -85,6 +86,10 @@ from verification_round_scope import (  # noqa: E402
     load_round_instances,
     record_round_scope,
     write_scope_document,
+)
+from verification_scope_fingerprint import (  # noqa: E402
+    SCOPE_DIGESTS_FIELD,
+    scope_digests,
 )
 from tests.unit.test_preflight_loop_timing import (  # noqa: E402
     _Ledger,
@@ -174,9 +179,19 @@ def _verdict(
     round_no: int,
     instance: int,
     covers: Tuple[str, ...] = COVERS,
+    project_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """A verdict as the ledger stores it: its round, its instance, its scope."""
-    return {
+    """A verdict as the ledger stores it: its round, its instance, its scope.
+
+    2027-01-01: it also carries the **definition fingerprint** and the
+    **content fingerprint** of its scope.  Production stamps both on every
+    conclusion (``_stamp_definition_fingerprint`` /
+    ``_stamp_scope_digests``), and the cross-round reuse judgement asks
+    for both: a conclusion that cannot say which definition it was earned
+    under, or which bytes, is not reusable (fail closed).  A sample
+    without them measures that refusal, not the reuse this file is about.
+    """
+    verdict: Dict[str, Any] = {
         "vp_id": vp_id,
         "status": status,
         "reasons": [f"{status} in round {round_no}"],
@@ -184,7 +199,13 @@ def _verdict(
         "round": round_no,
         VERDICT_INSTANCE_FIELD: instance,
         "covers_paths": list(covers),
+        "definition_fingerprint": definition_fingerprint_for_vp(
+            _plan(vp_id)["vps"][0],
+        ),
     }
+    if project_dir is not None:
+        verdict[SCOPE_DIGESTS_FIELD] = scope_digests(covers, project_dir)
+    return verdict
 
 
 async def _runner(vp: Dict[str, Any]) -> Dict[str, Any]:
@@ -621,7 +642,7 @@ def test_a_conclusion_from_the_round_that_ran_is_reused(tmp_path: Path):
     ex = _executor(
         plan_dir,
         repo,
-        [("VP-X", _verdict("VP-X", round_no=1, instance=18))],
+        [("VP-X", _verdict("VP-X", round_no=1, instance=18, project_dir=repo))],
         round_no=1,
         instance=20,
     )

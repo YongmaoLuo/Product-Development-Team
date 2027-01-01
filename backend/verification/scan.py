@@ -26,6 +26,10 @@ A4 需要一份**同口径、可复跑**的全库扫描：数清楚「可确定�
 ``e2e``
     判定走真实链路，端到端跑一遍。它的执行入口是 ``target_url``：入口缺失
     这条 VP 根本无从跑起，所以「入口齐全」是它能被确定性执行的最低要求。
+``repo_check``
+    2027-01-01 加入。判定是**声明式检查**在树上的纯函数（冲突标记 / 合并
+    两侧是否都在 / sha256 pin / 行号锚点 / 台账并集），框架自己跑，没有
+    自报环节。口径复用 :func:`verification_repo_check_runner.validate_vp`。
 
 其余方法（``code_review`` / ``ui_validation`` 以及任何未知方法）**不进**
 ``deterministic``。其中「未知方法」的处理值得单说：``verification_method``
@@ -88,6 +92,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from verification_api_runner import validate_vp as _validate_api_vp
 from verification_ci_runner import validate_vp as _validate_ci_vp
+from verification_repo_check_runner import validate_vp as _validate_repo_check_vp
 
 __all__ = [
     "SCHEMA_VERSION",
@@ -109,7 +114,9 @@ SCHEMA_VERSION = 1
 #: Order is part of the contract: it fixes the key order of the
 #: ``deterministic`` block in every report, so two runs produce
 #: byte-identical files.
-DETERMINISTIC_METHODS: Tuple[str, ...] = ("api_test", "full_ci", "e2e")
+DETERMINISTIC_METHODS: Tuple[str, ...] = (
+    "api_test", "full_ci", "e2e", "repo_check",
+)
 
 #: The machine plan's file name inside a plan directory.
 PLAN_FILENAME = "verification_plan.json"
@@ -159,6 +166,12 @@ def _is_deterministic(method: str, vp: Dict[str, Any]) -> bool:
     if method == "e2e":
         # The e2e entry point is the URL the flow is driven against.
         return _has_text_field(vp, "target_url")
+    if method == "repo_check":
+        # 2027-01-01: the repository checks are declared data; the runner's
+        # own validator says whether they are well-formed. The tree is not
+        # consulted — a missing file is a FAILED verdict at run time, not a
+        # reason to call the point "not gradeable".
+        return not _validate_repo_check_vp(vp)
     return False
 
 

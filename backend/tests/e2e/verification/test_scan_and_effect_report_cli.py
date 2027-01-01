@@ -579,7 +579,9 @@ def test_scan_cli_exit_and_schema(workspace):
     assert len(report["plans"]) == 1
     plan = report["plans"][0]
     assert plan["plan_id"] == "plan-a"
-    assert plan["deterministic"] == {"api_test": 1, "full_ci": 1, "e2e": 1}
+    assert plan["deterministic"] == {
+        "api_test": 1, "full_ci": 1, "e2e": 1, "repo_check": 0,
+    }
     assert plan["by_method"] == {
         "api_test": 1,
         "full_ci": 1,

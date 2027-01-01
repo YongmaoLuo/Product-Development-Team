@@ -15,11 +15,48 @@ the running code rather than against the executor's summary.
 
 | Method | How the point is checked |
 |---|---|
-| `automated_test` | a command whose exit code decides |
+| `automated_test` | *retired 2026-09-18* — it re-ran the developer's own unit tests as acceptance |
 | `code_review` | an LLM review of the relevant code |
 | `ui_validation` | a real browser driving the UI |
 | `api_test` | an HTTP request and assertions on the response |
-| `manual_check` | needs a human — reported, not silently passed |
+| `repo_check` | declared checks run against the tree (conflict markers, a merge keeping both sides, a pinned sha256, a line anchor, a ledger union) — **the framework runs them; no model is asked** |
+| `manual_check` | *retired 2026-09-18* — it could never pass |
+
+`api_test`, `full_ci` and `repo_check` are executed by the framework itself: the
+verdict is a pure function of a declared input, so it is reproducible across
+rounds. A criterion whose answer is in the tree belongs to `repo_check`; a
+criterion that mixes a mechanical half with a judgement has its mechanical
+half declared as `mechanical_checks` and run by the framework **before** any
+model is asked.
+
+## What a cross-round reuse has to prove
+
+A round may inherit the previous round's conclusion instead of running the
+point again. The request that makes this worth having is plain: *it was all
+verified before; this round only has to confirm that nothing changed.*
+
+Two things have to hold for that to be true, and they are different things.
+
+**The scope has to be a list of files.** A scope that names a directory says
+*which part of the tree*, not *which bytes* — and the reader cannot compare
+"a directory" with anything. A directory scope is therefore expanded into the
+files it holds, at one place
+(`verification_round_scope.expand_covers_to_files`), before anything else
+looks at it. A new plan still has to list files: the expansion is for the
+plans that are already on disk.
+
+**The bytes have to be the same.** The conclusion carries the content
+fingerprint of the files it covers (one sha256 per file), and the reuse
+judgement compares the tree as it stands now against that fingerprint. The
+change set answers the same question at commit granularity; the fingerprint
+answers it byte by byte, which is what "nothing changed" means.
+
+Everything the judgement cannot answer is a refusal, and every refusal has a
+name: `scope_fingerprint_missing`, `scope_fingerprint_not_comparable`,
+`scope_fingerprint_file_missing:<path>`, `scope_fingerprint_changed:<path>`,
+`definition_changed`. A conclusion that cannot say which definition and
+which bytes it was earned under is not reused — it is re-run.
+
 
 ## It runs in parallel, bounded by the fleet
 

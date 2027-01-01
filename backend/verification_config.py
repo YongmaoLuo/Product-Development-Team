@@ -54,6 +54,11 @@ DEFAULT_PER_METHOD_TIMEOUT_SECONDS: Dict[str, int] = {
     "ui_validation": 900,
     "code_review": 3600,
     "api_test": 3600,
+    # 2027-01-01：``repo_check`` 加入 ``SUPPORTED_METHODS``。判据由框架自己跑
+    # （``verification_repo_check_runner``），没有子 agent 会"安静地卡住"那个
+    # 形态，所以不需要 ``ui_validation`` / ``e2e`` 那套收窄的 900 秒 + 心跳 ——
+    # 与 ``api_test`` / ``full_ci`` 同为扁平一小时。
+    "repo_check": 3600,
     # 2026-09-18（D5 follow-up）：Phase 2 的两个方法。``full_ci`` 跑的是
     # 整仓门禁（实跑量级在 20-30 分钟），但这里不是给它加预算 —— 它
     # 保留扁平一小时，真正约束整仓命令时长的是 VP 自己的

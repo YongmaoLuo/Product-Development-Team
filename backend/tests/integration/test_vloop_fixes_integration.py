@@ -102,6 +102,7 @@ from verification_agent import (  # noqa: E402
 from verification_executor import (  # noqa: E402
     REUSED_FROM_ROUND_FIELD,
     VerificationExecutor,
+    definition_fingerprint_for_vp,
 )
 from verification_round_scope import record_round_scope  # noqa: E402
 
@@ -1045,7 +1046,17 @@ def test_chain4_judgment_82_results_complete(state_db, plan_dir):
 
 def _reuse_verdict(vp_id: str, round_no: int) -> Dict[str, Any]:
     """One conclusion of the previous round, with the three facts the
-    reuse judgement reads: its status, its scope and its round."""
+    reuse judgement reads: its status, its scope and its round.
+
+    2027-01-02: it also carries the **definition fingerprint** — the same
+    one production stamps on a conclusion (``_stamp_definition_fingerprint``).
+    Cross-round reuse now asks "is it still about **this** definition?"
+    (``_definition_still_matches``), and a conclusion that cannot answer
+    that is quarantined as ``definition_changed``. The fingerprint is taken
+    from the very plan the executor is given (``_reuse_plan``), so the
+    sample says the same thing production says: "this conclusion was
+    earned under this definition".
+    """
     return {
         "vp_id": vp_id,
         "status": "PASSED",
@@ -1053,6 +1064,9 @@ def _reuse_verdict(vp_id: str, round_no: int) -> Dict[str, Any]:
         "evidence": {"command": "pytest -q", "exit_code": 0},
         "round": round_no,
         "covers_paths": list(REUSE_COVERS),
+        "definition_fingerprint": definition_fingerprint_for_vp(
+            _reuse_plan(vp_id)["vps"][0]
+        ),
     }
 
 

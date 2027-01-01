@@ -14,9 +14,10 @@ This module provides two cooperating classes:
     comfortably into a sub-agent context window.
 
 A sub-agent is only used for the methods that genuinely need one:
-``code_review``, ``ui_validation`` and ``e2e``. ``api_test`` and
-``full_ci`` have no live sub-agent path — the framework executes them
-directly (``verification_api_runner`` / ``verification_ci_runner``) —
+``code_review``, ``ui_validation`` and ``e2e``. ``api_test``,
+``full_ci`` and ``repo_check`` have no live sub-agent path — the
+framework executes them directly (``verification_api_runner`` /
+``verification_ci_runner`` / ``verification_repo_check_runner``) —
 and ``automated_test`` / ``manual_check`` were retired on 2026-09-18.
 See ``SUPPORTED_METHODS`` below.
 
@@ -89,6 +90,10 @@ from verification_evidence import CHECKPOINTS_FILENAME
 # ``BLOCKED — `` 前缀 —— 读报告的人要一眼看出「验不下去」而不是「验了没过」。
 # 前缀由 :mod:`verification_buckets` 统一给出，四个 BLOCKED 产出点共用同一份。
 from verification_buckets import blocked_reason
+# 2027-01-01: 混合判据的机械那半 —— 字段名住在审计模块里（它同时是生成侧
+# 护栏的读侧），子 agent 与生成侧读的是**同一个名字**。抄一份字符串必然
+# 漂移，而漂移的方向是「机械那半没跑，却当成跑过了」。
+from verification_mechanical_criteria import MECHANICAL_CHECKS_FIELD
 # 2026-11-08（依据契约自愈）：子 agent 自己也要核对本轮写出的依据产物 ——
 # 框架侧的核对（``verification_agent._apply_evidence_check``）发生在子 agent
 # 退出之后，那时已经没有人能补那份产物了，所以一次读取就能补齐的缺陷会把
@@ -571,6 +576,14 @@ async def _await_under_work_clock(awaitable: Any, clock: WorkClock) -> Any:
 # ``ui_validation`` and ``code_review`` still use a sub-agent, but must
 # produce a checkable artifact (later stage of this rework).
 #
+# 2027-01-01：``repo_check`` 加入 —— **机械可判的仓库判据由框架自己跑**。
+# 它问的是 git 与文件系统答得了的问题（有没有冲突标记、合并是否两侧都
+# 还在、sha256 pin 是否相等、行号锚点是否还在那条上、台账是否两侧并集），
+# 判据是**声明式输入**，verdict 是判据的纯函数，没有 LLM 自报。
+# 现场（2027-01-01 的 read-efficiency 计划，17:23–18:26）：37 条 ``code_review``
+# 并发，12 条撞 3600 秒墙钟上限被杀；其中一条用了 295 轮 / 70.4 万
+# output token / 137 次 Bash 调用，只为确认一个文件里没有 ``<<<<<<<``。
+#
 # 2026-09-18 (Phase 2 gate completion): ``e2e`` and ``full_ci`` were
 # added. They name the two **全量关卡** the 2026-09-16 two-phase decision
 # requires to run last, and neither is a mechanism — they are the two
@@ -590,6 +603,7 @@ async def _await_under_work_clock(awaitable: Any, clock: WorkClock) -> Any:
 SUPPORTED_METHODS: Tuple[str, ...] = (
     "api_test",
     "code_review",
+    "repo_check",
     "ui_validation",
     "e2e",
     "full_ci",
@@ -598,9 +612,13 @@ SUPPORTED_METHODS: Tuple[str, ...] = (
 #: Methods the framework executes itself — no sub-agent, no LLM.
 #: ``full_ci`` mirrors ``api_test``: the verdict is a pure function of a
 #: declared input the framework runs, so it is reproducible across rounds.
+#: ``repo_check`` (2027-01-01) joins them for the same reason: its
+#: criteria are declared data about the tree, and the framework runs
+#: them.
 FRAMEWORK_METHODS: Tuple[str, ...] = (
     "api_test",
     "full_ci",
+    "repo_check",
 )
 
 #: Methods that may only appear in Phase 2 (全量关卡).
@@ -1232,6 +1250,24 @@ _TEMPLATES: Dict[str, str] = {
         "| 'Skipping rate limit test for now' | If spec lists it, you must test it. |\n\n"
         "Output JSON: {\"verdict\": \"PASSED|FAILED\", \"reasons\": [...], \"evidence\": [...]}"
     ),
+    # NOTE (2027-01-01): production never constructs a sub-agent for
+    # ``repo_check`` — the framework runs the declared checks against the
+    # tree (``verification_repo_check_runner``). Kept for the same reason
+    # as the ``api_test`` template above: the registry stays total over
+    # ``SUPPORTED_METHODS``.
+    "repo_check": (
+        "You are a repository-check verification agent. The framework "
+        "already ran this verification point's declared checks against "
+        "the tree; there is nothing left for you to judge.\n\n"
+        + _TIME_BUDGET_AND_PROGRESS_BLOCK
+        + _SCRATCH_ROOT_BLOCK
+        + "<HARD-GATE>\n"
+        "- DO NOT re-derive a check the framework already ran; report what "
+        "it found.\n"
+        "- DO NOT mark PASSED unless every declared check holds.\n"
+        "</HARD-GATE>\n\n"
+        "Output JSON: {\"verdict\": \"PASSED|FAILED\", \"reasons\": [...], \"evidence\": [...]}"
+    ),
     "e2e": (
         "You are an end-to-end verification agent for the plan's FINAL "
         "gate. Every earlier verification point has already passed; your "
@@ -1424,6 +1460,17 @@ class VerificationSubAgent:
     # 替身覆盖过（``_build_prompt(self, vp_node, attempt)``），加参数会把
     # 那些替身炸掉。
     pending_evidence_issues: List[str] = field(default_factory=list)
+    # 2027-01-01: 混合判据的**机械部分**的判定结果。
+    #
+    # 一条判据可以一半机械、一半要判断：计划把机械的那半写进
+    # ``mechanical_checks``，框架**先**跑它。它过了，结果作为「已判定的事实」
+    # 交给子 agent —— 子 agent 只判剩下模糊的那半，不再自己把 git 已经答过
+    # 的问题重答一遍（现场：一条「确认没有冲突标记」的判据花掉了 295 轮）。
+    #
+    # 它是实例状态而不是参数，与 ``pending_evidence_issues`` 同一理由：
+    # ``_build_prompt`` 的签名被若干测试替身覆盖过
+    # （``_build_prompt(self, vp_node, attempt)``），加参数会把那些替身炸掉。
+    mechanical_precheck: Optional[Dict[str, Any]] = None
     # 2026-11-18: the plan this sub-agent verifies.  ``None`` until
     # ``run()`` is called with one; it is what the scoped tool reads the
     # plan's mode from, so the child process runs in the mode the plan
@@ -1967,6 +2014,29 @@ class VerificationSubAgent:
                 vp_node, log_dir, project_dir,
             )
 
+        # 2027-01-01：混合判据 —— 机械的那半**先**由框架跑，跑不过就根本
+        # 不开子会话（判定是机器写下的，与 ``repo_check`` 同一条路）；跑过了
+        # 就把结果交给子 agent，让它只判剩下模糊的那半。
+        mechanical = await asyncio.to_thread(
+            _marshal_safe_on_worker_thread(self._run_mechanical_precheck),
+            vp_node,
+            project_dir,
+        )
+        if mechanical is not None:
+            self.mechanical_precheck = mechanical
+            if str(mechanical.get("status")) != "PASSED":
+                return Verdict(
+                    verdict="FAILED",
+                    reasons=list(mechanical.get("reasons") or []),
+                    evidence=[
+                        json.dumps(
+                            mechanical.get("evidence") or {},
+                            ensure_ascii=False, default=str,
+                        )
+                    ],
+                    model_complexity=self.model_complexity,
+                )
+
         # 2026-11-02（写入范围落地）：有 plan 目录才有一份可写范围要声明，
         # 也就才有轮次可言 —— 这时把两个值交给 builder，它据此算出
         # settings.json 里的 scope env。没有 plan_dir 时**不传**这两个
@@ -2104,6 +2174,101 @@ class VerificationSubAgent:
             },
         )
         return self._verdict_from_outcome(outcome)
+
+    def _run_mechanical_precheck(
+        self, vp_node: Dict[str, Any], project_dir: Optional[Path],
+    ) -> Optional[Dict[str, Any]]:
+        """Run the **mechanical half** of a mixed criterion, before any LLM.
+
+        2027-01-01. A criterion can be mixed: part of it is decidable by
+        the framework (no conflict marker, both sides kept, the sha256
+        pin, the line anchor, the ledger union), the rest needs
+        judgement. The plan says so by putting the mechanical part into
+        ``mechanical_checks`` — the very same vocabulary a ``repo_check``
+        point uses in ``checks``.
+
+        The framework runs that part **first**:
+
+        * it fails → the point is FAILED with a machine-written reason and
+          **no session is opened** — the same verdict a ``repo_check``
+          point gets;
+        * it passes → the result travels into the sub-agent's prompt, so
+          the model judges only the remaining fuzzy part instead of
+          re-deriving what git already answered.
+
+        Returns ``None`` when the point declares no mechanical half —
+        then nothing changed and the point is judged exactly as before.
+        """
+        checks = vp_node.get(MECHANICAL_CHECKS_FIELD)
+        if not isinstance(checks, list) or not checks:
+            return None
+
+        vp_id = str(vp_node.get("id", "unknown"))
+        try:
+            from verification_repo_check_runner import run_repo_check_verification
+        except Exception as exc:  # pragma: no cover - defensive
+            # The runner is missing: the mechanical half cannot be
+            # judged, so it cannot be claimed to have passed. Fail
+            # closed — the point keeps its LLM path but the mechanical
+            # half is reported as unjudged rather than as green.
+            return {
+                "status": "FAILED",
+                "reasons": [
+                    f"mechanical_checks cannot be run — the repository-check "
+                    f"runner is unavailable ({type(exc).__name__}: {exc})",
+                ],
+                "evidence": {"vp_id": vp_id, "error": "runner_unavailable"},
+            }
+
+        try:
+            result = run_repo_check_verification(
+                {"id": vp_id, "checks": list(checks)},
+                project_dir=Path(project_dir) if project_dir else None,
+            )
+        except Exception as exc:  # noqa: BLE001 - the runner never raises
+            return {
+                "status": "FAILED",
+                "reasons": [
+                    f"mechanical_checks crashed — {type(exc).__name__}: {exc}",
+                ],
+                "evidence": {"vp_id": vp_id, "error": str(exc)},
+            }
+        return result.to_verdict_dict()
+
+    def _mechanical_precheck_block(self) -> List[str]:
+        """The block that hands the mechanical result to the sub-agent.
+
+        The sub-agent must know two things: the mechanical part is
+        **already decided** (so it does not re-derive it), and it is
+        responsible for the **remaining** criteria only. Without that
+        second sentence the model happily re-judges what the framework
+        already judged — which is the cost this whole rework removes.
+        """
+        precheck = self.mechanical_precheck
+        if not isinstance(precheck, dict):
+            return []
+        payload = dict(precheck)
+        status = str(payload.get("status") or "")
+        reasons = [str(reason) for reason in (payload.get("reasons") or [])]
+        block = [
+            "MECHANICAL CHECKS — ALREADY DECIDED BY THE FRAMEWORK",
+            "",
+            "The mechanical part of this verification point was executed by "
+            "the framework before this session started. The result is "
+            f"below (status: {status or 'unknown'}).",
+            "",
+        ]
+        for reason in reasons:
+            block.append(f"  - {reason}")
+        block.extend([
+            "",
+            "Judge ONLY the criteria that are NOT covered by those "
+            "mechanical checks. Do not re-derive a mechanical result: if "
+            "you believe one of them is wrong, say so in `reasons` as an "
+            "observation, but do not change the verdict on it — the "
+            "framework's result stands for that part.",
+        ])
+        return block
 
     def _verdict_from_outcome(
         self, outcome: DeterministicOutcome,
@@ -4602,6 +4767,13 @@ class VerificationSubAgent:
             )
             for key in sorted(service_env):
                 parts.append(f"  {key}={service_env[key]}")
+        # 2027-01-01: 混合判据 —— 机械那半的结果**已经**判完了，告诉子
+        # agent 哪些事不用它再判一遍。它必须知道两件事：机械部分已判定，
+        # 以及它只负责**剩下**的模糊判据。
+        mechanical_block = self._mechanical_precheck_block()
+        if mechanical_block:
+            parts.append("")
+            parts.extend(mechanical_block)
         # 2026-10-27（A5）: the environment facts are NOT inlined here and
         # the verifier is NOT sent out to find them — the round's context
         # pack holds them, and this line is where the verifier is told so.
@@ -6064,6 +6236,7 @@ DETERMINISTIC_RUNNERS: Dict[str, str] = {
     "api_test": "verification_api_runner",
     "full_ci": "verification_ci_runner",
     "e2e": "verification_ci_runner",
+    "repo_check": "verification_repo_check_runner",
 }
 
 #: 分派结论的两种模式。
@@ -6087,6 +6260,7 @@ OUTCOME_ESCALATE = "ESCALATE"
 _RUNNER_EXECUTORS: Dict[str, str] = {
     "verification_api_runner": "run_api_verification",
     "verification_ci_runner": "run_ci_verification",
+    "verification_repo_check_runner": "run_repo_check_verification",
 }
 
 #: 分派区自己的 logger —— 回落这类事必须留痕，不能悄悄发生。
@@ -6484,6 +6658,24 @@ def run_deterministic(
                 route=LLM_ROUTE,
                 reasons=(
                     "整仓门禁要知道仓库在哪（project_dir），没有它判不了",
+                ),
+                evidence={
+                    "method": method,
+                    "runner": runner_name,
+                    **source_evidence,
+                },
+            )
+        kwargs["project_dir"] = Path(project_dir)
+    elif runner_name == "verification_repo_check_runner":
+        # 2027-01-01: 仓库检查问的是**树**（有没有冲突标记、sha256 pin
+        # 对不对、行号锚点在不在）—— 没有树就没有可判的事实。所以缺
+        # ``project_dir`` 不是"判失败"，是"判不了"：落回 LLM 路径。
+        if project_dir is None:
+            return DeterministicOutcome(
+                status=OUTCOME_ESCALATE,
+                route=LLM_ROUTE,
+                reasons=(
+                    "仓库检查要知道仓库在哪（project_dir），没有它判不了",
                 ),
                 evidence={
                     "method": method,

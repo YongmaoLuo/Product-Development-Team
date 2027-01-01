@@ -85,6 +85,7 @@ commit，或者 worktree 本身起点就不对。两者都是框架故障，所�
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -125,6 +126,7 @@ __all__ = [
     "covers_paths_for_files",
     "current_head_sha",
     "evidence_paths",
+    "expand_covers_to_files",
     "instance_of_round",
     "instance_of_verdict",
     "is_shared_surface",
@@ -559,6 +561,103 @@ def covers_paths_for_files(files: Iterable[str]) -> Tuple[str, ...]:
             continue
         paths.append(path)
     return _dedupe(paths)
+
+
+#: 展开**一个**目录条目时最多认多少个文件。
+#:
+#: 超过上限就**不展开**：那条目录条目原样留着，于是读侧照旧按"不是文件"
+#: 拒复用（fail closed）。悄悄截断出一个"看起来更小"的范围比不展开更坏 ——
+#: 那会让一条范围只覆盖了一部分，却以"范围齐全"的样子去参与复用判断。
+#:
+#: 上限的意义是"一条范围有多大才算范围"：几百个文件的目录已经是一大片
+#: 树而不是一个范围了（现场那次 53 条里写目录的那些，写的是
+#: ``backend/routes``、``backend/utils`` 这样的**子目录**）。
+MAX_EXPANDED_FILES_PER_ENTRY = 500
+
+#: 展开时**跳过的目录名**：依赖目录与构建产物 —— 里面的文件不是"范围"，
+#: 而且它们随时会变（装一次依赖就换一批文件）。
+#:
+#: 隐藏目录（名字以 ``.`` 开头）也跳过：``.git``、``.venv``、``.pytest_cache``
+#: 这些同样不是范围。
+_EXPANSION_SKIP_DIRS = frozenset({"node_modules", "__pycache__"})
+
+
+def _files_under(root: Path, relative: str) -> List[str]:
+    """``root/relative`` 这个目录下面的文件（仓库相对路径，排序）。
+
+    隐藏目录与依赖 / 构建目录整个跳过（见 :data:`_EXPANSION_SKIP_DIRS`）。
+    """
+    found: List[str] = []
+    for dirpath, dirnames, filenames in os.walk(root / relative):
+        dirnames[:] = sorted(
+            name for name in dirnames
+            if not name.startswith(".") and name not in _EXPANSION_SKIP_DIRS
+        )
+        for name in sorted(filenames):
+            try:
+                found.append(
+                    str(Path(dirpath, name).relative_to(root)).replace(os.sep, "/")
+                )
+            except ValueError:  # pragma: no cover — 理论上走不到
+                continue
+    return sorted(found)
+
+
+def expand_covers_to_files(
+    covers_paths: Sequence[str],
+    *,
+    project_root: Any = None,
+    max_files_per_entry: int = MAX_EXPANDED_FILES_PER_ENTRY,
+) -> Tuple[str, ...]:
+    """范围条目里的**目录** → 它下面的文件（其它条目原样保留）。
+
+    2027-01-01：``covers_paths`` 只接受**具体文件**（见
+    :func:`covers_paths_for_files`），但**存量计划**里还留着大量目录条目
+    （一次现场：53 条验证点里 44 条写的是目录）。读侧照旧按"不是文件"拒
+    复用（:func:`covers_path_not_a_file`）—— 于是跨轮复用几乎不成立。
+
+    这里是**唯一的展开控制点**：目录条目在这里变成它下面的文件，于是
+    「范围」这件事在读侧只有一种形状（文件清单）。生成侧仍然**拒收**目录
+    （``verification_agent._authored_covers_paths``）—— 新计划不许再写目录，
+    展开只用来救**存量**计划。
+
+    * **给了项目树根** → 目录展开成它下面的文件（递归，跳过去噪目录）；
+      展开出来的文件超过上限 → 那条目录**原样保留**（不截断，见
+      :data:`MAX_EXPANDED_FILES_PER_ENTRY`）。
+    * **没给项目树根** → 答不出"这条是文件还是目录" → 条目原样保留（读侧
+      照旧拒复用，fail closed）。
+    * 条目指向**树内不存在的路径** → 原样保留（"路径不存在"那条判据照旧
+      回答它）。
+    """
+    covers = effective_covers_paths(covers_paths)
+    if not covers:
+        return ()
+    if project_root is None:
+        return covers
+    try:
+        root = Path(str(project_root))
+        if not root.is_dir():
+            return covers
+    except (OSError, TypeError, ValueError):
+        return covers
+
+    expanded: List[str] = []
+    for entry in covers:
+        try:
+            target = root / entry
+            if target.is_dir():
+                files = _files_under(root, entry)
+                if len(files) > max_files_per_entry:
+                    # 太大了 → 不展开（见上限那条注释）：这条范围宁可
+                    # "没有"，也不要"只有一半"。
+                    expanded.append(entry)
+                    continue
+                expanded.extend(files)
+                continue
+        except OSError:
+            pass
+        expanded.append(entry)
+    return effective_covers_paths(expanded)
 
 
 #: 一段自由文本里**像仓库相对路径**的片段。

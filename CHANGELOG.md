@@ -47,6 +47,66 @@ and this project adheres to
   out-of-scope occurrences would reintroduce exactly "one place was fixed,
   the rest of the class was left alone". The refiner keeps the occurrence
   list it already holds when a decision point is rewritten, and updates it.
+- **A scope is a list of files, and a directory scope is expanded into one
+  (`backend/verification_round_scope.py`,
+  `backend/verification_executor.py`, `backend/verification_agent.py`,
+  `backend/verification_plan_delta.py`).**
+  `covers_paths` has only ever accepted concrete files (2026-12-28), but the
+  **stored** plans kept writing directories — 44 of the 53 points in one
+  production plan (2027-01-01). The reader treated a directory as "no usable
+  scope" (`covers_missing:not_a_file`) and refused to reuse it, so that
+  round re-ran everything: 52 reruns, 1 reuse.
+  A directory scope is now **expanded into the files it holds**, at exactly
+  one place — `expand_covers_to_files` in
+  `backend/verification_round_scope.py` — so a scope is a file list on the
+  reading side too. The expansion is bounded (a directory holding more than
+  500 files is **not** expanded: a scope that covers part of an area while
+  looking complete is worse than no scope at all) and skips build artefacts
+  and dependency directories.
+  **The generation side still refuses a directory** — a new plan must list
+  files (`verification_agent._authored_covers_paths`); the expansion exists
+  for the plans that are already on disk.
+
+- **`repo_check`: a verification method whose criteria the framework runs
+  itself, with no LLM in the loop (`backend/verification_repo_check_runner.py`,
+  `backend/verification_subagent.py`, `backend/verification_agent.py`,
+  `backend/prompts.py`, `backend/verification_mechanical_criteria.py`).**
+  A whole class of verification points asks a question that git and the file
+  system answer exactly: "is there a conflict marker left in the tree?",
+  "does the merge keep both sides?", "does this file still hash to the pinned
+  digest?", "is the anchor still on that line?", "does the ledger still hold
+  every entry from both sides?". Until now the system answered each of those
+  by spawning a full Claude Code sub-agent and trusting its self-report.
+  **The production cost of that answer (2027-01-01, the read-efficiency
+  plan, 17:23–18:26):** 37 concurrent
+  `code_review` points, 12 of them killed at the 3600-second wall-clock cap.
+  One of them had spent 295 rounds, 704k output tokens and 137 Bash calls to
+  establish that a file had no `<<<<<<<` in it.
+  **The criteria are now declared data and the framework runs them**, exactly
+  like `api_test` runs a declared request against declared assertions: the
+  verdict is a pure function of (tree, declared checks) and is reproducible
+  across rounds. Five check kinds are supported — `no_conflict_markers`,
+  `merge_keeps_both_sides`, `sha256_pin_equals`, `line_anchor_exists`,
+  `ledger_union`. Every kind that cannot answer (a missing file, an unknown
+  revision, a tree that is not a repository) produces a **FAILED** verdict
+  naming what could not be judged; it never produces a PASSED.
+  **Generation is taught the vocabulary and checked against it.** The plan
+  prompt names the method, the check kinds and their fields; a plan guard
+  reports a merge-preservation criterion that was left as prose (its text
+  mentions two or more mechanical word families) without either a
+  `repo_check` point or a `mechanical_checks` half, feeds the list back to
+  the generator on every regeneration attempt, and — when the retries run
+  out — annotates the gap onto the plan as `mechanical_criteria_gap`.
+  The criterion is **annotated, not rejected**: it is still runnable (a
+  `code_review` answers it, just expensively), so blocking the plan would
+  trade a slow round for a failed one — the same rule the `ci_entry` shape
+  guard follows. What the annotation buys is that a slow round says
+  **why**.
+  **A mixed criterion runs its mechanical half first.** A point that carries
+  `mechanical_checks` has that half executed by the framework before any
+  session is opened: if it fails the point is FAILED with a machine-written
+  reason and no model is asked; if it passes, the result is handed to the
+  sub-agent, which then judges only the remaining fuzzy criteria.
 
 - **Base-merge repair tasks run in the project tree, so the merge commit
   survives (`backend/agent.py`, `backend/base_drift.py`).**
@@ -1577,6 +1637,67 @@ and this project adheres to
   expected value. Both the plan generator (`VERIFICATION_PLAN_SYSTEM_PROMPT`)
   and the delta prompt that adds new criteria (`DELTA_SYSTEM_PROMPT`) carry
   them.
+
+- **A cross-round reuse is now backed by the content of the files it covers,
+  not only by the commit range (`backend/verification_scope_fingerprint.py`,
+  `backend/verification_executor.py`).**
+  "It was all verified before; this round only confirms that nothing
+  changed" — the old criterion answered that with the **commit range** (the
+  diff between two commits plus the dirty files). That says *which files were
+  touched*, not *whether the bytes are the same*.
+  A conclusion now carries the **content fingerprint** of the files it
+  covers (`scope_digests`: one sha256 per file), stamped when the verdict is
+  recorded, and the reuse judgement compares the tree as it stands now
+  against that fingerprint. The file is gone → not reused; the bytes differ
+  → not reused; the scope changed → not comparable. Every refusal carries a
+  **named reason** (`scope_fingerprint_missing` /
+  `scope_fingerprint_not_comparable` /
+  `scope_fingerprint_file_missing:<path>` /
+  `scope_fingerprint_changed:<path>`), readable from
+  `VerificationExecutor.scope_fingerprint_reasons()`.
+  **The definition is checked too.** A cross-round reuse used to ignore the
+  definition fingerprint: a plan that rewrote a criterion kept the id and
+  inherited the old conclusion. It does not any more (`definition_changed`).
+  **Old conclusions are checked, not waved through.** A conclusion written
+  before this field existed carries no fingerprint — but it carries the
+  `head_sha` of the tree it was judged on, and that tree's content can
+  still be read, so the fingerprint is **rebuilt** from it. A conclusion
+  with neither is not comparable and is not reused.
+
+- **A criterion the framework can decide is no longer judged by a model
+  (`backend/verification_repo_check_runner.py`,
+  `backend/verification_subagent.py`, `backend/verification_agent.py`,
+  `backend/prompts.py`, `backend/verification_mechanical_criteria.py`).**
+  The verdict of a verification point used to be "whatever the sub-agent
+  said about the tree". For a criterion whose answer is in the tree — a
+  conflict marker, a dropped side of a merge, a pinned digest, a line
+  anchor, a ledger entry — that answer was being re-derived by a model,
+  round after round, with a 3600-second budget and a 295-round worst case
+  (2027-01-01, the read-efficiency plan).
+  **The verdict is now the framework's.** A `repo_check` point declares its
+  criteria as data; the framework runs them and grades the result. No
+  session is opened, no self-report is trusted, and the verdict is
+  reproducible across rounds because it is a pure function of (tree,
+  declared checks).
+  **The change is visible in what a plan may contain.** A
+  merge-preservation criterion written as prose — its text mentions two or
+  more of the mechanical word families (conflict marker / both sides /
+  preserved / sha256 pin / line anchor / ledger) — is now reported at plan
+  generation, fed back to the generator, and annotated onto the plan as
+  `mechanical_criteria_gap`, unless the plan expresses it as a
+  `repo_check` point or as a `mechanical_checks` half. It is annotated
+  rather than rejected: the criterion is still runnable, so blocking the
+  plan would trade a slow round for a failed one. A point that mixes
+  the two has its mechanical half executed **before** any session opens: a
+  failure is FAILED with a machine-written reason, and a pass hands the
+  result to the model, which then judges only the remaining criteria.
+  **What did not change:** every existing method keeps its semantics, and
+  the retired `automated_test` / `manual_check` stay retired. The new
+  method is additive — a plan that declares no `repo_check` point and no
+  `mechanical_checks` half is judged exactly as before, except that a
+  criterion matching the mechanical word families is sent back to the
+  generator instead of being dispatched to a sub-agent.
+
 - **A plan's verification round budget is derived from how many verification
   points it has (`backend/verification_round_budget.py`,
   `backend/verification_loop.py`, `backend/routes/verification.py`,

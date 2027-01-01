@@ -81,7 +81,11 @@ from utils import atomic_io
 from verification_phases import PHASE_CORE, PHASE_FINAL_GATE
 # 范围的口径只有这一份：增量新增的 ``covers_paths`` 与生成侧走同一个归一化
 # 与"生效规则"（目录条目吸收落在它里面的文件条目），两边不会分叉。
-from verification_round_scope import effective_covers_paths, normalise_prefix
+from verification_round_scope import (
+    effective_covers_paths,
+    expand_covers_to_files,
+    normalise_prefix,
+)
 
 #: 已废弃 VP 的标记字段（执行器据此跳过，不进任何统计桶）。
 OBSOLETE_FIELD = "obsolete"
@@ -186,6 +190,15 @@ VP_DEFINITION_GAP_CODE_CODE_REVIEW_NO_REVIEW_TARGET = (
     "vp_definition_gap_code_code_review_no_review_target"
 )
 
+#: 2027-01-01：``repo_check`` 的判据载荷（``checks``）缺失或为空。
+#:
+#: ``repo_check`` 的判定依据**就是**那份声明式检查清单 —— 没有清单，这条
+#: VP 跑不出任何结论（框架只能判「schema 失败」）。与"缺 ci_entry 的
+#: ``full_ci``"同级：缺了就不该发号。
+VP_DEFINITION_GAP_CODE_REPO_CHECK_MISSING = (
+    "vp_definition_gap_code_repo_check_missing"
+)
+
 #: 全部 gap code —— 供"每条 gap 都带一个已知 code"这类自检用。
 VP_DEFINITION_GAP_CODES: FrozenSet[str] = frozenset({
     VP_DEFINITION_GAP_CODE_MISSING_TITLE,
@@ -195,6 +208,7 @@ VP_DEFINITION_GAP_CODES: FrozenSet[str] = frozenset({
     VP_DEFINITION_GAP_CODE_CI_ENTRY_ABSOLUTE_PATH,
     VP_DEFINITION_GAP_CODE_CI_ENTRY_SEMANTIC_MISMATCH,
     VP_DEFINITION_GAP_CODE_CODE_REVIEW_NO_REVIEW_TARGET,
+    VP_DEFINITION_GAP_CODE_REPO_CHECK_MISSING,
 })
 
 #: 增量新增的条目里，**原样**搬进新 VP 的可选字段（骨架之外的判据载荷）。
@@ -234,6 +248,12 @@ ADD_THROUGH_FIELDS: Tuple[str, ...] = (
     "execution_group",
     "ci_entry",
     "covers_paths",
+    # 2027-01-01：``checks`` 是 ``repo_check`` 的**判据载荷**（声明式检查
+    # 清单）—— 与 ``request`` 对 ``api_test``、``ci_entry`` 对 ``full_ci``
+    # 是同一类东西。不透传它，增量写下的检查清单落地即消失：落地的是一条
+    # 没有清单的空壳 ``repo_check``，被 :func:`vp_definition_gaps` 判成
+    # "缺 checks" —— 而增量 LLM 明明写了。
+    "checks",
     REPLACEMENT_FOR_FIELD,
 )
 
@@ -556,6 +576,17 @@ def vp_definition_gaps(
     # ci_entry 的 full_ci」，那条判据会一路跑到 schema 校验才被拒。
     if method == "api_test":
         gaps.extend(_api_test_assertion_gaps(vp))
+    elif method == "repo_check":
+        # 2027-01-01：``repo_check`` 的判定依据**就是**那份声明式检查清单。
+        # 没有清单，这条 VP 跑不出任何结论 —— 口径与
+        # ``verification_repo_check_runner.validate_vp`` 一致。
+        checks = vp.get("checks")
+        if not isinstance(checks, (list, tuple)) or not checks:
+            gaps.append(_gap(
+                VP_DEFINITION_GAP_CODE_REPO_CHECK_MISSING,
+                "repo_check 必须给出 checks"
+                "（声明式检查清单：冲突标记 / 两侧保留 / sha256 pin / 行号锚点 / 台账并集）",
+            ))
     elif method == "full_ci":
         # 整仓门禁的判定依据**就是**这条入口的退出码：没有入口，这条 VP
         # 跑不出任何结论 —— 与 ``verification_ci_runner.validate_vp`` 的
@@ -939,6 +970,7 @@ DELTA_SYSTEM_PROMPT = f"""你是资深测试架构师，负责维护一份**已�
    |---|---|---|
    | `api_test` | 1 | 打真实接口、按断言判定（框架执行，无 LLM） |
    | `code_review` | 1 | 代码审查，必须给出可核对的引用（citations） |
+   | `repo_check` | 1 | 机械可判的仓库判据（框架执行，无 LLM）：冲突标记 / 两侧保留 / sha256 pin / 行号锚点 / 台账并集 |
    | `ui_validation` | 1 | 浏览器实测单条交互 |
    | `e2e` | **2** | 真实浏览器跑完整链路 |
    | `full_ci` | **2** | 整仓门禁（lint + 全部测试），必须给 `ci_entry` 指向仓库自己的 CI 入口 |
@@ -1030,6 +1062,28 @@ DELTA_SYSTEM_PROMPT = f"""你是资深测试架构师，负责维护一份**已�
       的命令；数值阈值要写出处。
     - 「与 X 一致」必须写出权威源 X 和期望值，不能只写「与实际一致」。
 
+14. **判据能机械判的，写成 `repo_check`，不要写成 `code_review`**。
+    `repo_check` 由**框架自己**跑判据（无 LLM）：一条条断言成立就 PASSED，
+    任一条不成立就 FAILED，理由里写明「哪条断言 + 期望 vs 实测」。判据**全部**
+    机械可判时**必须**用 `repo_check`；只有一部分机械可判时，机械的那部分写成
+    `repo_check`，剩下模糊的那部分才另写一条 `code_review`。
+
+    `checks` 是一个数组，每条给一个 `kind`（只能取这五个）：
+
+    - `no_conflict_markers`：`paths`（缺省 = 整棵树）里不得出现冲突标记，
+      且 `git ls-files -u` 为空；
+    - `merge_keeps_both_sides`：`ours` / `merge` / `theirs` 三个 commit +
+      `paths` —— ours 相对 base 的新增行在 merge 里仍在，theirs 同理；
+    - `sha256_pin_equals`：`path` + `sha256` —— 实测摘要必须相等；
+    - `line_anchor_exists`：`path` + `line` + `contains`（该行必须包含的子串）；
+    - `ledger_union`：`path` + `entries`（或 `sides`）—— 账本里的条目集合必须
+      包含给定的那一份。
+
+    例：`"checks": [{{"kind": "no_conflict_markers", "paths": ["backend/verification.py"]}}]`
+
+    写成 `code_review` 的机械判据会白烧一整轮（审查要跑模型，几十分钟起步，
+    还可能被墙钟杀掉），而它要判的东西机器几秒钟就能判完。
+
 输出必须是**纯 JSON**（不要 markdown 代码块）：
 
 {{
@@ -1037,7 +1091,7 @@ DELTA_SYSTEM_PROMPT = f"""你是资深测试架构师，负责维护一份**已�
     {{
       "title": "验证点标题",
       "related_prd_criteria": "对应的验收标准 / 任务 id / 新行为说明",
-      "verification_method": "api_test|code_review|ui_validation|e2e|full_ci",
+      "verification_method": "api_test|code_review|repo_check|ui_validation|e2e|full_ci",
       "verification_phase": 1,
       "priority": "medium",
       "expected_result": "审查对象：tests/security/example.py —— 逐条判据写在这里",  // code_review 的形状：必须点名审查对象文件
@@ -1052,6 +1106,9 @@ DELTA_SYSTEM_PROMPT = f"""你是资深测试架构师，负责维护一份**已�
       "assertions": [                    // api_test 必填
         {{"name": "状态码", "status": 200}},
         {{"name": "响应类型是 JSON", "header": "content-type", "contains": "json"}}
+      ],
+      "checks": [                          // repo_check 必填：机械可判的判据
+        {{"kind": "no_conflict_markers", "paths": ["backend/verification.py"]}}
       ],
       "ci_entry": "bash scripts/ci_gate.sh",   // full_ci 必填
       "covers_paths": ["backend/prompts.py", "backend/verification/orchestrator.py"]  // 新增必填：逐条列出负责的具体文件（只写文件，不写目录）
@@ -1431,8 +1488,15 @@ def apply_delta(
                 # 读侧由 ``covers_path_not_a_file`` 判无效，fail closed）。
                 raw_covers = item[key]
                 if isinstance(raw_covers, (list, tuple, str)):
+                    covers = effective_covers_paths(normalise_prefix(raw_covers))
+                    # 2027-01-01：目录条目在这里**展开成文件**（唯一控制点：
+                    # ``verification_round_scope.expand_covers_to_files``）——
+                    # 增量是另一个能往计划里写范围的入口，不许它再写目录。
+                    # 给了 ``repo_root`` 才展开（没有树就答不出"这条是文件
+                    # 还是目录"）；给不出时原样留着，读侧照旧按"不是文件"拒
+                    # 复用（fail closed）。
                     vp[key] = list(
-                        effective_covers_paths(normalise_prefix(raw_covers))
+                        expand_covers_to_files(covers, project_root=repo_root)
                     )
                     continue
             vp[key] = item[key]

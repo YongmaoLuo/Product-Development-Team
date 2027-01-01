@@ -2119,6 +2119,8 @@ class TerminalDecisionJudge:
             "assertions（非空数组，json_path 必须以 $ 开头）；\n"
             f"     打 /api/* 的请求必须带仓库强制的守卫头：{guard}；\n"
             "   - full_ci 必须带 ci_entry（整仓门禁的入口）；\n"
+            "   - repo_check 必须带 checks（声明式检查清单：冲突标记 / 两侧保留 / "
+            "sha256 pin / 行号锚点 / 台账并集）；\n"
             "   - ui_validation 必须带 target_url；\n"
             f"   - {phase_two} 只能落在 Phase 2"
             "（verification_phase: 2），其余默认 1。\n"
@@ -2245,7 +2247,7 @@ class TerminalDecisionJudge:
                 '"keep": [{"id": "<VP-0NN>", "reason": "<为什么这条判据仍然成立>"}], '
                 '"add": [{"title": "<验证点标题>", '
                 '"related_prd_criteria": "<对应的验收标准 / 依据>", '
-                '"verification_method": "<api_test|code_review|ui_validation|e2e|full_ci>", '
+                '"verification_method": "<api_test|code_review|repo_check|ui_validation|e2e|full_ci>", '
                 '"verification_phase": 1, "priority": "<high|medium|low>", '
                 '"expected_result": "<判据正文，一条条可判定>", '
                 '"reason": "<为什么新增它>", '

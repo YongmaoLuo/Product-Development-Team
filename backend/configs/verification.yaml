@@ -32,6 +32,11 @@ execution:
     # ``ci_timeout_seconds``，不是这一层。
     e2e: 3600                # 1-hour cap
     full_ci: 3600            # 1-hour cap
+    # 2027-01-01：``repo_check`` 的判据由框架自己跑
+    # （``verification_repo_check_runner``），没有子 agent 会卡住 —— 不需要
+    # ``ui_validation`` / ``e2e`` 那套收窄的预算，与 ``api_test`` / ``full_ci``
+    # 同为扁平一小时。
+    repo_check: 3600         # 1-hour cap
 
   # 2026-10-13: ``parallelism_cap`` is REMOVED, and this is the hole it
   # left.
