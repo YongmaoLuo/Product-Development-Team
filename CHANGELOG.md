@@ -1302,6 +1302,44 @@ and this project adheres to
   nothing to answer.
 
 ### 判定语义变更
+- **A plan's verification round budget is derived from how many verification
+  points it has (`backend/verification_round_budget.py`,
+  `backend/verification_loop.py`, `backend/routes/verification.py`,
+  `backend/server.py`).**
+  How many rounds a verification needs is strongly correlated with how many
+  verification points (VPs) the plan has: over 147 historical plans the
+  cumulative round count fits `cum = 0.537 × n_vps − 5.2` (R² = 0.67), while
+  the task count explains much less (R² = 0.53) and the code-line count
+  almost nothing (R² = 0.19) — and the line count is not even knowable when
+  a plan starts. A flat budget of 4 rounds covered only 44% of those plans;
+  the rest were cut off before they converged.
+  **The budget is derived now, and the formula has one control point.**
+  `max(4, ceil(0.75 × n_vps))` lives in `rounds_for_vp_count` in
+  `backend/verification_round_budget.py` — a leaf module (json / pathlib /
+  typing only) that reads the plan's own `verification_plan.json` and
+  computes without writing anything.
+  **Starting derives from the whole plan.** A plan that has never been
+  budgeted gets its budget from its VP **total** when it starts: the manual
+  `/start` route (`backend/routes/verification.py`) derives it there, and the
+  automatic entry `_run_auto_verification_loop` (`backend/verification_loop.py`)
+  derives it through `_resolve_verification_max_rounds` whenever the caller
+  names no budget — that automatic entry is the one that matters in
+  production. A plan that already carries a budget keeps it: an explicit
+  `max_rounds` is the plan's own contract and is used as given.
+  **Resetting derives from the work that is left.** `/reset` and
+  `/reset_rounds` (`backend/routes/verification.py`) re-derive the budget
+  from the number of verification points that have **not** passed yet — only
+  `status == "PASSED"` counts as resolved, and the unresolved set is the
+  union of the plan's VP list and the report's results. A plan with 33 VPs
+  of which 31 have passed gets 4 rounds, not another 25 rounds of work it
+  does not need. The re-derivation reads the report **before** the hard
+  reset deletes it. What stays immutable is the request's own
+  `new_max_rounds`: it is accepted only when it equals the plan's current
+  budget.
+  **Nothing to derive from means the old default stands.** If the VP list
+  cannot be read (no `verification_plan.json` yet, a malformed file), a start
+  falls back to `DEFAULT_MAX_VERIFICATION_ROUNDS` (`backend/server.py`) and
+  a reset keeps the budget the plan already had.
 - **A python interpreter's `-c` payload is code, not a repo path
   (`backend/verification_ci_runner.py`).**
   An `e2e_kind: "command"` verification point whose `entry_command` reads
@@ -5417,10 +5455,10 @@ half the readers never see.*
     (`c8acd284f0ee46ca0c9cb868a982f23e37bcd428b422f77bf555eb8e98235624`;
     the value the branch's approved state carried when this merge landed was
     `1ab0496a2b62d113bbf746cf092ce17831dbe88ccfcfeeae93f935b93ffb40ca`) at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3676`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3691`
     — the `FROZEN_WRITE_PATH_SURFACE_SHA256` entry for
     `backend/state_machine/repositories/verification_repository.py` — and at
-    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3785`
+    `backend/tests/static_gates/test_verification_mode_scope_gates.py:3800`
     — the `FROZEN_VERIFICATION_REPOSITORY_SURFACE_SHA256` entry for the same
     file — so `test_write_path_surface_is_frozen` and
     `test_verification_repository_surface_is_frozen` are green today — the

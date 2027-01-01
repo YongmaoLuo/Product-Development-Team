@@ -903,7 +903,33 @@ SNAPSHOT_PATH = _TESTS_DIR / "openapi_snapshot.json"
 #:
 #: 实测（本次）：快照文件规范形式的指纹 `6e7ec6e0…`，与线上 app 实际发布的
 #: schema（``openapi_snapshot()``）的指纹相同、schema 逐项零差异。
-BASELINE_FINGERPRINT = "6e7ec6e0c1a18fd17bc618d740f82e92324d995253a1fafdb3c4c1f352a36137"
+#:
+#: 2027-01-01（验证轮预算按 VP 数推导 / 本分支）：本指纹**重新钉过一次**，与
+#: ``openapi_snapshot.json`` 在**同一个 commit** 内更新。重新钉的理由是
+#: 本次批准的 HTTP 面变更 —— **只有描述文字**变了：
+#:
+#:   * ``POST /api/verification/{plan_id}/reset`` 与
+#:     ``POST /api/verification/{plan_id}/reset_rounds`` —— 两条路由的
+#:     ``description``：预算不再是「计划一生不变的那个数」，而是 reset 时
+#:     按「还没 PASSED 的验证点数量」重算出来的。
+#:   * ``components.schemas.ResetRoundsRequest.description`` 与
+#:     ``components.schemas.ResetVerificationRequest.description`` —— 同一
+#:     件事的请求模型说明。
+#:
+#: 差异经**逐条**核对（逐叶比对，两棵 schema 树）：
+#:
+#:   * **路径集合**：**增 0 删 0** —— 一个端点都没多、都没少。
+#:   * **方法**：**增 0 删 0**。
+#:   * **请求体 / 响应 / 字段 / 类型**：**逐项相等** —— ``components`` 里
+#:     变了的只有上面那两条 ``description``，没有一个字段增删。
+#:   * **变的叶子一共 4 个**，全部是 ``description`` 字符串。
+#:
+#: 这是一次**描述**变更，不是契约的形状变更 —— 与 2026-11-21 那次
+#: （停止语义改写）同一条路：docstring 是发布出去的描述文字。
+#:
+#: 实测（本次）：快照文件规范形式的指纹 `3f3ac6eb…`，与线上 app 实际发布的
+#: schema（``openapi_snapshot()``）的指纹相同、schema 逐项零差异。
+BASELINE_FINGERPRINT = "3f3ac6eb62a2d17600b69c39e963f70c4b461bff0906d5a76bd29e43789ea808"
 
 #: The capture runs in its own process so the schema is the one a clean
 #: start produces: debug routes off, no schema cache carried over from

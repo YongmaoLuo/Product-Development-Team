@@ -115,6 +115,13 @@ import quota_resume
 # and the stage marks have to be visible to the heartbeat's stall check,
 # which lives in another module of the same process.
 import verification_round_stage
+# 2027-01-01: the verification round budget's single control point.  The
+# budget is DERIVED from how many verification points the plan has
+# (``max(4, ceil(0.75 x n_vps))``) instead of being the fixed 4 — the
+# fixed 4 covered only 44% of the plans in the historical sample.  The
+# module is a leaf (json / pathlib / typing only, no ``server`` import),
+# so a top-level import carries no cycle risk.
+import verification_round_budget
 # 2026-12-30: the cross-round infra retry ledger, and the failure class
 # it is about.  The ledger is the book of "how many times has the
 # environment eaten this point"; the ``retry_more`` answer a human gives
@@ -17178,7 +17185,65 @@ def _resolve_auto_start_round(
         return 1, False
 
 
-def _run_auto_verification_loop(plan_id: str, plan_dir: Path, project_dir: Path, max_rounds: int = _server.DEFAULT_MAX_VERIFICATION_ROUNDS, tool: Optional[str] = None, start_round: Optional[int] = None, resumed: Optional[bool] = None) -> _VerificationLoopOutcome:
+def _resolve_verification_max_rounds(
+    plan_id: str,
+    plan_dir: Any,
+    max_rounds: Optional[int],
+) -> int:
+    """The round budget this run uses, derived when the caller named none.
+
+    2027-01-01: the budget used to be the fixed
+    ``_server.DEFAULT_MAX_VERIFICATION_ROUNDS`` (4) whenever the caller did
+    not name one.  That default covered only 44% of the plans in the
+    historical sample — the rest were cut off before they converged — so
+    the budget is **derived** from how many verification points the plan
+    has (``max(4, ceil(0.75 x n_vps))``, see
+    :mod:`verification_round_budget`).
+
+    Three answers, in this order:
+
+    * an explicit ``max_rounds`` is used as given — the caller has
+      already made the decision (the manual ``/start`` endpoint derives
+      its own budget and hands it over);
+    * otherwise the budget is derived from the plan's VP count;
+    * when the VP list cannot be read (no ``verification_plan.json`` yet,
+      a malformed file) there is nothing to derive from, and the old
+      default stands.
+
+    The answer is logged: which budget this plan got, and whether it was
+    derived.  A budget nobody can explain is a budget nobody can audit.
+
+    ``plan_dir`` is the plan's own directory — the one that holds
+    ``verification_plan.json``.
+    """
+    if max_rounds is not None:
+        resolved = int(max_rounds)
+        derived = False
+    else:
+        derived_budget = None
+        try:
+            derived_budget = verification_round_budget.derived_max_rounds(
+                plan_dir, unresolved_only=False,
+            )
+        except Exception:  # noqa: BLE001 — 推导不出来就用缺省预算，循环照跑
+            _server.logger.exception(
+                "[verification-budget] the budget of plan %s could not be "
+                "derived", plan_id,
+            )
+        derived = derived_budget is not None
+        resolved = (
+            derived_budget
+            if derived_budget is not None
+            else int(_server.DEFAULT_MAX_VERIFICATION_ROUNDS)
+        )
+    _server.logger.info(
+        "[verification-budget] plan=%s max_rounds=%d (derived=%s)",
+        plan_id, resolved, derived,
+    )
+    return resolved
+
+
+def _run_auto_verification_loop(plan_id: str, plan_dir: Path, project_dir: Path, max_rounds: Optional[int] = None, tool: Optional[str] = None, start_round: Optional[int] = None, resumed: Optional[bool] = None) -> _VerificationLoopOutcome:
     """Thin lifecycle wrapper around :func:`_run_auto_verification_loop_inner`.
 
     The inner loop has a dozen ``return`` paths (passed, failed,
@@ -17224,6 +17289,15 @@ def _run_auto_verification_loop(plan_id: str, plan_dir: Path, project_dir: Path,
     :func:`_run_auto_verification_loop_inner`).  It is what a caller
     that resolved the round itself knows and the entry cannot work out
     on its own.
+
+    2027-01-01: ``max_rounds`` defaults to ``None`` — "the caller named
+    no budget".  The budget is then DERIVED from the plan's
+    verification-point count by
+    :func:`_resolve_verification_max_rounds` (and the derived value is
+    handed to the inner loop as an explicit number).  The automatic entry
+    in ``routes/execution.py`` names no budget, and it is the entry that
+    matters in production: it used to run every plan against the fixed
+    4, which covers only 44% of the plans in the historical sample.
     """
     outcome = _VerificationLoopOutcome()
     owner_token = _server._new_service_owner_token("verification_loop")
@@ -17264,10 +17338,27 @@ def _run_auto_verification_loop(plan_id: str, plan_dir: Path, project_dir: Path,
     # the token (and not the handle) can still say which generation it
     # belongs to.
     _mint_round_generation(plan_id, round_token)
+    # 2027-01-01: the budget this round runs with.  A caller that named
+    # one keeps it (the manual ``/start`` endpoint derives its own and
+    # hands it over); a caller that named none — the automatic entry in
+    # ``routes/execution.py`` is the one that matters in production —
+    # gets a budget DERIVED from the plan's verification-point count.
+    #
+    # The budget is resolved HERE, after the lease was taken, so the
+    # refusal path above (another live round owns this plan) does not
+    # claim a budget for a round that never ran.  The resolved value is
+    # handed to the inner loop as an explicit number, so the inner loop
+    # derives nothing a second time.
+    #
+    # It is resolved INSIDE the ``try`` below, so a resolution that dies
+    # still closes the round and gives the plan back.
     try:
+        resolved_max_rounds = _resolve_verification_max_rounds(
+            plan_id, plan_dir, max_rounds,
+        )
         _server._run_auto_verification_loop_inner(
             plan_id, plan_dir, project_dir,
-            max_rounds=max_rounds, tool=tool, start_round=start_round,
+            max_rounds=resolved_max_rounds, tool=tool, start_round=start_round,
             outcome=outcome,
             round_token=round_token,
             resumed=resumed,
@@ -18867,7 +18958,7 @@ def _demote_stale_round_to_pending(
     )
 
 
-def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir: Path, max_rounds: int = _server.DEFAULT_MAX_VERIFICATION_ROUNDS, tool: Optional[str] = None, start_round: Optional[int] = None, outcome: Optional[_VerificationLoopOutcome] = None, round_token: str = "", resumed: Optional[bool] = None):
+def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir: Path, max_rounds: Optional[int] = None, tool: Optional[str] = None, start_round: Optional[int] = None, outcome: Optional[_VerificationLoopOutcome] = None, round_token: str = "", resumed: Optional[bool] = None):
     """Run verification loop automatically after execution completes.
 
     Handles the full verification-repair-retry cycle without user intervention:
@@ -18880,6 +18971,14 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
     registering the run in ``_verification_state`` so that
     ``GET /api/verification/{plan_id}/status`` and ``HeartbeatMonitor`` can
     observe it and prevent duplicate auto-starts.
+
+    ``max_rounds`` defaults to ``None`` (2027-01-01) — "no budget was
+    named".  The budget is then DERIVED from the plan's verification-point
+    count by :func:`_resolve_verification_max_rounds`.  The wrapper
+    (:func:`_run_auto_verification_loop`) resolves it first and hands the
+    number over, so this entry only derives for a caller that reaches the
+    loop body directly — which is why the resolution is here as well and
+    not only in the wrapper.
 
     ``start_round`` lets callers (typically the manual ``/start`` endpoint)
     enter the loop at a round other than 1 — e.g. ``start_round=2`` will
@@ -18928,6 +19027,19 @@ def _run_auto_verification_loop_inner(plan_id: str, plan_dir: Path, project_dir:
     older callers that pass nothing keep their old behaviour.
     """
     from datetime import datetime
+
+    # 2027-01-01: the budget this loop runs with.  ``None`` means the
+    # caller named none — the automatic entry in ``routes/execution.py``
+    # is exactly that caller, and it is the entry that matters in
+    # production.  The budget is then derived from the plan's
+    # verification-point count; a caller that named one keeps it.
+    #
+    # The wrapper resolves this too and hands the number over, so the two
+    # entry points cannot disagree about the budget — and this line is
+    # what covers a caller that reaches the loop body directly.
+    max_rounds = _resolve_verification_max_rounds(
+        plan_id, plan_dir, max_rounds,
+    )
 
     if outcome is None:
         outcome = _VerificationLoopOutcome()

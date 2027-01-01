@@ -81,6 +81,12 @@ from verification_judged_results import (
 # 不变，但「这个文件叫什么」不再有两份抄写）。
 from plan_artifacts import BRANCH_VERIFICATION, MACHINE_PLAN_FILENAME, detect
 
+# 2027-01-01：验证轮预算的**唯一控制点**。预算是按验证点（VP）数量推导的
+# （``max(4, ceil(0.75 × n_vps))``），不是固定 4 —— 固定 4 只覆盖 44% 的
+# 计划。``verification_round_budget`` 是叶子模块（只依赖 json / pathlib /
+# typing），所以这里可以安全地模块级导入。
+import verification_round_budget  # noqa: E402
+
 # 2026-12-27: 「结束的计划不是还在验证」——读侧的那一半。写侧在
 # ``state_authority``，读侧在 ``plan_state`` 的这一份纯规则里；两边用的是
 # 同一份规则，所以一次读与一次写不会对同一条计划说出两个答案。
@@ -3484,15 +3490,34 @@ def start_verification(
         # round to run plus whether this start is a resume.
         next_round, resumed = _resolve_start_round(current, _checkpoint)
 
-        # Implicit budget: keep the plan's own, else the project default.
+        # Implicit budget: keep the plan's own, else derive it from the
+        # plan's verification-point count, else the project default.
         max_rounds = requested_max_rounds
         if max_rounds is None:
             _plan_budget = current.get("max_rounds") if current else None
-            max_rounds = (
-                int(_plan_budget)
-                if isinstance(_plan_budget, int) and _plan_budget > 0
-                else _server.DEFAULT_MAX_VERIFICATION_ROUNDS
-            )
+            if isinstance(_plan_budget, int) and _plan_budget > 0:
+                # The plan already carries a budget — it is the plan's own
+                # contract and this path does not touch it.
+                max_rounds = int(_plan_budget)
+            else:
+                # 2027-01-01: a plan that has never been budgeted gets a
+                # budget DERIVED from how many verification points it has
+                # (``max(4, ceil(0.75 × n_vps))``).  The old fixed default
+                # of 4 covered only 44% of the plans in the historical
+                # sample — the rest were cut off before they converged.
+                #
+                # The derivation reads the plan's own VP list
+                # (``verification_plan.json``).  When that list cannot be
+                # read (no plan yet, a malformed file) there is nothing to
+                # derive from, and the old default stands.
+                _derived_budget = verification_round_budget.derived_max_rounds(
+                    plan_dir, unresolved_only=False,
+                )
+                max_rounds = (
+                    _derived_budget
+                    if _derived_budget is not None
+                    else _server.DEFAULT_MAX_VERIFICATION_ROUNDS
+                )
         # 2026-08-25: ceiling check. Without this guard, repeated
         # ``POST /start`` invocations (or a single retry after the
         # engine silently bumped the round inside ``_run_auto_verification_loop``)
@@ -3515,8 +3540,9 @@ def start_verification(
                     ),
                     "action": (
                         "POST /api/verification/{plan_id}/reset_rounds "
-                        "to reset the round counter (max_rounds is immutable, "
-                        "so the plan gets a fresh batch of max_rounds rounds)."
+                        "to reset the round counter (the budget is re-derived "
+                        "from the verification points that have not passed "
+                        "yet, so the plan gets a fresh batch of rounds)."
                     ),
                 },
             )
@@ -4630,8 +4656,14 @@ def reset_verification(
                                  ``clear_root_cause_chain``
     ===========================  ===============================================
 
-    ``max_rounds`` is NOT touched — it is the plan's immutable budget
-    (see :class:`ResetRoundsRequest`).
+    2027-01-01: ``max_rounds`` is **re-derived**, not left alone.  The
+    budget is a function of the work that is left: it is
+    ``max(4, ceil(0.75 × n_unresolved))`` where ``n_unresolved`` is the
+    number of verification points that have **not** passed yet.  A plan
+    with 33 VPs of which 31 have passed gets a budget of 4 — not another
+    25 rounds of work it does not need.  The derivation reads the report
+    **before** ``clear_artifacts`` deletes it; when neither the VP list
+    nor the report can be read, the plan keeps the budget it already had.
 
     2026-12-22 (VP-028): the release ledger is NOT cleared either.
     ``executor_state["released_rounds"]`` is the audit trail of the
@@ -4801,8 +4833,25 @@ def reset_verification(
             )
 
         row = verification.current(plan_id) or {}
-        max_rounds = int(
+        old_max_rounds = int(
             row.get("max_rounds") or _server.DEFAULT_MAX_VERIFICATION_ROUNDS
+        )
+        # 2027-01-01: the budget is RE-DERIVED from the verification points
+        # that have not passed yet — ``max(4, ceil(0.75 × n_unresolved))``.
+        # A plan with 33 VPs of which 31 have passed gets a budget of 4, not
+        # another 25 rounds of work it does not need.
+        #
+        # This is computed **here**, before the disk artifacts are cleared
+        # below: ``clear_artifacts`` deletes ``verification_report.json``,
+        # and the report is where the verdicts live.  Read it after the
+        # deletion and every plan looks unresolved.
+        derived_budget = verification_round_budget.derived_max_rounds(
+            plan_dir, unresolved_only=True,
+        )
+        # No data (no VP list, no report) → the plan keeps the budget it
+        # already had.
+        max_rounds = (
+            derived_budget if derived_budget is not None else old_max_rounds
         )
         if req.restart_at_round > max_rounds:
             raise HTTPException(
@@ -4811,8 +4860,11 @@ def reset_verification(
                     "error": "restart_round_above_cap",
                     "detail": (
                         f"restart_at_round={req.restart_at_round} exceeds the "
-                        f"plan's immutable max_rounds={max_rounds}"
+                        f"plan's max_rounds={max_rounds} (the budget "
+                        f"re-derived from the verification points that have "
+                        f"not passed yet)"
                     ),
+                    "max_rounds": max_rounds,
                 },
             )
 
@@ -4883,6 +4935,27 @@ def reset_verification(
         summary["cleared"]["verification_phase_reset"] = phase_reset
         summary["max_rounds"] = max_rounds
         summary["restart_at_round"] = req.restart_at_round
+
+        # 2027-01-01: the re-derived budget has to reach the mirrors that
+        # answer "how many rounds does this plan have".  The authoritative
+        # row was already rewritten above; the plan-state mirror is what the
+        # card builder and the status fallback read.
+        #
+        # The in-memory record is usually gone by now — this route drops
+        # the legacy entry on purpose (a hard reset throws the round's
+        # in-memory state away) — so the write is conditional, exactly like
+        # in ``reset_rounds``: a plan that still has an entry gets the new
+        # budget, a plan that does not is read from the row / plan-state.
+        v_state = _server._legacy_round_record(plan_id)
+        if v_state is not None:
+            v_state["verification_max_rounds"] = max_rounds
+        try:
+            _server.PlanState(plan_dir).set_verification_max_rounds(max_rounds)
+        except Exception:  # noqa: BLE001 — the row is the authority
+            _server.logger.exception(
+                "[reset] the plan-state mirror of the budget could not be "
+                "written plan=%s", plan_id,
+            )
 
         # --- pending repair tasks ----------------------------------------
         # Local name kept aligned with the response key below (which is
@@ -5033,8 +5106,10 @@ def reset_verification(
 
     _server.logger.warning(
         "[reset] plan=%s hard-reset to verification, restart at round %d "
-        "(artifacts removed=%d, superseded tasks=%d, force=%s)",
+        "(artifacts removed=%d, superseded tasks=%d, force=%s, "
+        "budget %d -> %d)",
         plan_id, req.restart_at_round, len(removed), len(superseded), req.force,
+        old_max_rounds, max_rounds,
     )
     return summary
 
@@ -5045,22 +5120,33 @@ def reset_rounds(plan_id: str, req: _server.ResetRoundsRequest):
 
     Name (2026-09-16)
     -----------------
-    Renamed from ``reset_max_rounds`` because it never touched
+    Renamed from ``reset_max_rounds`` because it did not touch
     ``max_rounds``: it resets the round **counter**. See
-    :class:`ResetRoundsRequest`.
+    :class:`ResetRoundsRequest`.  (2027-01-01: the budget IS re-derived
+    here now — but it is re-derived from the plan's own verification
+    points, not set by the caller; the name still says what the
+    operator asks for.)
 
     Semantics (2026-09-14 — inverted from the original)
     -----------------------------------------------------------------
-    * The plan's ``max_rounds`` is **immutable**: it is the budget the
-      plan was set up with. Raising it makes rounds unbounded (the
+    * 2027-01-01: the plan's ``max_rounds`` is **re-derived**, not
+      immutable.  The budget is a function of the work that is left:
+      ``max(4, ceil(0.75 × n_unresolved))``, where ``n_unresolved`` is
+      the number of verification points that have **not** passed yet.  A
+      plan with 33 VPs of which 31 have passed gets a budget of 4 — not
+      another 25 rounds of work it does not need.  It used to be frozen
+      for the life of the plan, and raising it was refused (the
       2026-08-25 incident: an operator lifted the cap and the counter
-      together and round 6 ran for 47 minutes); lowering it silently
-      rewrites the plan's setup contract. Any ``new_max_rounds`` that
-      differs from the current cap is refused.
+      together and round 6 ran for 47 minutes).
+    * The request's ``new_max_rounds`` field is still **immutable**: it
+      is accepted only when it equals the plan's current budget, and any
+      other value is refused with 400 ``max_rounds_immutable``.  The
+      budget moves on its own (from the verification points), not by
+      request.
     * What this endpoint DOES is reset the round **counter** — the thing
       the ``/start`` ceiling check compares against the cap. With user
       authorization the operator can hand the plan a fresh batch so the
-      auto-loop iterates up to ``max_rounds`` more times.
+      auto-loop iterates up to the (re-derived) budget more times.
 
     Body::
 
@@ -5073,13 +5159,14 @@ def reset_rounds(plan_id: str, req: _server.ResetRoundsRequest):
     the counter resets to 1 and the next ``/start`` iterates from there.
     It is stored internally as completed-rounds =
     ``value - 1`` so ``/start`` begins exactly at that round, and it may
-    not exceed the immutable cap (there is no round 4 of a 3-round
+    not exceed the plan's budget (there is no round 4 of a 3-round
     budget).
 
     Side effects: the counter is written to ``plan_verification.round``
     (verdicts / runtime state survive — a reset is about budget, not
     about wiping progress), the row is left ``pending`` with no stop
-    reason, and the in-memory state is re-synced so the next ``/start``
+    reason, the budget is re-derived and written alongside the counter,
+    and the in-memory state is re-synced so the next ``/start``
     is admitted instead of 409-ing on a stale "already running" flag.
 
     Terminal-plan guard (2026-12-24): a plan whose phase is ``completed``
@@ -5160,7 +5247,10 @@ def reset_rounds(plan_id: str, req: _server.ResetRoundsRequest):
         except Exception:
             original_max_rounds = _server.DEFAULT_MAX_VERIFICATION_ROUNDS
 
-        # --- 2026-09-14: the cap is immutable; the COUNTER is what we reset.
+        # --- 2026-09-14: the caller's ``new_max_rounds`` is immutable;
+        # the COUNTER is what we reset.  The budget itself is re-derived
+        # below (2027-01-01) — but it is re-derived from the plan's own
+        # verification points, never from the request.
         if (
             req.new_max_rounds is not None
             and req.new_max_rounds != original_max_rounds
@@ -5171,15 +5261,29 @@ def reset_rounds(plan_id: str, req: _server.ResetRoundsRequest):
                     "error": "max_rounds_immutable",
                     "detail": (
                         f"max_rounds is the plan's budget and cannot be "
-                        f"changed (requested {req.new_max_rounds}, plan's is "
-                        f"{original_max_rounds}). This endpoint resets the "
-                        f"round COUNTER instead — send "
+                        f"changed by request (requested {req.new_max_rounds}, "
+                        f"plan's is {original_max_rounds}). This endpoint "
+                        f"resets the round COUNTER instead — send "
                         f"{{\"reset_round_to\": 1}} for a fresh batch of "
-                        f"{original_max_rounds} rounds."
+                        f"rounds."
                     ),
                     "max_rounds": original_max_rounds,
                 },
             )
+
+        # 2027-01-01: the budget is re-derived from the verification points
+        # that have **not** passed yet — ``max(4, ceil(0.75 × n_unresolved))``.
+        # A plan with 33 VPs of which 31 have passed gets a budget of 4, not
+        # another 25 rounds of work it does not need.
+        #
+        # No data (no VP list, no report) → the plan keeps the budget it
+        # already had.
+        derived_budget = verification_round_budget.derived_max_rounds(
+            plan_dir, unresolved_only=True,
+        )
+        new_budget = (
+            derived_budget if derived_budget is not None else original_max_rounds
+        )
 
         # 2026-09-15: ``reset_round_to`` is the
         # 1-based round number the iteration RESTARTS at (a reset to 1 →
@@ -5189,33 +5293,35 @@ def reset_rounds(plan_id: str, req: _server.ResetRoundsRequest):
         restart_at_round = (
             req.reset_round_to if req.reset_round_to is not None else 1
         )
-        if restart_at_round > original_max_rounds:
+        if restart_at_round > new_budget:
             raise HTTPException(
                 400,
                 {
                     "error": "reset_round_to_exceeds_cap",
                     "detail": (
                         f"cannot restart at round {restart_at_round}: the "
-                        f"plan's budget is {original_max_rounds} rounds and "
-                        f"the cap is immutable. Send "
-                        f"{{\"reset_round_to\": {original_max_rounds}}} to "
+                        f"plan's budget is {new_budget} rounds (re-derived "
+                        f"from the verification points that have not passed "
+                        f"yet). Send "
+                        f"{{\"reset_round_to\": {new_budget}}} to "
                         f"use the last round of the budget."
                     ),
-                    "max_rounds": original_max_rounds,
+                    "max_rounds": new_budget,
                 },
             )
         round_target = max(0, restart_at_round - 1)
-        # Reset the counter (not the cap) and leave the row ``pending``:
-        # nothing runs until ``/start`` admits the next round.
+        # Reset the counter (and write the re-derived budget alongside it)
+        # and leave the row ``pending``: nothing runs until ``/start``
+        # admits the next round.
         try:
             verification.reset_round_counter(
-                plan_id, round_n=round_target, max_rounds=original_max_rounds,
+                plan_id, round_n=round_target, max_rounds=new_budget,
             )
         except AttributeError:
             # Older repository (pre-2026-09-14): fall back to the two
             # steps the new method wraps.
             verification.init_round(
-                plan_id, round_n=round_target, max_rounds=original_max_rounds,
+                plan_id, round_n=round_target, max_rounds=new_budget,
             )
 
         # Re-sync the in-memory view: without this the next ``/start`` is
@@ -5225,14 +5331,14 @@ def reset_rounds(plan_id: str, req: _server.ResetRoundsRequest):
         v_state = _server._legacy_round_record(plan_id)
         if v_state is not None:
             v_state["verification_round"] = round_target
-            v_state["verification_max_rounds"] = original_max_rounds
+            v_state["verification_max_rounds"] = new_budget
             v_state["verification_status"] = "pending"
             v_state["stop_reason"] = None
             v_state["updated_at"] = datetime.now().isoformat()
         # The plan-state mirror keeps its own copy for the card builder.
         try:
             _server.PlanState(plan_dir).set_verification_max_rounds(
-                original_max_rounds
+                new_budget
             )
         except Exception:
             pass
@@ -5243,8 +5349,9 @@ def reset_rounds(plan_id: str, req: _server.ResetRoundsRequest):
             pass
     _server.logger.info(
         "[reset_round_counter] plan=%s restart at round %d (stored counter %d; "
-        "cap %d unchanged by operator)",
-        plan_id, restart_at_round, round_target, original_max_rounds,
+        "budget %d -> %d)",
+        plan_id, restart_at_round, round_target,
+        original_max_rounds, new_budget,
     )
     return {
         "plan_id": plan_id,
@@ -5253,11 +5360,11 @@ def reset_rounds(plan_id: str, req: _server.ResetRoundsRequest):
         # 1-based round number the next /start begins iterating at —
         # the operator-facing number ("重置回 N").
         "restart_at_round": restart_at_round,
-        "rounds_remaining": original_max_rounds - round_target,
-        "max_rounds": original_max_rounds,
+        "rounds_remaining": new_budget - round_target,
+        "max_rounds": new_budget,
         # Backward-compat field: older callers read this key. It is the
-        # plan's cap, i.e. unchanged.
-        "new_max_rounds": original_max_rounds,
+        # plan's budget — the one this reset just installed.
+        "new_max_rounds": new_budget,
     }
 
 
