@@ -99,6 +99,7 @@ from task_workspace import (
     revert_workspace_patch,
     workspace_patch,
 )
+from base_drift import is_base_merge_task_description
 from usage_registry import plan_usage_context
 from utils.process import kill_process_group
 from task_manager import TaskManager, CycleInTaskGraph
@@ -14767,6 +14768,49 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         previous = self._active_workspace()
         if previous is not None:
             previous.destroy()
+        # A base merge is not a set of edited files: its deliverable is a
+        # MERGE COMMIT — a commit with two parents, the second one the
+        # base — and the round's probe asks whether the base is an
+        # ANCESTOR of HEAD.  A private copy cannot carry that: the copy's
+        # change set comes back as a patch, and a patch applied to the
+        # project tree produces an ordinary one-parent commit, so the
+        # ancestry the probe asks about is gone.  The task then never
+        # satisfies its own probe, the round writes the same repair task
+        # again, and the run walks into the repeated-failure guard.
+        #
+        # So this task runs in the project tree, where its own
+        # `git merge --no-ff` produces a real merge commit — the way it
+        # ran before the per-attempt copy existed.
+        if is_base_merge_task_description(
+            getattr(task, "description", "") or ""
+        ):
+            workspace = TaskWorkspace(
+                task_id=getattr(task, "id", "") or "",
+                attempt=attempt,
+                enabled=False,
+                reason=(
+                    "base merge task runs in the project directory: its "
+                    "deliverable is a merge commit, which a patch cannot "
+                    "carry"
+                ),
+            )
+            if self.logger:
+                self.logger.info(
+                    "task_workspace_skipped_base_merge",
+                    (
+                        f"Task [{getattr(task, 'id', '')}] attempt "
+                        f"{attempt} runs in the project directory: "
+                        "base merge task runs in the project directory"
+                    ),
+                    task_id=getattr(task, "id", ""),
+                    data={"attempt": attempt, "reason": workspace.reason},
+                )
+            log.info(
+                "task_workspace_skipped_base_merge: %s",
+                "base merge task runs in the project directory",
+            )
+            _ATTEMPT_STATE.workspace = workspace
+            return workspace
         # The copy is made of the AGENT's project tree, and so is the
         # landing back into it and the checkpoint commit that records
         # the landing.  All three have to name the same tree: the

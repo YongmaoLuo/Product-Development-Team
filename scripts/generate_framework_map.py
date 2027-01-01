@@ -1229,7 +1229,7 @@ def build_facts(
                 "note": (
                     "一轮 = first_pass + 至多一次 recheck；core 层全绿才进 final gate。"
                     "失败生成修复任务（repair-r{N}-/RP-*），交回执行轮；"
-                    "验证侧只生成、不执行修复（backend/agent.py:2849、2872）。"
+                    "验证侧只生成、不执行修复（backend/agent.py:2850、2873）。"
                 ),
             }
         )
@@ -1280,7 +1280,7 @@ def build_facts(
             },
         ],
         "exec-completion": [
-            {"label": "权威判据", "value": "pytest 退出码", "source": "backend/agent.py:9951"},
+            {"label": "权威判据", "value": "pytest 退出码", "source": "backend/agent.py:9952"},
         ],
         "exec-split": [
             {"label": "修复期每轮最多拆分 VP", "value": split_rounds, "source": "backend/vp_split.py:65"},

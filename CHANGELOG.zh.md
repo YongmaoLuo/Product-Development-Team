@@ -11,6 +11,20 @@
 
 ### 新增
 
+- **base 合并类 repair 任务改回在项目目录里跑，合并提交因此活了下来
+  （`backend/agent.py`、`backend/base_drift.py`）。**
+  base 合并任务的交付物不是一批改过的文件，而是一个**合并提交** —— 有两个父提交、
+  第二个是 base 的那种提交 —— 这一轮的探针问的是 base 是不是 HEAD 的**祖先**
+  （`git merge-base --is-ancestor <base> HEAD`）。每个 attempt 各自一份的项目树私有
+  副本承载不了这件事：副本的改动集是以 patch 的形式落回项目树的，而 patch 落到项目
+  树上只会产生一个普通的单父提交 —— 探针要问的那条祖先关系就这么没了。探针于是永远
+  不绿，这一轮又生成一条同标题的修复任务，运行撞上重复失败保护，计划被判失败
+  （生产现场：base 合并落成 `ff1f898d` —— 一个单父提交，祖先核验为 false）。
+  **base 合并任务现在在项目目录里跑**，它自己的 `git merge --no-ff` 会产出真正的双亲
+  合并提交 —— 和每-attempt 副本出现之前一样。任务靠描述里本来就有的那行标记
+  （`任务类型: base 合并`）认出来，跳过副本这件事也会明说
+  （`task_workspace_skipped_base_merge`）。其它任务照旧用私有副本。
+
 - **任务自己命令会产出的东西没被声明覆盖 —— 任务清单在生成期就被拒
   （`backend/task_declared_coverage.py`、`backend/tasks_generator.py`）。**
   任务的 `test_command` 不只是「怎么验」，它同时说明了任务**会写什么**：
