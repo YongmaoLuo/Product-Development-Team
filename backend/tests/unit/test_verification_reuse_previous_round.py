@@ -87,7 +87,7 @@ OLD_ROUNDS = (1, 2, 3, 4)
 #: The scope the conclusions are responsible for.
 COVERS = ("backend/verification/module.py",)
 
-#: A change outside that scope and outside the shared surface.
+#: A change outside that scope.
 DISJOINT = ("backend/server.py",)
 
 

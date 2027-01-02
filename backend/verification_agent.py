@@ -315,7 +315,6 @@ from verification_round_scope import (  # noqa: E402
     LINEAGE_VERIFIED,
     changed_files,
     covers_area_known,
-    covers_path_not_a_file,
     covers_path_not_found,
     covers_paths_for_files,
     current_head_sha,
@@ -325,6 +324,7 @@ from verification_round_scope import (  # noqa: E402
     load_round_instances,
     load_round_scope,
     load_round_scopes,
+    narrow_covers_paths,
     normalise_prefix,
     read_scope_document,
     record_round_scope,
@@ -1734,9 +1734,13 @@ def _authored_covers_paths(
     单个路径）。归一化的口径与读侧共用 :func:`normalise_prefix`（反斜杠转
     正斜杠、去掉尾斜杠与 ``./`` 前缀）—— 同一片代码因此只有一种写法。
 
-    2026-12-28：``covers_paths`` 只接受**具体文件**。目录条目不是范围
-    （生成路径上由下面的严格检查判非法；读侧由
-    ``verification_round_scope.covers_path_not_a_file`` 拒复用）。
+    2026-12-28：``covers_paths`` 只接受**具体文件**。
+
+    **2027-01-02 改口径**：**目录是合法范围**（见
+    ``verification_round_scope.narrow_covers_paths``）—— 目录按前缀语义参与
+    相交判定，并且能按这条验证点自己点名的文件**缩小**。于是本函数**不再**
+    因目录条目抛 :class:`CoversPathsContractError`：一条目录范围不是计划缺陷，
+    它是一条（偏宽的）范围。
 
     归一化后为空 → 这条验证点**没有声明**范围（调用方退回派生逻辑）。
 
@@ -1801,8 +1805,14 @@ def _authored_covers_paths(
     # 目录条目不是范围：它是生成时省事写的粗估（也是旧的「拿不准就写目录」
     # 那条兜底），旧口径里还会把同一验证点里更细的文件条目吸收掉（「目录
     # 优先」，已拆）。生成路径上遇到树里真实存在的目录 → 判非法（fail
-    # closed）。生成端与读侧读同一份事实
-    # （``verification_round_scope.covers_path_not_a_file``）。
+    # closed）。
+    #
+    # **2027-01-02 改口径**：目录**是**合法范围（见
+    # ``verification_round_scope.narrow_covers_paths``）—— 目录按前缀语义参与
+    # 相交判定，并且能按这条验证点自己点名的文件**缩小**。于是这里**不再**因
+    # 目录条目抛 :class:`CoversPathsContractError`：一条目录范围不是计划缺陷，
+    # 它是一条（偏宽的）范围。缩小由 :func:`_attach_covers_paths` 在落盘前
+    # 做（它拿得到这条验证点的文本）。
     #
     # 2026-12-21（缺陷 3 · 第三种形态）：声明的范围指向**树内不存在的路径**
     # → 与越界路径同一条路判非法。
@@ -1829,12 +1839,6 @@ def _authored_covers_paths(
             project_root if project_root is not None
             else _DEFAULT_COVERS_PROJECT_ROOT
         )
-        directory = covers_path_not_a_file(legal, project_root=root)
-        if directory is not None:
-            raise CoversPathsContractError(
-                "covers_paths 只能指向具体文件，不接受目录："
-                f"{directory!r}（not_a_file）",
-            )
         for prefix in legal:
             if covers_path_not_found([prefix], project_root=root) is None:
                 continue
@@ -1850,6 +1854,45 @@ def _authored_covers_paths(
                 prefix,
             )
     return legal
+
+
+#: 一条验证点自己的**文本**字段 —— 缩小范围时从这些字段里找它点名的文件。
+#:
+#: 2027-01-02：``covers_paths`` 里的目录条目按这些字段里**点名**的具体文件
+#: 缩小（见 ``verification_round_scope.narrow_covers_paths``）。点不出具体
+#: 文件 → 它确实覆盖整个目录 → 目录原样保留。
+_VP_SCOPE_TEXT_FIELDS: Tuple[str, ...] = (
+    "expected_result",
+    "title",
+    "description",
+    "evidence",
+    "reasons",
+)
+
+
+def _vp_scope_texts(vp: Mapping[str, Any]) -> Tuple[Any, ...]:
+    """这条验证点自己的文本（缩范围时从里面找它**点名**的文件）。
+
+    取的是**作者写下的那几段**：``expected_result`` / ``title`` /
+    ``description`` / ``evidence`` / ``reasons``。
+
+    值原样交出去（不摊平成字符串）：提取器（``evidence_paths``）自己会摊平
+    任意形状（证据与理由常常是字典或列表）。
+
+    字段没有 → 一段都没有 → 调用方**缩小不了**任何目录条目（目录原样保留）。
+    """
+    texts: List[Any] = []
+    for field in _VP_SCOPE_TEXT_FIELDS:
+        value = vp.get(field)
+        if value is None:
+            continue
+        if isinstance(value, str):
+            if not value.strip():
+                continue
+            texts.append(value)
+            continue
+        texts.append(value)
+    return tuple(texts)
 
 
 def _attach_covers_paths(
@@ -1925,18 +1968,22 @@ def _attach_covers_paths(
             vp.get("covers_paths"), strict=strict, project_root=project_root,
         )
         if authored:
-            # 归一化之后去重保序即可 —— 范围就是一份文件清单（目录条目
-            # 已在 ``_authored_covers_paths`` 的严格检查里拒掉；这里不再有
-            # 「目录吸收文件条目」的规则）。
+            # 归一化之后去重保序即可 —— 范围是一份清单（目录与文件条目并存
+            # 时**互不吸收**：并集里的每一条各管各的）。
             covers = list(effective_covers_paths(authored))
+            # 2027-01-02：**先缩小**。目录条目是合法范围，但常常比实际大 ——
+            # 这条验证点只管目录里的一个文件，却把整个目录写进了范围。用它
+            # 自己的文本（expected_result / title / description / evidence /
+            # reasons）里**点名**的具体文件把目录换掉；点不出 → 它确实覆盖
+            # 整个目录 → 目录原样保留。
+            covers = list(narrow_covers_paths(
+                covers, *_vp_scope_texts(vp), project_root=project_root,
+            ))
             if not strict:
                 # 2027-01-01：**存量**计划里写的是目录（一次现场：53 条验证
-                # 点里 44 条），读侧照旧按"不是文件"拒复用 —— 跨轮复用于是
-                # 几乎不成立。这里把它们展开成文件（唯一控制点：
-                # ``verification_round_scope.expand_covers_to_files``）。
-                #
-                # 生成路径（``strict=True``）**仍然拒收**目录：新计划不许再
-                # 写目录，展开只用来救存量。
+                # 点里 44 条）。读侧现在**接受**目录（按前缀语义参与相交判
+                # 定），展开成文件只是把它换算成等价文件清单（内容指纹才有
+                # 得比）。
                 covers = list(expand_covers_to_files(
                     covers, project_root=project_root,
                 ))

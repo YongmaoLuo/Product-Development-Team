@@ -355,6 +355,5 @@ def test_a_candidate_on_the_same_lineage_is_still_reused(tmp_path):
     scope = ex._candidate_change_set(1, 2, records)
 
     assert scope is not None, "a same-lineage candidate was refused"
-    changed, shared_hit = scope
+    changed = scope
     assert isinstance(changed, tuple)
-    assert shared_hit is False

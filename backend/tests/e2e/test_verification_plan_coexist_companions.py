@@ -644,7 +644,7 @@ def test_a_plan_without_covers_is_refused_with_the_covers_missing_reason(
         from verification_agent import CoversPathsContractError
         from verification_round_scope import covers_missing_reason
 
-        assert covers_missing_reason("PASSED", [], [], False) == (
+        assert covers_missing_reason("PASSED", [], []) == (
             COVERS_MISSING_REASON
         ), (
             "the shared reason for a verification point without a scope is "

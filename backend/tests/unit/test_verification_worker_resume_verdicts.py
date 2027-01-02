@@ -987,7 +987,7 @@ def test_the_reset_counter_scenario_reuses_conclusions(tmp_path: Path) -> None:
     plan = _reset_plan()
 
     # 每一轮的作用域记录（HEAD / 上一轮 HEAD / 变更集）。本轮改到的文件与
-    # 验证点声明的范围**不相交**，也不命中共享面 —— 所以复用判据答"可以
+    # 验证点声明的范围**不相交** —— 所以复用判据答"可以
     # 复用"，答案只由"历史有没有到达"决定。
     for round_no in (1, 2, 3, 4):
         record_round_scope(

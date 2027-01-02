@@ -24,7 +24,7 @@ different answers:
 The read side therefore read an **empty bucket** out of the placeholder, said
 "there is no previous round", and re-ran every verification point.  On that
 plan 129 verdicts were re-run behind a placeholder that had never measured
-anything — and a change set that touched no shared surface could not have
+anything — and a change set outside that scope could not have
 been reused at all.
 
 What this file pins
@@ -104,7 +104,7 @@ PLAN_ID = "round-instance-placeholder"
 #: The scope the conclusions are responsible for.
 COVERS = ("backend/verification/module.py",)
 
-#: A change outside that scope and outside the shared surface.
+#: A change outside that scope.
 DISJOINT_FILE = "backend/server.py"
 
 
@@ -129,7 +129,7 @@ def _product_repo(tmp_path: Path) -> Tuple[Path, Dict[str, str]]:
 
     Two commits: the tree instance 18 stood on, and the tree the current
     instance stands on.  The change between them touches a file that is
-    neither inside the conclusion's scope nor on the shared surface, so a
+    neither inside the conclusion's scope, so a
     conclusion about the scope may be reused.
     """
     repo = tmp_path / "product"
@@ -631,7 +631,7 @@ def test_a_conclusion_from_the_round_that_ran_is_reused(tmp_path: Path):
     git tree, the scope is read off the verdict, and ``may_reuse`` is not
     bypassed.  The conclusion passed in instance 18, the change set
     between that tree and this one touches nothing the conclusion is
-    responsible for, and no shared surface is touched — so it may be
+    responsible for, and nothing outside it is touched — so it may be
     reused, and the placeholder in between must not stop it.
     """
     plan_dir = tmp_path / "plans" / PLAN_ID

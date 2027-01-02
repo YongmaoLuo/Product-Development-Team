@@ -7,29 +7,50 @@
 ``vp_id`` 去查 —— 于是上一轮 PASSED 的验证点在这一轮被当成"已经跑过"而直接
 跳过：实测 27 个 VP 只跑了 7 个，却报出 27 条结果。
 
-复用不是不能做，但**必须说得出凭什么**。本模块把"凭什么"写成四条可判定的
+复用不是不能做，但**必须说得出凭什么**。本模块把"凭什么"写成三条可判定的
 条件（:func:`may_reuse`），让执行器与编排器引用同一份口径：
 
 1. 上一轮该 VP 的状态是 ``PASSED``；
-2. 该 VP 声明了非空的 ``covers_paths``（它负责的范围）；
-3. 本轮变更集与该范围**不相交**；
-4. 本轮变更集不碰任何**共享面**。
+2. 该 VP 有一份非空的范围（声明的 ``covers_paths`` ∪ 证据里引用到的路径）；
+3. 本轮变更集与那个范围**不相交**。
 
-四条全真才允许复用；任何一条为假 → 本轮真跑。默认是"真跑" —— 复用是例外，
-例外必须能被这四条复核出来。
+三条全真才允许复用；任何一条为假 → 本轮真跑。默认是"真跑" —— 复用是例外，
+例外必须能被这三条复核出来。
 
-共享面
-------
-有些文件一改，几乎所有验证点的结论都可能失效（状态机、提示词、跑测试的脚本、
-CI 工作流）。碰了它们就全量重跑，不再逐个判断范围。清单见
-:data:`SHARED_SURFACE_PREFIXES`，逐字固定：目录项带尾斜杠（用 ``startswith``
-匹配），文件项不带（用相等匹配）。
+没有"共享面"
+------------
+2027-01-02 起，"改了这个文件就全量重跑"这条一刀切被**删掉**了：某个验证点
+判的东西与 ``prompts.py`` 无关，那它就**不是**共享面的一部分 —— "共享面"是
+范围之外另加的一层，与范围口径分叉（判据有两套，答案就可能有两套）。
+
+判据只剩**一份**：改到的文件落在谁的范围内，谁的结论就失效；落在谁的范围之
+外，谁的结论就还有效。范围 = 声明的 ``covers_paths`` ∪ 证据里引用到的路径
+（见 :func:`evidence_paths`）。
 
 范围从哪来
 ----------
 ``covers_paths`` 是 VP 自己的属性，由它对应任务的 ``files_to_modify`` 派生
 （见 :func:`covers_paths_for_files`），不允许模型自由发明路径 —— 否则"范围"
 就成了模型说了算的事，复用判据随之失效。没有范围的 VP 每轮重跑。
+
+范围可以是**目录**
+-----------------
+
+2026-12-28 起范围一度只接受**具体文件**：目录条目被判非法（读侧拒复用、
+生成端抛 :class:`~verification_agent.CoversPathsContractError`）。那条一刀切
+把**整个目录**当成一条范围，于是"这条验证点只管目录里的一个文件"这件事说
+不清 —— 范围永远比实际大。
+
+2027-01-02 改口径：**目录是合法范围**。目录按前缀语义参与相交判定（它自己
++ 它下面的一切，见 :func:`_prefix_covers`），并且**能被缩小**：
+
+* :func:`narrow_covers_paths` —— 验证点自己的文本（``expected_result`` /
+  ``title`` / ``description`` / ``evidence`` / ``reasons``）里**点名了**这个
+  目录下的哪些具体文件，就用那些文件替换这条目录范围；点不出具体文件 →
+  它确实覆盖整个目录，目录条目**原样保留**。
+
+缩小的方向是**保守**的：点不出就保留目录（范围大一点，只是多跑几条）；点出
+了就收窄（范围准一点，才敢复用）。
 
 缺范围时读得出原因
 ------------------
@@ -116,7 +137,6 @@ __all__ = [
     "ROUND_PREFLIGHT_MARKER_KEY",
     "SCOPE_FILE_NAME",
     "SCOPE_VERSION",
-    "SHARED_SURFACE_PREFIXES",
     "allocate_round_instance",
     "changed_files",
     "covers_area_known",
@@ -129,13 +149,13 @@ __all__ = [
     "expand_covers_to_files",
     "instance_of_round",
     "instance_of_verdict",
-    "is_shared_surface",
     "legacy_round_instances",
     "load_round_instances",
     "load_round_scope",
     "load_round_scopes",
     "may_reuse",
     "merge_change_sets",
+    "narrow_covers_paths",
     "normalise_prefix",
     "parse_porcelain",
     "previous_round_instance",
@@ -149,20 +169,6 @@ __all__ = [
     "write_scope_document",
 ]
 
-
-#: 共享面清单（改动即全量重跑）。
-#:
-#: 目录项带尾斜杠、文件项不带 —— 匹配规则由这个约定决定：目录项用
-#: ``startswith``，文件项用相等。清单逐字固定，改它需要一次显式的决定，
-#: 不是"顺手补一条"。
-SHARED_SURFACE_PREFIXES: Tuple[str, ...] = (
-    "backend/state_machine/",
-    "backend/phase_vocabulary.py",
-    "backend/prompts.py",
-    "scripts/run_tests.sh",
-    "scripts/ci_gha.sh",
-    ".github/workflows/",
-)
 
 #: "这不是文件路径"的哨兵值（与 ``backend/change_surface.py`` 的同名常量
 #: 同值）。这里不 import 那个模块：本模块是纯判定内核，不该为一个常量拖进
@@ -196,12 +202,15 @@ COVERS_PATH_NOT_FOUND_REASON = "covers_missing:path_not_found"
 
 #: 范围指向**目录**时的原因标识（2026-12-28）。
 #:
-#: ``covers_paths`` 只接受**具体文件** —— 目录条目不构成范围：它要么是
-#: 生成时省事写的粗估，要么是「目录优先 / 目录吸收文件条目」那套旧口径的
-#: 残留（那套口径已拆，见 :func:`effective_covers_paths`）。读侧遇到目录
-#: 条目一律拒绝复用（fail closed），生成端把它判非法。
+#: 2026-12-28 的口径：``covers_paths`` 只接受**具体文件** —— 目录条目不构成
+#: 范围，读侧据此拒绝复用（原因 ``covers_missing:not_a_file:<path>``），生成
+#: 端把它判非法。
 #:
-#: 口径与 :data:`COVERS_MISSING_REASON` 同源：以 ``covers_missing`` 开头。
+#: **2027-01-02 已改口径**：目录**是**合法范围（它按前缀语义参与相交判定，
+#: 并且能按验证点自己点名的文件缩小，见 :func:`narrow_covers_paths`）。于是这个
+#: 标识**不再被产生** —— 目录条目不再让复用被拒。常量留着：它是跨模块的契约，
+#: 读侧按它认"这条验证点没有可用的范围"，删掉它会让旧数据里的那条原因读不
+#: 出形状。
 COVERS_PATH_NOT_A_FILE_REASON = "covers_missing:not_a_file"
 
 
@@ -392,11 +401,15 @@ def covers_path_not_a_file(
 ) -> Optional[str]:
     """范围里指向**目录**的那一条（没有 → ``None``）。
 
-    ``covers_paths`` 只接受**具体文件**（2026-12-28）。指向目录的条目不是
-    范围：它要么是生成时省事写的粗估，要么是旧口径（目录吸收文件条目）的
-    残留。读侧（:func:`may_reuse` / :func:`covers_missing_reason`）据此拒绝
-    复用并给出原因；生成端（``verification_agent._authored_covers_paths``）
-    据此把目录声明判为非法 —— 两边读同一个函数，不各写一套。
+    2026-12-28：``covers_paths`` 只接受**具体文件**，本函数是"这条范围里有
+    目录"这件事的**唯一**读法 —— 读侧据此拒绝复用、生成端据此判非法。
+
+    **2027-01-02 已改口径**：目录**是**合法范围（见 :func:`narrow_covers_paths`
+    与 :func:`may_reuse`），于是本函数**不再参与复用判定**：目录条目按前缀
+    语义参与相交判定，不再让复用被拒。
+
+    函数**留着**：它仍是"这条范围里有没有目录"这个问题的答案（缩小范围时要
+    问它：只有目录条目能被缩小成具体文件），只是答案不再通向"拒绝复用"。
 
     没有项目根 → 答不了"这条是文件还是目录" → ``None``（不判）。
     """
@@ -494,9 +507,12 @@ def effective_covers_paths(entries: Any) -> Tuple[str, ...]:
     2026-12-28：``covers_paths`` 只接受**具体文件**（见
     :func:`covers_paths_for_files` 与 ``verification_agent._authored_covers_paths``）。
     以前这里还有一条「目录优先：目录条目吸收落在它里面的文件条目」的规则
-    —— 那条规则已拆：一份范围就是一份文件清单，没有"目录条目"
-    这种写法了。旧数据里残留的目录写法这里照原样保留（读侧在给了项目根时
-    由 :func:`covers_path_not_a_file` 判无效，fail closed）。
+    —— 那条规则已拆：一份范围就是一份清单，没有"目录条目吸收文件条目"这种
+    写法了。
+
+    2027-01-02：目录条目**重新合法**（见 :func:`narrow_covers_paths`）—— 它是
+    一条范围，按前缀语义参与相交判定。目录与文件条目并存时**互不吸收**：并集
+    里的每一条各管各的。
 
     归一化口径与 :func:`normalise_prefix` 一致（反斜杠转正斜杠、去掉尾斜杠、
     去掉开头的 ``./``）；去重按归一化形式比较，返回的是每条的**原样写法**
@@ -616,16 +632,22 @@ def expand_covers_to_files(
     （一次现场：53 条验证点里 44 条写的是目录）。读侧照旧按"不是文件"拒
     复用（:func:`covers_path_not_a_file`）—— 于是跨轮复用几乎不成立。
 
-    这里是**唯一的展开控制点**：目录条目在这里变成它下面的文件，于是
-    「范围」这件事在读侧只有一种形状（文件清单）。生成侧仍然**拒收**目录
-    （``verification_agent._authored_covers_paths``）—— 新计划不许再写目录，
-    展开只用来救**存量**计划。
+    2027-01-02：**目录已经是合法范围**（见 :func:`narrow_covers_paths`），于是
+    展开**不再是"救存量"的唯一手段**，只是把目录换算成等价文件清单，让内容
+    指纹（:mod:`verification_scope_fingerprint`）有得比。展开后的文件集合与
+    目录本身的前缀语义**等价**（目录覆盖它自己 + 它下面的一切，展开覆盖的
+    就是那些文件），除了两种例外：
+
+    * **超过上限**（:data:`MAX_EXPANDED_FILES_PER_ENTRY`）→ 那条目录**原样
+      保留**（不截断：截出"看起来更小"的范围比不展开更坏）；
+    * **本轮新建的文件** —— 展开按**当下这棵树**算，所以本轮新建的文件已经
+      在里面；**本轮删掉的文件**不在里面（它已经不在树里了），此时目录条目
+      本身仍然覆盖它（未被展开的目录按前缀语义参与相交判定）。
 
     * **给了项目树根** → 目录展开成它下面的文件（递归，跳过去噪目录）；
       展开出来的文件超过上限 → 那条目录**原样保留**（不截断，见
       :data:`MAX_EXPANDED_FILES_PER_ENTRY`）。
-    * **没给项目树根** → 答不出"这条是文件还是目录" → 条目原样保留（读侧
-      照旧拒复用，fail closed）。
+    * **没给项目树根** → 答不出"这条是文件还是目录" → 条目原样保留。
     * 条目指向**树内不存在的路径** → 原样保留（"路径不存在"那条判据照旧
       回答它）。
     """
@@ -741,6 +763,87 @@ def evidence_paths(
     return tuple(found)
 
 
+def narrow_covers_paths(
+    covers_paths: Sequence[str],
+    *texts: Any,
+    project_root: Any = None,
+) -> Tuple[str, ...]:
+    """范围里的**目录**条目 → 它下面被点名的那些**具体文件**。
+
+    2027-01-02：目录是**合法范围**，但一条目录范围往往比实际大 —— 验证点只
+    管目录里的一个文件，却把整个目录写进了 ``covers_paths``。owner 的口径：
+    **按验证点自己点名的文件缩小**；确实覆盖整个目录的，才保留目录。
+
+    怎么算"点名"
+    ------------
+    从调用方传入的**文本**里抽出看起来像仓库相对路径的片段，再按**树里的
+    真实存在性**裁决（与 :func:`evidence_paths` 同一份口径 —— 抽出来的只是
+    候选，树里没有这个文件就丢掉）。点名的来源是这条验证点自己的文本
+    （``expected_result`` / ``title`` / ``description`` / ``evidence`` /
+    ``reasons``）。
+
+    对每条**目录**条目：
+
+    * 抽到 ≥1 个**在该目录下面**的真实文件 → **用那些文件替换这条目录**
+      （这就是"缩小范围"）；
+    * 抽不到（验证点的文本没点名具体文件 → 它确实覆盖整个目录）→ **目录条目
+      原样保留**；
+    * 点名了目录**外面**的文件 → 不算（那条文件不属于这条目录的范围）。
+
+    非目录条目原样保留；结果去重保序。
+
+    没有项目根（``project_root``）→ 答不出"这条是目录吗 / 那个文件在不在
+    树里" → 条目**原样保留**（内核不替调用方猜树长什么样）。
+
+    :param covers_paths: 一条验证点声明的范围。
+    :param texts: 这条验证点自己的文本（任意形状：字符串、字符串列表、
+        字典…）。每一段都参与抽路径。
+    :param project_root: 项目树根。**给了它**才做存在性判定。
+    """
+    covers = effective_covers_paths(covers_paths)
+    if not covers:
+        return ()
+    if project_root is None:
+        return covers
+    try:
+        root = Path(str(project_root))
+        if not root.is_dir():
+            return covers
+    except (OSError, TypeError, ValueError):
+        return covers
+
+    # 点名的文件（树里真实存在的那些）—— 与 :func:`evidence_paths` 同一份
+    # 提取口径：候选只是候选，存在性由树裁决。
+    named = evidence_paths(texts, None, project_root=root)
+    if not named:
+        return covers
+
+    narrowed: List[str] = []
+    for entry in covers:
+        scope = _normalise_one(entry)
+        if not scope:
+            continue
+        try:
+            is_directory = (root / scope).is_dir()
+        except OSError:
+            is_directory = False
+        if not is_directory:
+            # 非目录条目原样保留（归一化后的写法由下面统一处理）。
+            narrowed.append(entry)
+            continue
+        under = [
+            path for path in named
+            if path != scope and _prefix_covers(scope, path)
+        ]
+        if under:
+            # 点名了 → 用这些文件替换这条目录范围（缩小范围）。
+            narrowed.extend(under)
+        else:
+            # 点不出 → 它确实覆盖整个目录 → 原样保留。
+            narrowed.append(entry)
+    return effective_covers_paths(narrowed)
+
+
 def parse_porcelain(text: str) -> Tuple[str, ...]:
     """解析 ``git status --porcelain`` 的输出，取出其中的文件路径。
 
@@ -777,23 +880,6 @@ def merge_change_sets(*groups: Iterable[str]) -> Tuple[str, ...]:
     return _dedupe(merged)
 
 
-def is_shared_surface(path: str) -> bool:
-    """路径是否落在共享面上（改动即全量重跑）。
-
-    清单里的目录项用 ``startswith`` 匹配、文件项用相等匹配。
-    """
-    text = _normalise_one(path) if isinstance(path, str) else ""
-    if not text:
-        return False
-    for entry in SHARED_SURFACE_PREFIXES:
-        if entry.endswith("/"):
-            if text.startswith(entry):
-                return True
-        elif text == entry:
-            return True
-    return False
-
-
 def scope_intersects_changes(
     covers_paths: Sequence[str],
     changed: Sequence[str],
@@ -825,23 +911,19 @@ def may_reuse(
     prev_status: str,
     covers_paths: Sequence[str],
     changed: Sequence[str],
-    shared_hit: bool,
     *,
     project_root: Any = None,
 ) -> bool:
-    """本轮能否复用上一轮该 VP 的 verdict：四条判据全真才复用。
+    """本轮能否复用上一轮该 VP 的 verdict：三条判据全真才复用。
 
     :param prev_status: 上一轮该 VP 的状态。必须是 ``PASSED`` —— ``SKIPPED``
         只在本轮内有效，不参与跨轮复用。
-    :param covers_paths: 该 VP 声明的范围（前缀）。为空 → 一律重跑；形状
+    :param covers_paths: 该 VP 负责的范围。为空 → 一律重跑；形状
         认不出来（数字、字典…）同样按"没有范围"处理，**不抛异常**。
-        条目既可以是目录也可以是文件；**目录优先** —— 目录条目吸收落在它
-        里面的文件条目（见 :func:`effective_covers_paths`）。
+        条目既可以是目录也可以是文件（2027-01-02 起目录是**合法范围**）：
+        目录按前缀语义匹配它自己加上它下面的一切（见 :func:`_prefix_covers`）。
     :param changed: 本轮变更集（相对上一轮）。形状认不出来 → 同样拒绝复用
         （"不知道变了什么"答不出"范围够不够小"）。
-    :param shared_hit: 变更集是否命中共享面。调用方按
-        ``any(is_shared_surface(p) for p in changed)`` 预算好传进来；本函数
-        还会自己复核一遍 —— 参数传错时不会静默放行。
     :param project_root: 项目树根（**可选**）。给了它就多判一条：范围指
         向的路径在树里**不存在** → 拒绝复用（fail closed）。不给 → 不做
         存在性判定（内核答不出"路径在不在"，不替调用方猜）。
@@ -857,11 +939,12 @@ def may_reuse(
     :func:`covers_missing_reason` 回答，两边读的是**同一份事实**
     （同一个 ``project_root``、同一份范围）。
 
-    2026-12-28：范围里出现**目录**条目 → 同样 ``False``（只接受具体文件，
-    见 :func:`covers_path_not_a_file`）。
+    2027-01-02：**没有"共享面"了**。原来还有第四条（变更集碰到共享面就
+    全量重跑）与第三条（范围与变更集相交）并列 —— 两条判据各答一次"要不要
+    重跑"，答案可能不一致，而"共享面"那一层与范围口径分叉。现在只剩这一份：
+    范围与变更集相交 → 失效；不相交 → 复用。范围里出现**目录**条目**不再**
+    拒复用（目录是合法范围，见 :func:`narrow_covers_paths`）。
     """
-    if shared_hit:
-        return False
     if str(prev_status or "").strip() != "PASSED":
         return False
 
@@ -871,15 +954,10 @@ def may_reuse(
     if _cover_path_not_found(covers, project_root) is not None:
         # 范围指向树内不存在的路径 → 没有可用的范围 → 不复用（fail closed）。
         return False
-    if covers_path_not_a_file(covers, project_root=project_root) is not None:
-        # 目录条目不是范围（只接受具体文件）→ 不复用（fail closed）。
-        return False
 
     changes = _safe_changes(changed)
     if changes is None:
         # 变更集读不出来 → 答不出"范围够不够小" → 不复用（安全的一侧）。
-        return False
-    if any(is_shared_surface(path) for path in changes):
         return False
     for prefix in covers:
         for path in changes:
@@ -892,7 +970,6 @@ def covers_missing_reason(
     prev_status: str,
     covers_paths: Sequence[str],
     changed: Sequence[str],
-    shared_hit: bool,
     *,
     project_root: Any = None,
 ) -> Optional[str]:
@@ -906,17 +983,18 @@ def covers_missing_reason(
     * 范围指向**树内不存在**的路径 → :data:`COVERS_PATH_NOT_FOUND_REASON`
       加那条路径（``covers_missing:path_not_found:<path>``）—— 口径与缺
       范围同源（都以 ``covers_missing`` 开头），细节可读；
-    * 范围指向**目录**（只接受具体文件）→ :data:`COVERS_PATH_NOT_A_FILE_REASON`
-      加那条路径（``covers_missing:not_a_file:<path>``）；
     * 范围齐全 → ``None``（此时的不可复用另有原因：状态不是 ``PASSED``、
-      变更集命中共享面或与范围相交、变更集读不出来）。
+      范围与变更集相交、变更集读不出来）。
 
     范围形状认不出来（数字、字典、集合…）按**缺范围**处理，且**不抛异常**
     —— 畸形持久化输入必须走到"拒绝"这一侧，而不是把执行器带崩。
 
-    其余三个入参（状态、变更集、共享面命中）不影响本函数的答案：它只回答
-    "范围在不在"。它们留在签名里，是为了让调用方能把同一组实参同时交给
+    其余两个入参（状态、变更集）不影响本函数的答案：它只回答"范围在不
+    在"。它们留在签名里，是为了让调用方能把同一组实参同时交给
     :func:`may_reuse` 与本函数 —— 两边读到的必须是同一份事实。
+
+    2027-01-02：**范围指向目录不再算缺范围**（:data:`COVERS_PATH_NOT_A_FILE_REASON`
+    不再被产生）—— 目录是合法范围。
 
     :param project_root: 项目树根（**可选**）。给了它就多判一条"路径存不
         存在"；不给 → 答不了这个问题，判据只到"范围齐不齐"。
@@ -927,9 +1005,6 @@ def covers_missing_reason(
     missing_path = _cover_path_not_found(covers, project_root)
     if missing_path is not None:
         return f"{COVERS_PATH_NOT_FOUND_REASON}:{missing_path}"
-    not_a_file = covers_path_not_a_file(covers, project_root=project_root)
-    if not_a_file is not None:
-        return f"{COVERS_PATH_NOT_A_FILE_REASON}:{not_a_file}"
     return None
 
 

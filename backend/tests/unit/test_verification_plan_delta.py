@@ -101,8 +101,9 @@ def test_apply_delta_normalises_and_dedupes_the_new_covers_paths() -> None:
 def test_apply_delta_keeps_both_entries_without_directory_absorption() -> None:
     """增量声明的文件与目录条目都原样留下 —— 2026-12-28 起不再有目录吸收。
 
-    读侧会把目录条目判无效（``covers_missing:not_a_file``），归一化这一步
-    不再替它吞掉同一列表里的文件条目。
+    2027-01-02 起目录条目**重新合法**（读侧不再按
+    ``covers_missing:not_a_file`` 拒复用），归一化这一步仍然不替它吞掉同一
+    列表里的文件条目。
     """
     from verification_plan_delta import apply_delta, parse_delta_payload
 

@@ -22,7 +22,7 @@ What this file pins:
 * an **older** round's conclusions are **not** reachable — they are not
   the previous round;
 * a previous round that knows no commit is skipped, not guessed at;
-* the criteria themselves did not change (shared surface, missing scope);
+* the criteria themselves did not change (missing scope, intersection);
 * the judgement names the round the conclusion really came from.
 
 Test command::
@@ -425,14 +425,18 @@ def test_a_previous_round_without_a_head_is_skipped(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_a_shared_surface_change_still_refuses(reset_counter):
-    """A change on the shared surface refuses the conclusion."""
-    # A commit on the shared surface, after every round's head.
+def test_a_change_outside_the_scope_still_reuses(reset_counter):
+    """2027-01-02: no "shared surface" any more — the scope decides.
+
+    A commit on ``backend/prompts.py`` is outside ``COVERS_B``
+    (``backend/b/kept.py``), so the conclusion still holds and is reused.
+    """
+    # A commit outside every point's scope, after every round's head.
     late = reset_counter.project_dir / "backend/prompts.py"
     late.parent.mkdir(parents=True, exist_ok=True)
     late.write_text("prompt\n", encoding="utf-8")
     _git(reset_counter.project_dir, "add", "-A")
-    _git(reset_counter.project_dir, "commit", "-q", "-m", "shared-surface")
+    _git(reset_counter.project_dir, "commit", "-q", "-m", "outside-scope")
 
     plan = _plan("VP-D")
     ex = _executor(
@@ -446,8 +450,8 @@ def test_a_shared_surface_change_still_refuses(reset_counter):
 
     reused = ex._seed_reused_verdicts_for_current_round()
 
-    assert reused == set(), (
-        "a shared-surface change invalidates the conclusion: "
+    assert reused == {"VP-D"}, (
+        "a change outside the point's scope leaves the conclusion valid: "
         f"{reused!r}"
     )
 

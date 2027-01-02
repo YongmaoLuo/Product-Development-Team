@@ -384,9 +384,9 @@ def test_fail_closed_matrix_seven_rows(monkeypatch):
 
     # -- row 5: a verification point without a scope is not reusable ---
     def row_covers_missing() -> Tuple[bool, str]:
-        reusable = may_reuse("PASSED", [], ("backend/quota_resume.py",), False)
+        reusable = may_reuse("PASSED", [], ("backend/quota_resume.py",))
         reason = covers_missing_reason(
-            "PASSED", [], ("backend/quota_resume.py",), False
+            "PASSED", [], ("backend/quota_resume.py",)
         )
         ok = reusable is False and reason == COVERS_MISSING_REASON
         return ok, (

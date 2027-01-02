@@ -111,7 +111,7 @@ PREV_ROUND = 1
 #: once a project root is given).
 COVERS = ("backend/verification/module.py",)
 
-#: A change that is outside the scope and outside the shared surface.
+#: A change that is outside the scope.
 DISJOINT_CHANGES = ("backend/server.py",)
 
 

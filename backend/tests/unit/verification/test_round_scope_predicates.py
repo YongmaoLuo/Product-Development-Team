@@ -6,27 +6,33 @@ verdict 是一次复核的**结论**，它对"被复核的那份代码"负责，
 负责。执行器按 ``vp_id`` 查历史 verdict 时没有轮次作用域，于是上一轮 PASSED
 的验证点在这一轮被当成"已经跑过"直接跳过（实测 27 个 VP 只跑了 7 个）。
 
-复用不是不能做，但**必须说得出凭什么**。本文件钉住那套"凭什么"：四条判据
-（上一轮 PASSED / 声明了范围 / 变更集与范围不相交 / 变更集不碰共享面）、
-范围前缀的归一化口径、共享面清单、以及变更集的解析与合并。
+复用不是不能做，但**必须说得出凭什么**。本文件钉住那套"凭什么"：三条判据
+（上一轮 PASSED / 有范围 / 变更集与范围不相交）、范围前缀的归一化口径、目录
+条目的缩小（``narrow_covers_paths``）、以及变更集的解析与合并。
 
 全部是纯函数：不读环境变量、不发网络请求、不调模型、不读文件。
 
-TDD contract — 5 条主线 + 若干补充
-----------------------------------
-1. ``test_may_reuse_requires_all_four`` — 四条判据全真才复用；任一条为假
+2027-01-02：**没有"共享面"了**。原来还有第四条判据（变更集碰到共享面就全量
+重跑）与第三条并列 —— 两条判据各答一次"要不要重跑"，答案可能不一致；"共享
+面"那一层与范围口径分叉。现在只剩范围这一份口径：改到的文件落在谁的范围内，
+谁的结论就失效。
+
+TDD contract — 主线 + 若干补充
+------------------------------
+1. ``test_may_reuse_requires_all_three`` — 三条判据全真才复用；任一条为假
    都必须重跑。
 2. ``test_empty_covers_always_rerun`` — 没有 ``covers_paths`` 的 VP 每轮重跑。
-3. ``test_shared_surface_blocks_reuse`` — 共享面命中 → 全量重跑。
+3. ``test_a_change_outside_the_scope_still_reuses`` — 以前"共享面"命中就全量
+   重跑；现在只按范围判：改到范围外 → 复用；改到范围里 → 重跑。
 4. ``test_prefix_normalisation_and_dedup`` — 前缀归一化（尾斜杠、反斜杠）
    之后去重且保序。
-5. ``test_shared_surface_list_matches_exact_files_and_prefixes`` — 共享面
-   清单逐字固定；目录项用 ``startswith``、文件项用相等匹配。
-6. ``test_file_entry_matches_only_that_exact_file`` — 范围条目是**具体文件**：
+5. ``test_file_entry_matches_only_that_exact_file`` — 范围条目是**具体文件**：
    精确命中那一个文件，不命中 ``.bak`` 或同名无后缀的路径。
-7. ``test_effective_covers_paths_no_longer_absorbs_files_under_a_directory`` —
-   2026-12-28 起目录条目不再是合法范围（旧「目录吸收文件条目」规则已拆）；
-   ``test_a_directory_entry_is_not_a_valid_scope`` 钉住读侧的 fail closed。
+6. ``test_effective_covers_paths_no_longer_absorbs_files_under_a_directory`` —
+   「目录吸收文件条目」规则已拆；目录条目**重新合法**（2027-01-02）。
+7. ``test_a_directory_entry_is_a_valid_scope`` — 目录条目是合法范围：变更落在
+   目录里 → 不复用；落在目录外 → 复用。
+8. ``test_narrow_covers_paths_*`` — 目录条目按验证点**点名**的文件缩小。
 """
 
 from __future__ import annotations
@@ -39,54 +45,58 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from verification_round_scope import (  # noqa: E402
-    SHARED_SURFACE_PREFIXES,
     covers_missing_reason,
     covers_paths_for_files,
     effective_covers_paths,
-    is_shared_surface,
     may_reuse,
     merge_change_sets,
+    narrow_covers_paths,
     normalise_prefix,
     parse_porcelain,
 )
 
 
 # ---------------------------------------------------------------------------
-# 1. 四条复用判据
+# 1. 三条复用判据
 # ---------------------------------------------------------------------------
 
 
-def test_may_reuse_requires_all_four():
-    """四条件全真 → True；任一条件为假 → False。"""
-    # 全真：上轮 PASSED、有范围、变更集与范围不相交、没有共享面。
-    assert may_reuse("PASSED", ("backend/verification/",), ("backend/server.py",), False) is True
+def test_may_reuse_requires_all_three():
+    """三条件全真 → True；任一条件为假 → False。"""
+    # 全真：上轮 PASSED、有范围、变更集与范围不相交。
+    assert may_reuse("PASSED", ("backend/verification/",), ("backend/server.py",)) is True
 
     # 判据 1：上轮不是 PASSED。
-    assert may_reuse("FAILED", ("backend/verification/",), ("backend/server.py",), False) is False
+    assert may_reuse("FAILED", ("backend/verification/",), ("backend/server.py",)) is False
     # 判据 2：没有范围。
-    assert may_reuse("PASSED", (), ("backend/server.py",), False) is False
+    assert may_reuse("PASSED", (), ("backend/server.py",)) is False
     # 判据 3：变更集落在范围里。
     assert (
-        may_reuse("PASSED", ("backend/verification/",), ("backend/verification/orchestrator.py",), False)
+        may_reuse("PASSED", ("backend/verification/",), ("backend/verification/orchestrator.py",))
         is False
     )
-    # 判据 4：共享面命中。
-    assert may_reuse("PASSED", ("backend/verification/",), ("backend/server.py",), True) is False
 
 
 def test_empty_covers_always_rerun():
-    """``covers_paths`` 为空 → 恒 False（哪怕其它三条全真）。"""
+    """``covers_paths`` 为空 → 恒 False（哪怕其它两条全真）。"""
     for covers in ((), [], None):
-        assert may_reuse("PASSED", covers, (), False) is False
+        assert may_reuse("PASSED", covers, ()) is False
 
 
-def test_shared_surface_blocks_reuse():
-    """``shared_hit=True`` → False；变更集里含共享面文件 → 同样 False。"""
-    assert may_reuse("PASSED", ("backend/verification/",), ("backend/server.py",), True) is False
+def test_a_change_outside_the_scope_still_reuses():
+    """2027-01-02：没有"共享面"了 —— 只按范围判。
 
-    shared_file = "backend/prompts.py"
-    assert is_shared_surface(shared_file) is True
-    assert may_reuse("PASSED", ("backend/verification/",), (shared_file,), False) is False
+    以前改到 ``backend/prompts.py``（共享面）会全量重跑；现在改到范围外就
+    复用，改到范围里仍然重跑。
+    """
+    scope = ("backend/verification/",)
+
+    # 范围之外 → 复用（以前这里因为"共享面"被拒）。
+    assert may_reuse("PASSED", scope, ("backend/prompts.py",)) is True
+    # 范围之内 → 重跑。
+    assert (
+        may_reuse("PASSED", scope, ("backend/verification/orchestrator.py",)) is False
+    )
 
 
 def test_prefix_normalisation_and_dedup():
@@ -117,33 +127,6 @@ def test_prefix_normalisation_and_dedup():
     )
 
 
-def test_shared_surface_list_matches_exact_files_and_prefixes():
-    """共享面清单逐字固定；目录项 startswith、文件项相等。"""
-    assert SHARED_SURFACE_PREFIXES == (
-        "backend/state_machine/",
-        "backend/phase_vocabulary.py",
-        "backend/prompts.py",
-        "scripts/run_tests.sh",
-        "scripts/ci_gha.sh",
-        ".github/workflows/",
-    )
-
-    # 文件项：相等命中
-    assert is_shared_surface("scripts/run_tests.sh") is True
-    assert is_shared_surface("scripts/ci_gha.sh") is True
-    assert is_shared_surface("backend/phase_vocabulary.py") is True
-    assert is_shared_surface("backend/prompts.py") is True
-
-    # 目录项：前缀命中
-    assert is_shared_surface("backend/state_machine/db/schema.py") is True
-    assert is_shared_surface(".github/workflows/ci.yml") is True
-
-    # 不在清单里
-    assert is_shared_surface("backend/server.py") is False
-    assert is_shared_surface("scripts/other.sh") is False
-    assert is_shared_surface("backend/state_machine_other/x.py") is False
-
-
 # ---------------------------------------------------------------------------
 # 2. 补充用例（同一份文件）
 # ---------------------------------------------------------------------------
@@ -152,18 +135,18 @@ def test_shared_surface_list_matches_exact_files_and_prefixes():
 def test_non_passed_previous_status_never_reuses():
     """上一轮不是 PASSED（SKIPPED 也不参与跨轮复用）→ 恒 False。"""
     for status in ("FAILED", "SKIPPED", "BLOCKED", "DEFERRED", "", None):
-        assert may_reuse(status, ("backend/verification/",), (), False) is False
+        assert may_reuse(status, ("backend/verification/",), ()) is False
 
 
 def test_empty_change_set_reuses():
-    """本轮没有变更 + 其余三条成立 → True。"""
-    assert may_reuse("PASSED", ("backend/verification/",), (), False) is True
+    """本轮没有变更 + 其余两条成立 → True。"""
+    assert may_reuse("PASSED", ("backend/verification/",), ()) is True
 
 
 def test_sibling_directory_is_not_covered():
     """``backend/verification_extra/`` 不在 ``backend/verification`` 范围内。"""
     assert (
-        may_reuse("PASSED", ("backend/verification",), ("backend/verification_extra/x.py",), False)
+        may_reuse("PASSED", ("backend/verification",), ("backend/verification_extra/x.py",))
         is True
     )
 
@@ -219,7 +202,7 @@ def test_merge_change_sets_dedups_preserving_order():
 
 
 # ---------------------------------------------------------------------------
-# 3. 文件级范围条目：精确命中 + 生效规则（目录吸收）
+# 3. 文件级范围条目：精确命中
 # ---------------------------------------------------------------------------
 
 
@@ -233,37 +216,34 @@ def test_file_entry_matches_only_that_exact_file():
     scope = ("backend/verification/scoped.py",)
 
     # 精确命中 → 变更集落在范围里 → 不复用。
-    assert may_reuse("PASSED", scope, ("backend/verification/scoped.py",), False) is False
+    assert may_reuse("PASSED", scope, ("backend/verification/scoped.py",)) is False
     # 备份文件是另一个文件 → 不相交 → 可复用。
-    assert may_reuse("PASSED", scope, ("backend/verification/scoped.py.bak",), False) is True
+    assert may_reuse("PASSED", scope, ("backend/verification/scoped.py.bak",)) is True
     # 同名但没有那个后缀 → 另一个路径 → 可复用。
-    assert may_reuse("PASSED", scope, ("backend/verification/scoped",), False) is True
+    assert may_reuse("PASSED", scope, ("backend/verification/scoped",)) is True
     # 同目录的另一个文件 → 可复用。
-    assert may_reuse("PASSED", scope, ("backend/verification/other.py",), False) is True
+    assert may_reuse("PASSED", scope, ("backend/verification/other.py",)) is True
 
 
-def test_may_reuse_with_file_entries_follows_the_four_criteria():
-    """文件条目上，四条判据照样逐条成立。"""
+def test_may_reuse_with_file_entries_follows_the_three_criteria():
+    """文件条目上，三条判据照样逐条成立。"""
     scope = ("backend/verification/scoped.py",)
 
     # 判据 1：上轮不是 PASSED。
-    assert may_reuse("FAILED", scope, (), False) is False
+    assert may_reuse("FAILED", scope, ()) is False
     # 判据 2：没有范围。
-    assert may_reuse("PASSED", (), ("backend/verification/scoped.py",), False) is False
+    assert may_reuse("PASSED", (), ("backend/verification/scoped.py",)) is False
     # 判据 3：变更集落在范围里。
-    assert may_reuse("PASSED", scope, ("backend/verification/scoped.py",), False) is False
-    # 判据 4：共享面命中。
-    assert may_reuse("PASSED", scope, (), True) is False
-    # 四条全真 → 复用。
-    assert may_reuse("PASSED", scope, ("backend/other.py",), False) is True
+    assert may_reuse("PASSED", scope, ("backend/verification/scoped.py",)) is False
+    # 三条全真 → 复用。
+    assert may_reuse("PASSED", scope, ("backend/other.py",)) is True
 
 
 def test_effective_covers_paths_no_longer_absorbs_files_under_a_directory():
-    """2026-12-28：范围只接受具体文件 —— 「目录吸收文件条目」的规则已拆。
+    """范围条目按原样保序留下 —— 「目录吸收文件条目」的规则已拆。
 
-    以前（#372）目录条目会吸收落在它里面的文件条目；现在没有目录条目这
-    回事，条目按原样保序留下（目录条目读侧另由
-    :func:`covers_path_not_a_file` 判无效）。
+    以前（#372）目录条目会吸收落在它里面的文件条目。2027-01-02 起目录条目
+    **重新合法**，但它与文件条目**互不吸收**：并集里的每一条各管各的。
     """
     assert effective_covers_paths(["backend/prompts.py", "backend/"]) == (
         "backend/prompts.py",
@@ -289,28 +269,113 @@ def test_effective_covers_paths_dedupes_and_keeps_order():
     assert effective_covers_paths([]) == ()
 
 
-def test_a_directory_entry_is_not_a_valid_scope(tmp_path):
-    """目录条目不是范围：给了项目根时，复用被拒，原因说得出。"""
+# ---------------------------------------------------------------------------
+# 4. 目录条目：合法范围（2027-01-02）
+# ---------------------------------------------------------------------------
+
+
+def test_a_directory_entry_is_a_valid_scope(tmp_path):
+    """目录条目**是**范围：变更落在目录里 → 不复用；落在目录外 → 复用。"""
     repo = tmp_path / "repo"
     (repo / "backend").mkdir(parents=True)
     (repo / "backend" / "a.py").write_text("a = 1\n", encoding="utf-8")
 
-    # 文件条目：变更在别处 → 可复用。
+    # 目录条目 + 变更落在目录里 → 相交 → 不复用。
     assert (
         may_reuse(
-            "PASSED", ("backend/a.py",), ("backend/b.py",), False,
-            project_root=repo,
-        )
-        is True
-    )
-    # 目录条目 → 不是范围 → 不复用（fail closed）。
-    assert (
-        may_reuse(
-            "PASSED", ("backend",), ("backend/b.py",), False,
+            "PASSED", ("backend",), ("backend/a.py",),
             project_root=repo,
         )
         is False
     )
+    # 目录条目 + 变更落在目录外 → 不相交 → 复用。
+    assert (
+        may_reuse(
+            "PASSED", ("backend",), ("other/b.py",),
+            project_root=repo,
+        )
+        is True
+    )
+    # 范围齐全 → 没有"缺范围"的理由（``covers_missing:not_a_file`` 不再产生）。
     assert covers_missing_reason(
-        "PASSED", ("backend",), (), False, project_root=repo,
-    ) == "covers_missing:not_a_file:backend"
+        "PASSED", ("backend",), (), project_root=repo,
+    ) is None
+
+
+# ---------------------------------------------------------------------------
+# 5. 缩小范围：narrow_covers_paths
+# ---------------------------------------------------------------------------
+
+
+def _repo(tmp_path):
+    """一棵小树：``backend/routes/foo.py`` 与 ``backend/routes/bar.py``。"""
+    repo = tmp_path / "repo"
+    (repo / "backend" / "routes").mkdir(parents=True)
+    (repo / "backend" / "other.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "backend" / "routes" / "foo.py").write_text("f = 1\n", encoding="utf-8")
+    (repo / "backend" / "routes" / "bar.py").write_text("b = 1\n", encoding="utf-8")
+    return repo
+
+
+def test_narrow_covers_paths_replaces_a_directory_with_the_files_it_names(tmp_path):
+    """文本点名了目录下的哪些文件 → 用那些文件替换目录条目。"""
+    repo = _repo(tmp_path)
+    narrowed = narrow_covers_paths(
+        ["backend/routes"],
+        "这条验证点检查 backend/routes/foo.py 的路由注册。",
+        project_root=repo,
+    )
+    assert narrowed == ("backend/routes/foo.py",)
+
+
+def test_narrow_covers_paths_keeps_a_directory_it_cannot_narrow(tmp_path):
+    """文本没点名具体文件 → 它确实覆盖整个目录 → 目录条目原样保留。"""
+    repo = _repo(tmp_path)
+    narrowed = narrow_covers_paths(
+        ["backend/routes"],
+        "这条验证点检查整个路由层的行为。",
+        project_root=repo,
+    )
+    assert narrowed == ("backend/routes",)
+
+
+def test_narrow_covers_paths_does_not_mix_in_files_outside_the_directory(tmp_path):
+    """点名了目录**外面**的文件 → 不混入这条目录的范围。"""
+    repo = _repo(tmp_path)
+    narrowed = narrow_covers_paths(
+        ["backend/routes"],
+        "它读 backend/other.py 与 backend/routes/foo.py。",
+        project_root=repo,
+    )
+    assert narrowed == ("backend/routes/foo.py",)
+
+
+def test_narrow_covers_paths_ignores_paths_that_are_not_in_the_tree(tmp_path):
+    """树里不存在的路径不采（点不到 = 点不出 = 目录保留）。"""
+    repo = _repo(tmp_path)
+    narrowed = narrow_covers_paths(
+        ["backend/routes"],
+        "它读 backend/routes/does_not_exist.py。",
+        project_root=repo,
+    )
+    assert narrowed == ("backend/routes",)
+
+
+def test_narrow_covers_paths_keeps_non_directory_entries(tmp_path):
+    """非目录条目原样保留。"""
+    repo = _repo(tmp_path)
+    narrowed = narrow_covers_paths(
+        ["backend/other.py", "backend/routes"],
+        "它读 backend/routes/foo.py。",
+        project_root=repo,
+    )
+    assert narrowed == ("backend/other.py", "backend/routes/foo.py")
+
+
+def test_narrow_covers_paths_without_a_project_root_changes_nothing(tmp_path):
+    """没有项目根 → 答不出"这条是目录吗" → 条目原样保留。"""
+    narrowed = narrow_covers_paths(
+        ["backend/routes"],
+        "它读 backend/routes/foo.py。",
+    )
+    assert narrowed == ("backend/routes",)
