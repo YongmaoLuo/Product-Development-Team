@@ -12,6 +12,39 @@ and this project adheres to
 
 ### Added
 
+- **A converter from stored `code_review` criteria to `repo_check` criteria
+  (`backend/verification_mechanical_conversion.py`), plus a read-only dry-run
+  report over the stored plans
+  (`scripts/verification_mechanical_conversion_report.py`).**
+  `repo_check` (2027-01-01) made mechanical criteria **declarations** the
+  framework runs itself — no LLM, the verdict is a pure function of (tree,
+  declaration). It never reached the plans already on disk: 48h after it
+  landed, all 144 stored plans still held **0** `repo_check` points, and the 8
+  plans that ran a verification round in that window generated their plan
+  **0** times (244 entries, every one of them `Reusing on-disk plan`) — the
+  generation-side prompt cannot reach a plan that already exists. The
+  repository's own ruler measures the gap: of **2523** stored `code_review`
+  points, **251** are "mechanically decidable but written as prose" (255
+  violations across all methods — 251 `code_review`, 3 `e2e`, 1
+  `ui_validation`).
+  **The converter reads that prose and writes declarations — or it refuses.**
+  `convert_vp_to_repo_check()` returns a `repo_check` point when the
+  criterion's claims can be extracted whole, and `None` when they cannot: an
+  anchor whose line content the criterion never states, a digest that belongs
+  to no file, a merge claim with fewer than three revisions. It refuses rather
+  than guesses, because a check that asserts the wrong thing answers
+  "FAILED" for a tree that is fine — worse than no check at all.
+  **It also refuses to drop half a criterion.** Every mechanical word family
+  the ruler found has to be answered by a check; a family with no check means
+  the conversion would quietly stop checking that part, and the verdict would
+  still be PASSED. That rule is what the dry run measures: of the 251 flagged
+  points, **1** converts as a whole, **84** are blocked by the
+  merge-preservation family alone (its machine-checkable form needs
+  `base` / `ours` / `theirs`, which the prose rarely states), and **82** have
+  a mechanical half that the repository's existing mixed-criterion channel
+  (`mechanical_checks` on a `code_review` point, run before the sub-agent
+  starts) could take.
+
 - **One shared `pkill` / `killall` guard, wired into every agent surface that
   can run Bash (`backend/coding_tool_hooks/shell_guard.py`,
   `backend/shell_guard.py`).**
