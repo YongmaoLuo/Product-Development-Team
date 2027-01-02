@@ -80,6 +80,16 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 #: 没有模式标记的 ``DEFERRED`` 是常态，不该刷一屏告警。
 from plan_mode import MODE_TEST
 
+#: 报告里那个复用预检块的字段名与「低复用」的阈值（契约见
+#: :mod:`verification_reuse_preflight`）。
+#:
+#: 那个模块是**叶子**（只依赖标准库），所以这里 import 它拉不出环。这个模块
+#: 只**读**那个块：它是 JSON 里的数据，Markdown 只是它的另一副样子。
+from verification_reuse_preflight import (
+    LOW_REUSE_THRESHOLD,
+    REUSE_PREFLIGHT_FIELD,
+)
+
 #: 表格单元格里没有内容时的占位符。
 _MISSING_CELL = "—"
 
@@ -231,6 +241,14 @@ REUSE_SECTION_TITLE = "复用"
 
 #: 「复用」小节的表头。
 _REUSE_HEADER = ("VP", "状态", "来源")
+
+#: 「复用预检」小节的标题（渲染时前面加 ``##``）。
+#:
+#: 它与「复用」小节说的**不是**一件事：「复用」列的是**哪几条**结论是复用来的，
+#: 「复用预检」说的是这一轮**整体**复用了多少、复用率多少、没复用的主因是什么。
+#: 报告要能自己看出「复用有没有生效」，就得有一节说这个 —— 账本与轮次日志里
+#: 有这些数，但报告之前自己一个字都不说。
+REUSE_PREFLIGHT_SECTION_TITLE = "复用预检"
 
 #:
 #: 三套叫法都真实存在：``verification_results`` 是执行器写回报告的标准字段，
@@ -542,6 +560,101 @@ def _reuse_rows(report: Mapping[str, Any]) -> List[List[str]]:
         ]
         for row in prepared
     ]
+
+
+def _int_text(value: Any) -> Optional[str]:
+    """一个计数显示成文本；不是计数就 ``None``（不显示，也不补 0）。
+
+    补出来的 ``0`` 与真的 ``0`` 在报告里长得一模一样 —— 读者分不出来，
+    而「分不出来」正是这份数据要解决的问题。
+
+    :param value: 任意值。
+    :return: 计数的文本；不是整数计数时 ``None``。
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return str(value)
+
+
+def _reuse_preflight_lines(report: Mapping[str, Any]) -> List[str]:
+    """「复用预检」小节的正文行。
+
+    这一节说的是**这一轮**的复用预检：复用了多少、复用率多少、没复用的
+    主因是什么、复用率低不低。它只读报告里那个 ``reuse_preflight`` 块 ——
+    JSON 是唯一数据源，Markdown 是它的派生视图，这一节的话不许比 JSON
+    多说一个字。
+
+    没有块就没有这一节：没有判定可报的时候，一节空话不如没有（这一份
+    报告写于复用预检落地之前，它就该与之前**逐字节**相同）。
+
+    :param report: 报告 JSON。
+    :return: 正文行列表（没有块时是空列表）。
+    """
+    block = report.get(REUSE_PREFLIGHT_FIELD)
+    if not isinstance(block, Mapping):
+        return []
+
+    counts = block.get("counts")
+    counts = counts if isinstance(counts, Mapping) else {}
+    rate = block.get("reused_rate")
+    reasons = block.get("top_reasons")
+    reasons = reasons if isinstance(reasons, (list, tuple)) else []
+
+    lines: List[str] = []
+
+    # 计数摘要：只写账本里有的那几项 —— 缺的那项不补 0。
+    parts: List[str] = []
+    for label, key in (
+        ("共 {} 个 VP", "total"),
+        ("复用 {} 条", "reused"),
+        ("本轮派发 {} 条", "dispatched"),
+        ("本轮已判 {} 条", "already_concluded"),
+        ("本轮延后 {} 条", "deferred"),
+    ):
+        count = _int_text(counts.get(key))
+        if count is None:
+            continue
+        parts.append(label.format(count))
+    if parts:
+        round_text = _text(block.get("round")) or _int_text(block.get("round"))
+        title = (
+            f"第 {round_text} 轮复用预检" if round_text else "本轮复用预检"
+        )
+        lines.append(_escape(f"{title}：" + " / ".join(parts) + "。"))
+
+    # 复用率：算不出来就说算不出来 —— 一个编出来的 0% 会让读者以为
+    # 「这一轮一条都没复用」。
+    if isinstance(rate, (int, float)) and not isinstance(rate, bool):
+        lines.append(f"复用率：{rate * 100:.1f}%")
+    else:
+        lines.append(
+            "复用率：无法计算（本轮要处理的验证点为 0，"
+            "或账本里没有 total / already_concluded）。"
+        )
+
+    if reasons:
+        lines.append(f"复用判断理由（Top {len(reasons)}）：")
+        for entry in reasons:
+            if not isinstance(entry, Mapping):
+                continue
+            reason = _text(entry.get("reason"))
+            if not reason:
+                continue
+            count = _int_text(entry.get("count")) or "?"
+            lines.append(f"- {_escape(reason)} × {count}")
+
+    if block.get("low_reuse") is True:
+        threshold = f"{LOW_REUSE_THRESHOLD:.0%}"
+        if isinstance(rate, (int, float)) and not isinstance(rate, bool):
+            lines.append(
+                f"⚠️ 复用率低于 {threshold}（本轮 {rate * 100:.1f}%）："
+                "复用不足，token 成本偏高。"
+            )
+        else:
+            lines.append(
+                f"⚠️ 复用率低于 {threshold}：复用不足，token 成本偏高。"
+            )
+    return lines
 
 
 def _review_rows(review_state: Mapping[str, Any]) -> List[List[str]]:
@@ -1099,6 +1212,12 @@ def render(
     （2026-12-21，缺陷 3）：拒绝原因此前只落在执行日志，报告看上去一切正
     常，那条"没有可用范围"的计划缺陷就查不到。有这类原因时，「验证点结
     果」表多一列「原因」；没有 → 表格与整份报告逐字节不变。
+
+    「复用预检」一节只放**这一轮的复用预检摘要**（复用了多少、复用率多少、
+    没复用的主因、复用率低不低）：报告此前自己一个字都不说复用率，复用没
+    生效只能靠翻账本或轮次日志才发现（2027-01-02，token-opt-2 第 4 步）。
+    报告里没有那个 ``reuse_preflight`` 块时整节省略 —— 没有判定可报的时候，
+    一节空话不如没有。
     """
     report = report_json if isinstance(report_json, Mapping) else {}
     items = plan_items if isinstance(plan_items, Mapping) else {}
@@ -1133,6 +1252,21 @@ def render(
     if reuse_rows:
         sections.append(
             "## " + REUSE_SECTION_TITLE + "\n" + _table(_REUSE_HEADER, reuse_rows)
+        )
+
+    # 2027-01-02（token-opt-2 第 4 步）：这一轮的**复用预检**摘要。
+    #
+    # 「复用」小节说的是**哪几条**复用来的，「复用预检」说的是这一轮**整体**
+    # 复用了多少、复用率多少、没复用的主因是什么 —— 报告要能自检复用率，
+    # 就得有一节把它自己算出来的那几个数写出来。复用率低于一半时明说：
+    # 读者不必去翻账本才知道这一轮的 token 花在哪儿了。
+    reuse_preflight_lines = _reuse_preflight_lines(report)
+    if reuse_preflight_lines:
+        sections.append(
+            "## "
+            + REUSE_PREFLIGHT_SECTION_TITLE
+            + "\n"
+            + "\n".join(reuse_preflight_lines)
         )
 
     deferred_rows = _cost_deferred_rows(report)
