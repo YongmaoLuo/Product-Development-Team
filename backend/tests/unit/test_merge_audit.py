@@ -620,6 +620,24 @@ def _make_a_synthesized_merge(repo: Path) -> str:
     return _finish_merge(repo, "OURS\nb\nTHEIRS\n")
 
 
+def _make_an_unexplainable_merge(repo: Path) -> str:
+    """A merge whose result the three sides do **not** explain.
+
+    The same two sides as :func:`_make_a_synthesized_merge`, but the
+    resolution is a **third** version: git's own three-way merge would
+    not produce it, so the four blobs do not decide it — and the agent
+    is the one who has to say what it is.
+
+    2027-01-02 (P1-2): the clean auto-merge is now decided by the fixed
+    code (``git merge-file`` reproduces it byte-for-byte), so a test
+    about the **agent** has to use a merge the blobs cannot explain.
+    """
+    _theirs_side(repo, content="a\nb\nTHEIRS\n")
+    _ours_side(repo, content="OURS\nb\nc\n")
+    _merge(repo)
+    return _finish_merge(repo, "THIRD\nb\nc\n")
+
+
 def _make_a_trivial_merge(repo: Path) -> str:
     """A merge whose result is exactly one of the two sides."""
     _theirs_side(repo, extra="other.txt")
@@ -670,7 +688,7 @@ def test_a_reviewed_merge_that_passes_lets_the_round_go_on(tmp_path):
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
 
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
     merge = _head(repo)
 
     orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
@@ -691,7 +709,7 @@ def test_a_reviewed_merge_that_passes_is_not_reviewed_again(tmp_path):
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
 
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
 
     orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
     assert orch._run_merge_audit_preflight() is None
@@ -730,7 +748,7 @@ def test_the_audit_says_it_started_before_it_asks_the_model(tmp_path):
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
 
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
     merge = _head(repo)
 
     orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
@@ -778,7 +796,7 @@ def test_a_merge_that_is_not_reviewed_again_writes_no_second_start_event(
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
 
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
 
     orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
     assert orch._run_merge_audit_preflight() is None
@@ -805,7 +823,7 @@ def test_a_rejected_answer_is_asked_again_without_a_second_start_event(
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
 
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
 
     orch.coding_tool = _FakeTool([
         # "maybe" is not a verdict the contract knows: it is rejected,
@@ -826,7 +844,7 @@ def test_a_reviewed_merge_that_fails_blocks_the_round(tmp_path, monkeypatch):
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
 
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
     merge = _head(repo)
 
     written = []
@@ -870,7 +888,7 @@ def test_a_failed_review_blocks_again_without_a_second_opinion(tmp_path):
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
 
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
 
     orch.coding_tool = _FakeTool([_fail_answer(["f.txt"])])
     first = orch._run_merge_audit_preflight()
@@ -904,7 +922,7 @@ def test_a_pass_is_not_paid_for_again_when_a_later_commit_changes_the_file(
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
 
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
 
     orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
     assert orch._run_merge_audit_preflight() is None
@@ -936,7 +954,7 @@ def test_a_merge_that_passed_is_not_asked_about_after_a_later_merge(tmp_path):
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
 
-    first = _make_a_synthesized_merge(repo)
+    first = _make_an_unexplainable_merge(repo)
 
     orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
     assert orch._run_merge_audit_preflight() is None
@@ -968,7 +986,7 @@ def test_a_pass_recorded_on_an_older_head_is_not_asked_about_again(tmp_path):
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
 
-    merge = _make_a_synthesized_merge(repo)
+    merge = _make_an_unexplainable_merge(repo)
     passed_on = _head(repo)
 
     orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
@@ -1005,7 +1023,7 @@ def test_a_failed_merge_is_audited_again_on_a_later_head(tmp_path):
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
 
-    merge = _make_a_synthesized_merge(repo)
+    merge = _make_an_unexplainable_merge(repo)
 
     orch.coding_tool = _FakeTool([_fail_answer(["f.txt"])])
     blocked = orch._run_merge_audit_preflight()
@@ -1031,7 +1049,7 @@ def test_an_answer_that_breaks_the_contract_is_asked_again(tmp_path):
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
 
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
 
     orch.coding_tool = _FakeTool([
         {"verdict": "maybe", "files": []},
@@ -1051,7 +1069,7 @@ def test_an_auditor_that_never_answers_in_shape_blocks_the_round(tmp_path):
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
 
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
 
     orch.coding_tool = _FakeTool([{"verdict": "maybe"}, {"verdict": "maybe"}])
 
@@ -1071,7 +1089,7 @@ def test_an_auditor_that_cannot_be_reached_blocks_the_round(tmp_path):
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
 
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
 
     orch.coding_tool = _FakeTool([RuntimeError("the provider is down")])
 
@@ -1109,7 +1127,7 @@ def test_a_tool_that_cannot_take_a_tool_restriction_is_still_asked(tmp_path):
     repo = _repo_with_base(tmp_path)
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
 
     class _PlainTool:
         """A tool whose ``query_json`` has no ``allowed_tools``.
@@ -1141,7 +1159,7 @@ def test_the_tool_restriction_is_passed_to_a_tool_that_takes_it(tmp_path):
     repo = _repo_with_base(tmp_path)
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
 
     orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
 
@@ -1172,7 +1190,7 @@ def test_the_audit_repair_is_written_past_ten_attempts(
     repo = _repo_with_base(tmp_path)
     orch = _orchestrator(tmp_path, repo)
     assert orch._run_merge_audit_preflight() is None
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
 
     # A throwaway state database: the writer reads the plan's own rows,
     # and this test must not read the operator's live one.
@@ -1382,7 +1400,7 @@ def test_the_round_stops_at_the_merge_audit(monkeypatch, tmp_path):
     # The plan's first run writes the baseline; the merge is made after
     # it, so the next run sees a **new** merge.
     assert orch._run_merge_audit_preflight() is None
-    _make_a_synthesized_merge(repo)
+    _make_an_unexplainable_merge(repo)
     orch.coding_tool = _FakeTool([_fail_answer(["f.txt"])])
 
     reached = []
@@ -1781,3 +1799,193 @@ def test_a_pass_that_survived_an_interruption_is_not_paid_for_twice(
     )
     record = merge_audit.load_record(orch.plan_dir)
     assert record["merges"][newer]["status"] == merge_audit.STATUS_REVIEW_PASSED
+
+
+# ---------------------------------------------------------------------------
+# The mechanical layer (2027-01-02, P1-2)
+# ---------------------------------------------------------------------------
+#
+# 「固定代码能判的就别起 LLM，判不了的才升给 LLM」。
+#
+# 三个 blob 已经能说死的情形不必问模型：
+#
+# * ``explained_by_merge`` —— 结果**恰好**等于 git 自己的三方合并
+#   （``git merge-file`` 无冲突地合并出来的那个内容）。两侧的改动都在、
+#   没有第三份内容：这是事实，不是判断。
+# * ``dropped_to_base`` —— 结果与 base **逐字节相同**，而两侧之一改了它：
+#   那一侧的改动在结果里**一个字节都不在**。
+# * ``dropped_by_deletion`` —— 路径在 HEAD 上没了，而两侧都留着它。
+#
+# 判不了的路径**照旧**升给 agent，而且 agent 的裁决与机械裁决落**同一结构**，
+# 记录里也标明来源。
+
+
+def _make_a_dropped_merge(repo: Path) -> str:
+    """A merge whose result threw one side's edit away.
+
+    The result is byte-for-byte the base, so the side's edit is
+    byte-for-byte absent from it — a fact, not a judgement.
+    """
+    _theirs_side(repo, extra="other.txt")
+    _ours_side(repo, content="a\nb\nc\nOURS\n")
+    _merge(repo)
+    return _finish_merge(repo, "a\nb\nc\n")
+
+
+def test_a_clean_auto_merge_is_decided_without_the_agent(tmp_path):
+    """The ordinary merge — the one the agent was asked about every time.
+
+    Two sides edited different lines; git's own three-way merge keeps
+    both.  The blobs say so, so **no model is asked**.
+    """
+    repo = _repo_with_base(tmp_path)
+    orch = _orchestrator(tmp_path, repo)
+    assert orch._run_merge_audit_preflight() is None
+
+    merge = _make_a_synthesized_merge(repo)
+
+    blocked = orch._run_merge_audit_preflight()
+
+    assert blocked is None
+    assert orch.coding_tool.calls == [], "判得了就不该起模型"
+    record = merge_audit.load_record(orch.plan_dir)
+    entry = record["merges"][merge]
+    assert entry["status"] == merge_audit.STATUS_REVIEW_PASSED
+    assert entry["verdict_source"] == merge_audit.VERDICT_SOURCE_MECHANICAL
+    kinds = [item["kind"] for item in entry["mechanical_findings"]]
+    assert kinds == [merge_audit.MECHANICAL_EXPLAINED_BY_MERGE], entry
+
+
+def test_the_skipped_agent_is_recorded_as_an_event(tmp_path):
+    """A merge that costs no model time must **say** so.
+
+    The round log is what the card reads: a merge that was decided by
+    fixed code and one that was decided by a model cost different
+    amounts, and the log has to be able to tell them apart.
+    """
+    repo = _repo_with_base(tmp_path)
+    orch = _orchestrator(tmp_path, repo)
+    assert orch._run_merge_audit_preflight() is None
+
+    merge = _make_a_synthesized_merge(repo)
+    assert orch._run_merge_audit_preflight() is None
+
+    skipped = _events_of(orch, "merge_audit_agent_skipped_mechanical")
+    assert len(skipped) == 1, skipped
+    _vp_id, data = skipped[0]
+    assert data["merge_sha"] == merge
+    assert data["verdict"] == "pass"
+    assert data["paths"] == ["f.txt"]
+    # A merge that never reached the model must not claim it started.
+    assert _events_of(orch, "merge_audit_started") == []
+
+
+def test_a_dropped_edit_is_decided_without_the_agent_and_blocks(tmp_path):
+    """A provably lost edit is a failure — and it blocks, fail-closed.
+
+    The direction is the agent's: the model's own rules say "某一侧的
+    新增在 result 里消失了 → fail".  Fixed code reaches the same
+    conclusion without the model.
+    """
+    repo = _repo_with_base(tmp_path)
+    orch = _orchestrator(tmp_path, repo)
+    assert orch._run_merge_audit_preflight() is None
+
+    merge = _make_a_dropped_merge(repo)
+
+    blocked = orch._run_merge_audit_preflight()
+
+    assert blocked is not None, "a lost edit must block the round"
+    assert orch.coding_tool.calls == [], "判得了就不该起模型"
+    record = merge_audit.load_record(orch.plan_dir)
+    entry = record["merges"][merge]
+    assert entry["status"] == merge_audit.STATUS_REVIEW_FAILED
+    assert entry["verdict_source"] == merge_audit.VERDICT_SOURCE_MECHANICAL
+    findings = entry["mechanical_findings"]
+    assert [item["kind"] for item in findings] == [
+        merge_audit.MECHANICAL_DROPPED_TO_BASE,
+    ]
+    assert findings[0]["verdict"] == "fail"
+    # The findings travel with the blocked report, in the agent's shape.
+    payload = blocked.get("merge_audit") or {}
+    assert payload["verdict"] == "fail"
+    assert [item["path"] for item in payload["files"]] == ["f.txt"]
+
+
+def test_a_merge_the_blobs_cannot_explain_still_asks_the_agent(tmp_path):
+    """A third version is not something three blobs can settle.
+
+    The result is content neither side wrote and git's own merge would
+    not produce — so the agent is asked, exactly as before.
+    """
+    repo = _repo_with_base(tmp_path)
+    orch = _orchestrator(tmp_path, repo)
+    assert orch._run_merge_audit_preflight() is None
+
+    merge = _make_an_unexplainable_merge(repo)
+    orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
+
+    blocked = orch._run_merge_audit_preflight()
+
+    assert blocked is None
+    assert len(orch.coding_tool.calls) == 1
+    record = merge_audit.load_record(orch.plan_dir)
+    entry = record["merges"][merge]
+    assert entry["status"] == merge_audit.STATUS_REVIEW_PASSED
+    assert entry["verdict_source"] == merge_audit.VERDICT_SOURCE_AGENT
+    assert "mechanical_findings" not in entry
+
+
+def test_a_broken_mechanical_rule_falls_back_to_the_agent(tmp_path, monkeypatch):
+    """规则自己出错 → 静默回落：每一条路径都照旧问模型。
+
+    一条新规则出错绝不能变成新的阻断源 —— 也不能变成"谁都别查了"。
+    """
+    repo = _repo_with_base(tmp_path)
+    orch = _orchestrator(tmp_path, repo)
+    assert orch._run_merge_audit_preflight() is None
+
+    _make_an_unexplainable_merge(repo)
+    orch.coding_tool = _FakeTool([_pass_answer(["f.txt"])])
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("the rule is broken")
+
+    monkeypatch.setattr(merge_audit, "mechanical_review", boom)
+
+    blocked = orch._run_merge_audit_preflight()
+
+    assert blocked is None
+    assert len(orch.coding_tool.calls) == 1, "回落就是照旧问模型"
+    assert _events_of(orch, "merge_audit_agent_skipped_mechanical") == []
+
+
+def test_the_mechanical_layer_answers_the_blobs_and_only_them(tmp_path):
+    """The layer itself: a positive and a negative for each rule.
+
+    This is the unit under the wiring: the three rules, each with the
+    case it covers and the case it must stay quiet about.
+    """
+    repo = _repo_with_base(tmp_path)
+    _theirs_side(repo, content="a\nb\nTHEIRS\n")
+    _ours_side(repo, content="OURS\nb\nc\n")
+    _merge(repo)
+    merge = _finish_merge(repo, "OURS\nb\nTHEIRS\n")
+
+    audit = merge_audit.audit_merge(repo, merge)
+    findings = merge_audit.mechanical_review(audit, repo)
+
+    assert [item.kind for item in findings] == [
+        merge_audit.MECHANICAL_EXPLAINED_BY_MERGE,
+    ]
+    assert findings[0].verdict == "pass"
+
+    # A third version: nothing to explain, so nothing is decided.
+    repo2 = _repo_with_base(tmp_path, "repo2")
+    _theirs_side(repo2, content="a\nb\nTHEIRS\n")
+    _ours_side(repo2, content="OURS\nb\nc\n")
+    _merge(repo2)
+    merge2 = _finish_merge(repo2, "THIRD\nb\nc\n")
+    audit2 = merge_audit.audit_merge(repo2, merge2)
+
+    assert merge_audit.mechanical_review(audit2, repo2) == []

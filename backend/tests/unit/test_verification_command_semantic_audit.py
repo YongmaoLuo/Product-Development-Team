@@ -70,6 +70,11 @@ CUSTOM = "bash -c \"source venv1/bin/activate && python tools/verify_fixture_int
 SHELL_AUDIT = "bash -c \"grep -rn 'EXAMPLE' frontend/ || echo CLEAN\""
 PYTEST_CMD = "pytest tests/api/test_foo.py -v"
 
+#: A custom script the static layer **cannot** judge: it names no runner,
+#: it swallows no exit code and it scans nothing that can be checked —
+#: so it still goes to the semantic audit.
+CUSTOM_SCRIPT = "bash -c \"sh scripts/verify_contract.sh\""
+
 
 # ---------------------------------------------------------------------------
 # 触发条件
@@ -211,13 +216,17 @@ def test_only_an_explicit_false_counts(tmp_path) -> None:
 
     误报的代价是 LLM 为过检查空转（同一教训在"每条命令都要有显式时间上限"
     上吃过一次），所以宁可漏报。
+
+    三条命令都必须是**静态层判不了**的：静态层能判的形态在进 LLM 之前就
+    被就地判掉了（见下面「固定规则先行」那一节），所以这里用一条自定义
+    脚本命令，而不是 ``SHELL_AUDIT``。
     """
     agent, _ = _agent(tmp_path, {"results": [
         {"id": "VP-001"},                       # 没有 bounded
         {"id": "VP-002", "bounded": "false"},   # 字符串，不是布尔
         {"id": "VP-003", "bounded": None},
     ]})
-    plan = _plan(CUSTOM, SHELL_AUDIT, CUSTOM)
+    plan = _plan(CUSTOM, CUSTOM_SCRIPT, CUSTOM)
 
     assert agent._llm_audit_commands(plan) == []
     for vp in plan["verification_points"]:
@@ -266,3 +275,146 @@ def test_more_than_a_batch_is_split(tmp_path) -> None:
     agent._llm_audit_commands(_plan(*([CUSTOM] * n)))
 
     assert tool.query_json.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# 固定规则先行（2027-01-02, P1-1）
+# ---------------------------------------------------------------------------
+#
+# 「固定代码能判的就别起 LLM，判不了的才升给 LLM」。
+#
+# 静态层在送进语义审计**之前**先判一遍，两条规则各自覆盖一个现场：
+#
+# * ``exit_status_always_zero`` —— 链尾落在 ``|| echo`` / ``|| true`` 这类
+#   恒成功的程序上，退出码恒为 0，VP 假通过（现场：VP-017 的
+#   ``grep … frontend/ || echo CLEAN``）；
+# * ``scan_target_missing`` —— ``grep`` 的路径参数在树里不存在，扫的是空气
+#   （同一个现场：``frontend/`` 这个目录本身就不存在）。
+#
+# 命中的走**已有**的 ``command_guard`` 落法，**不进 LLM**；判不了的照旧
+# 进语义审计。而任何一条规则出错都静默回落 —— 一条新规则出错绝不能变成
+# 新的阻断源。
+
+
+def _agent_with_project(tmp_path: Path, payload=None):
+    """An agent whose ``project_dir`` really exists on disk.
+
+    The scan rule needs a tree to answer "does this path exist"; without
+    one it answers nothing (and says so).
+    """
+    project = tmp_path / "proj"
+    (project / "src").mkdir(parents=True, exist_ok=True)
+    tool = MagicMock()
+    tool.query_json.return_value = {"results": []} if payload is None else payload
+    agent = va.VerificationAgent(
+        plan_dir=tmp_path / "plan",
+        project_dir=project,
+        coding_tool=tool,
+    )
+    return agent, tool
+
+
+def test_an_always_zero_exit_status_is_judged_without_the_llm(tmp_path) -> None:
+    """``|| echo CLEAN`` 吞掉退出码 —— 固定代码判得了，不起模型。
+
+    这是 VP-017 的现场：目录不存在，``grep`` 退 2，被 ``|| echo CLEAN``
+    吞掉，看起来"干净"。退出码恒为 0，所以这条命令**证明不了任何东西**。
+    """
+    agent, tool = _agent(tmp_path)
+    plan = _plan(SHELL_AUDIT)
+
+    findings = agent._llm_audit_commands(plan)
+
+    assert tool.query_json.call_count == 0, "判得了就不该花这次钱"
+    assert [f["violations"] for f in findings] == [["exit_status_always_zero"]]
+    guard = plan["verification_points"][0]["command_guard"]
+    assert [v["code"] for v in guard["violations"]] == ["exit_status_always_zero"]
+    assert "恒为 0" in guard["violations"][0]["detail"]
+
+
+def test_a_grep_on_a_missing_directory_is_judged_without_the_llm(
+    tmp_path,
+) -> None:
+    """``grep`` 指向树里不存在的目录 —— 扫的是空气，固定代码判得了。"""
+    agent, tool = _agent_with_project(tmp_path)
+    plan = _plan("grep -rn 'EXAMPLE' frontend/")
+
+    findings = agent._llm_audit_commands(plan)
+
+    assert tool.query_json.call_count == 0
+    assert [f["violations"] for f in findings] == [["scan_target_missing"]]
+    guard = plan["verification_points"][0]["command_guard"]
+    assert "frontend/" in guard["violations"][0]["detail"]
+
+
+def test_a_grep_on_an_existing_directory_is_not_flagged(tmp_path) -> None:
+    """反例：目录真的存在 —— 不该被判无效。"""
+    agent, tool = _agent_with_project(tmp_path)
+    plan = _plan("grep -rn 'EXAMPLE' src/")
+
+    assert agent._llm_audit_commands(plan) == []
+    assert "command_guard" not in plan["verification_points"][0]
+    assert tool.query_json.call_count == 0
+
+
+def test_a_failure_propagated_by_or_is_not_flagged(tmp_path) -> None:
+    """反例：``|| exit 1`` 把失败**传**下去了，退出码还是能判失败。
+
+    命令外面套了 ``bash -c``（静态层把外壳剥掉看脚本），而 ``bash`` 是
+    「判不了」的那一类程序 —— 所以静态层判不了它，它照旧进语义审计。
+    """
+    agent, tool = _agent(tmp_path)
+    plan = _plan("bash -c \"grep -rn 'EXAMPLE' src/ || exit 1\"")
+
+    findings = agent._llm_audit_commands(plan)
+
+    assert findings == []
+    assert "command_guard" not in plan["verification_points"][0]
+    # 静态层判不了 → 照旧进语义审计。
+    assert tool.query_json.call_count == 1
+
+
+def test_a_command_the_static_layer_cannot_judge_still_reaches_the_llm(
+    tmp_path,
+) -> None:
+    """反例：自定义脚本 —— 静态层判不了它的语义，照旧问模型。"""
+    agent, tool = _agent_with_project(tmp_path)
+    plan = _plan(CUSTOM_SCRIPT)
+
+    assert agent._llm_audit_commands(plan) == []
+    assert tool.query_json.call_count == 1
+
+
+def test_the_static_layer_does_not_touch_a_pipeline(tmp_path) -> None:
+    """管道归管道那条规则管 —— 本层不重复它，也不误判。
+
+    ``… | tail -30`` 的退出码由最后一段决定，那已经有自己的规则
+    （``exit_code_swallowed_by_pipe``）。本层只处理不含管道的命令。
+    """
+    agent, tool = _agent_with_project(tmp_path)
+    plan = _plan("pytest tests/api/test_foo.py -v | tail -30")
+
+    assert agent._llm_audit_commands(plan) == []
+    assert tool.query_json.call_count == 0
+
+
+def test_a_broken_static_rule_falls_back_to_the_llm(tmp_path, monkeypatch) -> None:
+    """规则自己出错 → 静默回落：这条命令照旧走语义审计。
+
+    一条新规则出错绝不能变成新的阻断源 —— 也不能变成"谁都别查了"。
+    """
+    agent, tool = _agent(tmp_path)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("the rule is broken")
+
+    monkeypatch.setattr(
+        va.Orchestrator, "_static_command_violations", staticmethod(boom),
+    )
+    plan = _plan(CUSTOM)
+
+    findings = agent._llm_audit_commands(plan)
+
+    assert findings == []
+    assert "command_guard" not in plan["verification_points"][0]
+    assert tool.query_json.call_count == 1, "回落就是照旧问模型"

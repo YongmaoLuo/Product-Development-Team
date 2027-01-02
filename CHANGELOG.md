@@ -54,6 +54,67 @@ and this project adheres to
   is debris and is deleted; a copy the run could not disprove is
   committed, recorded and kept; and the plan's sidecar is swept for
   the copies of tasks that can never run again.
+||||||| 7fa24825
+- **Fixed rules decide first: the command audit and the merge audit now
+  answer by code before the model is asked (P1-1, P1-2).**
+  The rule of thumb (2027-01-02): *"写死固定的东西应该能解决 80% 甚至 90%
+  的问题……最后再用 Agent 去做固定代码解决不了的审计问题"*. Two auditing
+  steps now run a **deterministic layer first** and hand the model only the
+  remainder. In both cases the LLM channel stays as the fallback, and every
+  new rule **falls back silently** when it breaks — a broken rule may never
+  become a new source of blocks.
+
+  **P1-1 — the command audit (`backend/verification_agent.py`).**
+  Two shapes are now judged by code before the semantic audit is asked:
+  *`exit_status_always_zero`* — the command's exit status is 0 whatever
+  happens, because the chain ends in a program that always succeeds
+  (`|| echo`, `|| true`), so it can never report a failure; and
+  *`scan_target_missing`* — a `grep` scans a path that does not exist in the
+  tree, so it scans nothing. The field case is VP-017's
+  `grep … frontend/ || echo CLEAN`: the directory does not exist and the
+  `||` swallows the exit code. A hit lands on the **existing**
+  `command_guard` shape and does **not** reach the LLM. The shell wrapper
+  (`bash -c "…"`) is unwrapped first, because the wrapper's exit status is
+  the script's.
+
+  **P1-2 — the merge audit (`backend/merge_audit.py`,
+  `backend/verification_agent.py`).**
+  The three-way comparison already produced four blobs per path; now they
+  also **decide** the paths they can: *`dropped_to_base`* (the result is
+  byte-for-byte the base while one side changed it — the edit is
+  byte-for-byte absent) and *`dropped_by_deletion`* (the path is gone from
+  the tree while both sides still had it) are **failures**, and
+  *`explained_by_merge`* (the result is exactly what `git merge-file`
+  produces out of the two sides — both sides' changes are in it, and there
+  is no third content) is a **pass**. The model is asked only about the
+  paths the blobs do not explain, and its answer is merged with the fixed
+  findings into the **same** structure. The record carries the source
+  (`verdict_source`, `mechanical_findings`) and the round log gets a
+  `merge_audit_agent_skipped_mechanical` event, so a merge that cost no
+  model time does not look like one that did. **The direction did not
+  change**: a proven failure is the failure the model would have called a
+  failure, and an audit that cannot settle the question still blocks.
+
+- **The failure triage asks the model only for the failures tier A
+  cannot name (P1-3).**
+  The tier that reads it is `backend/verification/failure_triage.py`; the
+  judge is `backend/verification/triage_agent.py`.
+  Tier A gained a batch of **pure rules** over the recorded failure text —
+  the provider's own quota/billing wording (402 / `insufficient_quota` /
+  `exceeded your current quota`), a timeout that names itself
+  (`deadline exceeded`, `ETIMEDOUT`, `timed out after 3600s`), the
+  machine's own words (`No space left on device`, the shell's
+  `<tool>: command not found` for a **binary**), a check that collected
+  nothing, and the framework's own "outside the agreed scope" wording.
+  The judge asks the model only when no decisive rule fires. The decisive
+  rules are a table of their own on purpose: the general text table
+  matches **words** (`timeout`, `429`, `invalid json`) and a test's own
+  output is full of them — a case named `test_timeout`, a test asserting on
+  `invalid json`. A decisive rule has to be **anchored to a line the
+  environment wrote**, so a test's wording is never read as the failure's
+  nature. `criterion_defect` deliberately still goes to the model: the
+  replacement criterion that keeps the loop moving is something only the
+  model can propose.
 ||||||| 461dcfad
 - **A converter from stored `code_review` criteria to `repo_check` criteria
   (`backend/verification_mechanical_conversion.py`), plus a read-only dry-run
