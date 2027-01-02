@@ -83,6 +83,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import json
 import logging
 import os
 import re
@@ -93,7 +94,7 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 log = logging.getLogger(__name__)
 
@@ -222,6 +223,189 @@ class TaskWorkspace:
             shutil.rmtree(self.path, ignore_errors=True)
         except Exception:  # noqa: BLE001 - cleanup must not fail an attempt
             pass
+
+
+# ---------------------------------------------------------------------------
+# The plan's sidecar of live workspaces
+# ---------------------------------------------------------------------------
+#
+# An attempt's copy is a directory, and that directory is the only thing
+# holding the attempt's work.  While the process lives, the handle in
+# ``agent.py`` knows about it.  When the process dies — a stop, a crash, a
+# restart — the handle is gone and the copy is an orphan: a directory on
+# disk that nobody recognises.  That is how a plan accumulates copies that
+# hold work no run will ever read.
+#
+# The sidecar is the plan's answer to that.  It records, per task, where
+# the copy is, which commit it started from and which attempt made it, so
+# that the NEXT PROCESS can claim the copy instead of leaving it behind
+# and starting from the project's HEAD again.
+#
+# It is a file next to the plan's other runtime state — the same idea as
+# ``.pdt-sessions.json``, which records the session ids — and never the
+# plan's database: the database is read-only to this feature, and the
+# record has to survive the crash the database did not.
+#
+# Nothing here raises.  A missing plan directory, an unreadable sidecar
+# and a sidecar that cannot be written all degrade to "this plan has no
+# recorded workspaces", which is what a plan that never used the
+# workspace feature looks like anyway.
+
+#: The sidecar's file name, inside the plan directory.
+WORKSPACE_SIDECAR_FILENAME = ".pdt-workspaces.json"
+
+#: The sidecar's schema version.  A sidecar written by another version of
+#: this code is ignored rather than half-understood.
+WORKSPACE_SIDECAR_VERSION = 1
+
+#: The key the copies live under in the sidecar document.
+WORKSPACE_SIDECAR_SECTION = "workspaces"
+
+
+def workspace_sidecar_path(plan_dir) -> Path:
+    """Where the plan's workspace sidecar lives."""
+    return Path(plan_dir) / WORKSPACE_SIDECAR_FILENAME
+
+
+#: One lock per sidecar path, so that two threads of one plan do not
+#: read-modify-write the same document at the same time.  The tasks of
+#: one micro-layer run concurrently, and each of them checkpoints its
+#: own copy — without this lock two checkpoints could drop each
+#: other's record.
+_WRITE_LOCKS: Dict[str, threading.Lock] = {}
+_WRITE_LOCKS_GUARD = threading.Lock()
+
+
+def _lock_for(path: Path) -> threading.Lock:
+    key = str(path)
+    with _WRITE_LOCKS_GUARD:
+        lock = _WRITE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _WRITE_LOCKS[key] = lock
+        return lock
+
+
+def _read_workspace_document(plan_dir) -> Optional[Dict[str, Any]]:
+    """The sidecar's whole document, or ``None`` when it is unusable.
+
+    Every failure mode — absent, unreadable, not JSON, JSON but not an
+    object, an object whose version is not the one this code writes —
+    lands on ``None``, which reads exactly like "this plan has no
+    recorded workspaces".
+    """
+    path = workspace_sidecar_path(plan_dir)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        # ``ValueError`` covers ``json.JSONDecodeError``.  A sidecar torn
+        # by a crash mid-write costs a fresh copy and nothing else.
+        log.warning(
+            "task_workspace_sidecar_unreadable: ignoring unreadable "
+            "workspace sidecar %s (%s)", path, type(exc).__name__,
+        )
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("version") != WORKSPACE_SIDECAR_VERSION:
+        return None
+    return data
+
+
+def load_workspace_records(plan_dir) -> Dict[str, Dict[str, Any]]:
+    """The plan's recorded workspaces, keyed by task id.
+
+    An entry that is not a mapping is dropped rather than returned: a
+    caller that trusted a malformed record would look for a copy at a
+    path that is not one.
+    """
+    if not plan_dir:
+        return {}
+    document = _read_workspace_document(plan_dir)
+    if not document:
+        return {}
+    section = document.get(WORKSPACE_SIDECAR_SECTION)
+    if not isinstance(section, dict):
+        return {}
+    return {
+        str(key): dict(value)
+        for key, value in section.items()
+        if isinstance(value, dict)
+    }
+
+
+def save_workspace_record(
+    plan_dir, task_id: str, record: Dict[str, Any]
+) -> None:
+    """Record one task's workspace, leaving the other tasks' records alone.
+
+    The write goes through :func:`utils.atomic_io.atomic_write_json`, so a
+    crash mid-write leaves the previous sidecar intact rather than a
+    truncated one, and it is serialised by a per-file lock, so two
+    threads of one plan do not drop each other's records.  A plan
+    directory that cannot be written costs the *record*, never the
+    workspace itself.
+    """
+    if not plan_dir or not task_id:
+        return
+    from utils.atomic_io import atomic_write_json
+
+    path = workspace_sidecar_path(plan_dir)
+    with _lock_for(path):
+        records = load_workspace_records(plan_dir)
+        records[str(task_id)] = dict(record)
+        atomic_write_json(
+            path,
+            {
+                "version": WORKSPACE_SIDECAR_VERSION,
+                WORKSPACE_SIDECAR_SECTION: records,
+            },
+            logger=log,
+        )
+
+
+def drop_workspace_record(plan_dir, task_id: str) -> None:
+    """Forget one task's workspace.  Never raises."""
+    if not plan_dir or not task_id:
+        return
+    from utils.atomic_io import atomic_write_json
+
+    path = workspace_sidecar_path(plan_dir)
+    with _lock_for(path):
+        records = load_workspace_records(plan_dir)
+        if str(task_id) not in records:
+            return
+        records.pop(str(task_id), None)
+        atomic_write_json(
+            path,
+            {
+                "version": WORKSPACE_SIDECAR_VERSION,
+                WORKSPACE_SIDECAR_SECTION: records,
+            },
+            logger=log,
+        )
+
+
+def workspace_path_is_owned(root, path) -> bool:
+    """Whether ``path`` is inside ``root``.
+
+    The orphan sweep destroys directories, so it has to be sure the
+    directory is one of OURS.  A record in the plan's own sidecar is
+    already evidence that it is; this is the second, cheaper check that
+    keeps a corrupted or hand-edited sidecar from turning into a delete
+    of somebody else's work.
+    """
+    if not root or not path:
+        return False
+    try:
+        root_resolved = Path(root).resolve()
+        path_resolved = Path(path).resolve()
+    except OSError:
+        return False
+    return _is_inside(path_resolved, root_resolved)
 
 
 def workspace_mode() -> str:

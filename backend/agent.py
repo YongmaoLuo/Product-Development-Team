@@ -16,6 +16,7 @@ import sqlite3
 import time
 import threading
 import logging
+import shutil
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -95,11 +96,16 @@ from task_workspace import (
     checkpoint_workspace,
     create_task_workspace,
     default_workspace_root,
+    drop_workspace_record,
     land_workspace_patch,
     landing_scope,
+    load_workspace_records,
     revert_workspace_patch,
+    save_workspace_record,
     workspace_has_changes,
     workspace_patch,
+    workspace_path_is_owned,
+    workspace_sidecar_path,
 )
 from base_drift import is_base_merge_task_description
 from usage_registry import plan_usage_context
@@ -268,6 +274,25 @@ _HOOK_SCRIPTS_DIR = Path(__file__).resolve().parent / "coding_tool_hooks"
 #: agents built by the test skeletons (``AutonomousAgent.__new__`` with
 #: no ``__init__``) get the same behaviour as the real ones.
 _ATTEMPT_STATE = threading.local()
+
+
+#: The task statuses that mean a task will not run again.
+#:
+#: They are the only PROOF that a task's work is worthless: the task
+#: reached a state it cannot leave, so nothing will ever read the
+#: workspace it left behind.  A task in any other state — pending,
+#: in progress, paused, stopped — may run again, and its workspace is
+#: kept for it.
+TERMINAL_TASK_STATUSES = frozenset({
+    "completed",
+    "failed",
+    "superseded",
+    "void",
+    "voided",
+    "cancelled",
+    "canceled",
+    "replaced",
+})
 
 # Re-export ``INLINE_SPEC_CODE_REVIEW_PROMPT`` so existing call sites
 # that wrote ``from agent import INLINE_SPEC_CODE_REVIEW_PROMPT`` keep
@@ -9666,6 +9691,9 @@ class AutonomousAgent:
         # concurrently.  This one is scoped to THIS attempt, and it is
         # what tells the task's own work apart from a sibling's.
         attempt_start_sha = ""
+        # Bound before the loop so that the tail below can name the
+        # attempt even when the loop never ran.
+        attempt = -1
         for attempt in range(max_retries + 1):
             if attempt >= max_retries and not extra_attempt_granted:
                 break
@@ -9753,6 +9781,13 @@ class AutonomousAgent:
                 # of letting every sub-agent re-derive the same eight
                 # facts with ``ls`` / ``find`` / ``git log``.
                 context = self._build_task_brief(task)
+
+                # 2027-01-02 — a split child continues its parent's
+                # work, in the copy the parent left behind, so it is
+                # told what the parent said.  Without this the child
+                # starts from nothing in a tree that already holds the
+                # parent's half-finished work.
+                context += self._inherited_parent_answer_block(task)
 
                 # Failure context, from two different carriers covering
                 # two different gaps:
@@ -10150,6 +10185,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         self.task_manager.record_task_failure(
                             task.id, error_msg,
                         )
+                        # A timeout says nothing about the work: the
+                        # attempt was cut off, not shown to be wrong.
+                        # The copy is committed so that the next
+                        # dispatch of this task can continue from it.
+                        self._checkpoint_attempt_workspace(task, attempt + 1)
                         return False
                     if disposition == "extra_attempt":
                         # A restart, not a longer budget: the attempt slot
@@ -10187,7 +10227,13 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     try:
                         escalated = self._refine_after_failure(
                             task=task,
-                            coder_response="",
+                            # 2027-01-02 — the refiner is given the
+                            # answer this task last produced, not an
+                            # empty string.  A split that cannot see
+                            # the parent's answer is a blind split.
+                            coder_response=self._last_coder_response(
+                                task.id
+                            ),
                             result_context=error_msg,
                             file_context="",
                             exit_code=1,
@@ -10272,6 +10318,13 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                 data={"error": error_msg[:500], "duration_sec": duration,
                                       "attempts": max_retries},
                             )
+                    # The task has no attempt left, but the reason it
+                    # has none is a TIMEOUT: the work was never shown
+                    # to be wrong.  The copy is kept and committed, so
+                    # that a later dispatch of this task can pick the
+                    # work up instead of starting from the project's
+                    # HEAD again.
+                    self._checkpoint_attempt_workspace(task, attempt + 1)
                     return False
                 except TimeoutError as e:
                     print(f"Task timed out: {e}")
@@ -10288,6 +10341,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         if self.logger:
                             self.logger.info("task_retry", f"Retrying task [{task.id}] after timeout",
                                              task_id=task.id, data={"attempt": attempt + 1, "error": str(e)[:200]})
+                        # The attempt's work must not be thrown away: a
+                        # timeout is not a verdict on the work.  The
+                        # copy is committed and the next attempt
+                        # continues from it.
+                        self._checkpoint_attempt_workspace(task, attempt + 1)
                         continue
 
                     print("Max retries reached after timeouts; delegating split to refiner...")
@@ -10306,7 +10364,13 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     try:
                         escalated = self._refine_after_failure(
                             task=task,
-                            coder_response="",
+                            # 2027-01-02 — the refiner is given the
+                            # answer this task last produced, not an
+                            # empty string.  A split that cannot see
+                            # the parent's answer is a blind split.
+                            coder_response=self._last_coder_response(
+                                task.id
+                            ),
                             result_context=error_msg,
                             file_context="",
                             exit_code=1,
@@ -10344,6 +10408,12 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                               task_id=task.id,
                                               data={"error": error_msg[:500], "duration_sec": duration,
                                                     "attempts": max_retries})
+                    # The task has no attempt left, but a timeout is
+                    # not a verdict on the work: the attempt was cut
+                    # off, not shown to be wrong.  The copy is kept and
+                    # committed so that a later dispatch can continue
+                    # from it.
+                    self._checkpoint_attempt_workspace(task, attempt + 1)
                     return False
 
                 if coder_response is None:
@@ -10354,11 +10424,20 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         self.logger.warning("task_retry", f"No response from coding tool for task [{task.id}]",
                                             task_id=task.id, data={"attempt": attempt + 1})
                     if attempt < max_retries - 1:
+                        # No answer is not a wrong answer: the
+                        # provider gave nothing back.  The copy is
+                        # committed so the next attempt continues from
+                        # the work this attempt did.
+                        self._checkpoint_attempt_workspace(task, attempt + 1)
                         continue
                     self.task_manager.record_task_failure(task.id, error_msg)
                     if self.logger:
                         self.logger.error("task_failed", f"Task [{task.id}] failed: no response from coding tool",
                                           task_id=task.id, data={"attempts": max_retries})
+                    # No answer is not a wrong answer.  The copy is
+                    # committed so that a later dispatch of this task
+                    # can continue from the work this attempt did.
+                    self._checkpoint_attempt_workspace(task, attempt + 1)
                     return False
 
                 # 2026-09-17 (C2): a blank response is a provider/infra
@@ -10375,6 +10454,14 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 # with the executor's memory; the plan-local
                 # ``agent_outputs/`` dir is the postmortem source.
                 self._persist_agent_output(task.id, attempt + 1, coder_response)
+
+                # 2027-01-02 — remember the answer this attempt
+                # produced.  The refiner needs it when the task is
+                # split (a split that does not see the parent's answer
+                # is a blind split), and a split child needs it too:
+                # the child continues the parent's work, so it is told
+                # what the parent said.
+                self._remember_coder_response(task.id, coder_response)
 
                 # Apply file changes
                 files_to_write = self.parse_files_from_response(coder_response)
@@ -10766,6 +10853,13 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                     f"[{task.id}] → {report_hint_path}"
                                 )
                                 if attempt < max_retries - 1:
+                                    # Another attempt is coming for
+                                    # this task: the copy is committed
+                                    # so that attempt continues from
+                                    # this one instead of repeating it.
+                                    self._checkpoint_attempt_workspace(
+                                        task, attempt + 1
+                                    )
                                     continue
                                 failure, occurrence = self._note_failure(
                                     task, error_msg,
@@ -10791,13 +10885,32 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                                 "occurrence": occurrence,
                                             },
                                         )
+                                    # One more attempt is coming for
+                                    # this task: the copy is committed so
+                                    # that attempt continues from this one.
+                                    self._checkpoint_attempt_workspace(
+                                        task, attempt + 1
+                                    )
                                     continue
                                 # 2026-12-04: ``True`` when the refiner
                                 # escalated the task to a human. The task
                                 # must then NOT be marked failed.
+                                #
+                                # 2027-01-02 — the answer did not deliver
+                                # its deliverable and there is no attempt
+                                # left to deliver it.  That is a verdict
+                                # about the work, so the copy goes.
+                                self._discard_attempt_workspace()
                                 escalated = self._refine_after_failure(
                                     task=task,
-                                    coder_response="",
+                                    # 2027-01-02 — the refiner is given
+                                    # the answer this task last produced,
+                                    # not an empty string.  A split that
+                                    # cannot see the parent's answer is a
+                                    # blind split.
+                                    coder_response=self._last_coder_response(
+                                        task.id
+                                    ),
                                     result_context=error_msg,
                                     file_context="",
                                     exit_code=1,
@@ -10967,6 +11080,13 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                 # an inner ``else`` — the outer ``for
                                 # attempt in range(...)`` loop will
                                 # iterate.
+                                #
+                                # Another attempt is coming for this
+                                # task, so the copy is committed and
+                                # that attempt continues from it.
+                                self._checkpoint_attempt_workspace(
+                                    task, attempt + 1
+                                )
                                 continue
                             # The configured retries are spent on the
                             # empty-diff path. 2026-10-19: before
@@ -11031,6 +11151,12 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                             "occurrence": occurrence,
                                         },
                                     )
+                                # One more attempt is coming for this
+                                # task: the copy is committed so that
+                                # attempt continues from this one.
+                                self._checkpoint_attempt_workspace(
+                                    task, attempt + 1
+                                )
                                 continue
 
                             # A repeat occurrence (or an exhausted extra
@@ -11041,9 +11167,21 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                             # 2026-12-04: unless the refiner escalated the
                             # task to a human, in which case it is NOT
                             # marked failed.
+                            #
+                            # 2027-01-02 — the attempt produced nothing
+                            # and there is no attempt left that could.
+                            # That is a verdict about the work, so the
+                            # copy goes.
+                            self._discard_attempt_workspace()
                             escalated = self._refine_after_failure(
                                 task=task,
-                                coder_response="",
+                                # 2027-01-02 — the refiner is given the
+                                # answer this task last produced, not an
+                                # empty string.  A split that cannot see
+                                # the parent's answer is a blind split.
+                                coder_response=self._last_coder_response(
+                                    task.id
+                                ),
                                 result_context=error_msg,
                                 file_context="",
                                 exit_code=1,
@@ -11186,6 +11324,14 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                             f"Inline review blocked the commit: "
                             f"{review_reason}"
                         )
+                        # 2027-01-02 — the review says "this commit
+                        # should not be made", NOT "this work is
+                        # worthless".  The task is put back to
+                        # ``pending`` and will be dispatched again, so
+                        # the copy is committed: the next dispatch
+                        # continues from it instead of doing the same
+                        # hour again.
+                        self._checkpoint_attempt_workspace(task, attempt + 1)
                         return False
 
                     # 2026-12-31 — land the attempt's change set in the
@@ -11234,10 +11380,21 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                     },
                                 )
                             if attempt < max_retries - 1:
+                                # Another attempt is coming: the copy is
+                                # committed so that attempt continues
+                                # from this one.
+                                self._checkpoint_attempt_workspace(
+                                    task, attempt + 1
+                                )
                                 continue
                             self.task_manager.record_task_failure(
                                 task.id, error_msg,
                             )
+                            # The landing failed — the work is not
+                            # wrong, it could not be applied.  The copy
+                            # is kept and committed so a later dispatch
+                            # can land it.
+                            self._checkpoint_attempt_workspace(task, attempt + 1)
                             return False
 
                     # 2026-09-10 fix: single write path. v4 splits
@@ -11606,6 +11763,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                         "paths": landed_paths[:20],
                                     },
                                 )
+                            # The commit into the project tree was
+                            # refused — the work is not wrong, it could
+                            # not be recorded.  The copy still holds it,
+                            # so the copy is committed and kept.
+                            self._checkpoint_attempt_workspace(task, attempt + 1)
                             return False
                         else:
                             print("Changes committed.")
@@ -11644,6 +11806,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                                "report_path": (
                                                    report_abs or None
                                                ) if is_report else None})
+                    # 2027-01-02 — the work is in the project tree now,
+                    # so the copy that produced it is debris: it is
+                    # destroyed when the attempt ends, whatever else
+                    # the attempt did on the way here.
+                    _ATTEMPT_STATE.workspace_landed = True
                     return True
                 else:
                     print(f"Tests failed: {test_reason}")
@@ -11693,6 +11860,14 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
 
                     if not fail_only and attempt < max_retries - 1:
                         print("Retrying with refined approach...")
+                        # 2027-01-02 — this task has another attempt
+                        # to make, so its work is worth keeping: the
+                        # copy is committed as a work in progress and
+                        # the next attempt continues from it.  The
+                        # copy's baseline stays the one the FIRST
+                        # attempt started from, so the change set
+                        # that is landed covers every attempt's work.
+                        self._checkpoint_attempt_workspace(task, attempt + 1)
                         continue
 
                     # All in-run retries exhausted — refine the task list
@@ -11798,6 +11973,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         self.task_manager.record_task_failure(
                             task.id, error_msg,
                         )
+                        # The verification did not finish, so the code
+                        # was neither proven right nor proven wrong.
+                        # The work is therefore kept: the copy is
+                        # committed and left for a later dispatch.
+                        self._checkpoint_attempt_workspace(task, attempt + 1)
                         return False
                     if disposition == "extra_attempt":
                         extra_attempt_granted = True
@@ -11838,11 +12018,24 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                     "occurrence": occurrence,
                                 },
                             )
+                        # One more attempt is coming for this task: the
+                        # copy is committed so that attempt continues
+                        # from this one.
+                        self._checkpoint_attempt_workspace(task, attempt + 1)
                         continue
 
                     # 2026-12-04: ``True`` when the refiner escalated the
                     # task to a human instead of splitting it. The task
                     # must then NOT be marked failed.
+                    #
+                    # 2027-01-02 — the answer failed its own tests and
+                    # there is no attempt left to make: the next step is
+                    # a repair task, and the context of an answer that
+                    # was proven wrong is worth nothing to anybody.
+                    # That is a verdict about the work, so the copy
+                    # goes — even when an earlier attempt of this chain
+                    # committed it.
+                    self._discard_attempt_workspace()
                     escalated = self._refine_after_failure(
                         task, coder_response, result_context, "", 1,
                         failure=failure, occurrence=occurrence,
@@ -11902,6 +12095,11 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                     attempt=attempt + 1,
                     max_attempts=attempt_bound,
                 )
+                # The provider ran out of room, which says nothing
+                # about the work.  The task stays eligible for another
+                # dispatch, so the copy is committed and kept: that
+                # dispatch continues from it.
+                self._checkpoint_attempt_workspace(task, attempt + 1)
                 return False
 
             except ApiError as e:
@@ -11960,6 +12158,9 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                         attempt=attempt + 1,
                         max_attempts=attempt_bound,
                     )
+                    # The provider ran out of room, which says nothing
+                    # about the work.  The copy is committed and kept.
+                    self._checkpoint_attempt_workspace(task, attempt + 1)
                     return False
 
                 print(f"\n{'=' * 60}")
@@ -11978,6 +12179,9 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                       f"LLM API error for task [{task.id}]: [{e.status}] {e}",
                                       task_id=task.id,
                                       data={"api_status": e.status, "retry_after": e.retry_after})
+                # An API error is a statement about the provider, not
+                # about the work.  The copy is committed and kept.
+                self._checkpoint_attempt_workspace(task, attempt + 1)
                 return False
 
             except Exception as e:
@@ -11992,6 +12196,10 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
 
                 if attempt < max_retries - 1:
                     print("Retrying after error...")
+                    # A crash is not a verdict on the work.  The copy
+                    # is committed so the next attempt continues from
+                    # it.
+                    self._checkpoint_attempt_workspace(task, attempt + 1)
                     continue
 
                 self.task_manager.record_task_failure(task.id, error_msg)
@@ -12001,8 +12209,16 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                       f"Task [{task.id}] failed after unexpected error",
                                       task_id=task.id,
                                       data={"error": str(e)[:500], "duration_sec": duration})
+                # The run crashed: nothing was proven about the work.
+                # The copy is committed and kept.
+                self._checkpoint_attempt_workspace(task, attempt + 1)
                 return False
 
+        # The attempt loop ran out without a verdict.  Nothing was
+        # proven about the work, so the work is kept: the copy is
+        # committed and left for the next dispatch.
+        if attempt >= 0:
+            self._checkpoint_attempt_workspace(task, attempt + 1)
         return False
 
     def _clean_test_command(self, test_command: str) -> str:
@@ -14974,6 +15190,21 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             return manager
         return self.git_manager
 
+    def _discard_attempt_workspace(self) -> None:
+        """Mark the attempt's copy as worthless: the run PROVED it so.
+
+        These are the failures that make the context worth nothing: a
+        test failure with no attempt left to make (the
+        next step is a repair task, and the context of an answer that
+        failed its own tests is worth nothing to anybody), an empty
+        diff, and an answer that delivered no report.
+
+        A discarded copy is destroyed even when an EARLIER attempt of
+        the same chain committed it — the chain ended with a verdict
+        about the work, and that verdict is about all of it.
+        """
+        _ATTEMPT_STATE.workspace_discarded = True
+
     def _plan_dir(self) -> Optional[Path]:
         """The plan's directory, when the executor knows one."""
         tasks_file = getattr(
@@ -14982,6 +15213,467 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         if isinstance(tasks_file, (str, Path)) and str(tasks_file):
             return Path(tasks_file).parent
         return None
+
+    # ------------------------------------------------------------------
+    # The plan's sidecar of live workspaces
+    # ------------------------------------------------------------------
+    #
+    # An attempt's copy is a directory, and that directory is the only
+    # thing holding the attempt's work.  While the process lives,
+    # ``_ATTEMPT_STATE`` knows about it.  When the process dies — a
+    # stop, a crash, a restart — that handle is gone and the copy is an
+    # orphan: a directory on disk that nobody recognises.  That is how
+    # a plan accumulates copies holding work no run will ever read.
+    #
+    # The sidecar is what the NEXT process reads instead.  It names, per
+    # task, where the copy is and which commit it started from, so a
+    # later run can CLAIM the copy and carry on from it instead of
+    # starting from the project's HEAD again.
+    #
+    # The rule for keeping and throwing away: work is kept unless
+    # the run has PROVEN it worthless.  A test failure with
+    # no attempt left to make is that proof; a quota wait, a crash, a
+    # timeout, an inline-review block and a stop are not, and their
+    # copies are committed as a work in progress and left for the next
+    # run to claim.
+
+    def _workspace_records(self) -> Dict[str, Dict[str, Any]]:
+        """The plan's recorded workspaces, keyed by task id."""
+        plan_dir = self._plan_dir()
+        if not plan_dir:
+            return {}
+        return load_workspace_records(plan_dir)
+
+    def _save_workspace_record(
+        self,
+        task_id: str,
+        workspace: TaskWorkspace,
+        attempt: int,
+        *,
+        wip_commit: str = "",
+        coder_response: str = "",
+        inherited_from: str = "",
+        parent_answer: str = "",
+        kept: bool = False,
+    ) -> None:
+        """Record where a task's copy is, so a later process can find it.
+
+        ``kept`` says the copy was DELIBERATELY preserved — the run
+        committed it because it had not proven the work worthless.  The
+        orphan sweep reads it: a kept copy outlives a task that has
+        failed, because the plan may still run that task again.
+
+        Best effort by construction: an unwritable plan directory costs
+        the *record*, never the copy itself.
+        """
+        plan_dir = self._plan_dir()
+        if not plan_dir or not task_id:
+            return
+        if not workspace.enabled or not workspace.path:
+            return
+        record: Dict[str, Any] = {
+            "path": str(workspace.path),
+            "head": workspace.head,
+            "attempt": int(attempt),
+            "wip_commit": wip_commit,
+            "kept": bool(kept),
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+        }
+        if coder_response:
+            record["coder_response"] = coder_response
+        if inherited_from:
+            record["inherited_from"] = inherited_from
+        if parent_answer:
+            record["parent_answer"] = parent_answer
+        save_workspace_record(plan_dir, str(task_id), record)
+
+    def _drop_workspace_record(self, task_id: str) -> None:
+        """Forget a task's workspace — it is gone, or it was never ours."""
+        plan_dir = self._plan_dir()
+        if not plan_dir or not task_id:
+            return
+        drop_workspace_record(plan_dir, str(task_id))
+
+    def _remember_coder_response(
+        self, task_id: str, coder_response: str
+    ) -> None:
+        """Remember the answer a task's last attempt produced.
+
+        Two readers want it.  The refiner does: a task that is split
+        needs the answer that was being worked on, and passing it an
+        empty string is what makes the split blind.  And a split
+        child's own sub-agent does: the child continues the parent's
+        work, so the child is told what the parent said.
+        """
+        if not task_id or not coder_response:
+            return
+        responses = getattr(_ATTEMPT_STATE, "coder_responses", None)
+        if responses is None:
+            responses = {}
+            _ATTEMPT_STATE.coder_responses = responses
+        responses[str(task_id)] = coder_response
+        record = self._workspace_records().get(str(task_id))
+        if record is not None:
+            record["coder_response"] = coder_response
+            plan_dir = self._plan_dir()
+            if plan_dir:
+                save_workspace_record(plan_dir, str(task_id), record)
+
+    def _last_coder_response(self, task_id: str) -> str:
+        """The answer this task last produced, from here or from the sidecar.
+
+        The answer of an attempt that RAISED does not exist in that
+        attempt — but an earlier attempt of the same task may have
+        produced one, and that is the answer the refiner needs.
+        """
+        responses = getattr(_ATTEMPT_STATE, "coder_responses", None)
+        if responses:
+            value = responses.get(str(task_id))
+            if value:
+                return value
+        record = self._workspace_records().get(str(task_id))
+        if record:
+            value = record.get("coder_response")
+            if isinstance(value, str) and value:
+                return value
+        return ""
+
+    def _parent_task_id_for(
+        self, task_id: str, records: Dict[str, Dict[str, Any]]
+    ) -> str:
+        """The task a split child inherits from, or ``""``.
+
+        A split child's id is ``<parent>-<n>`` — the refiner writes it
+        that way — and the parent's own id may contain dashes too
+        (``9-2-1`` is a child of ``9-2``).  So the parent is the
+        LONGEST recorded id the child's id starts with, which is the
+        only reading that gets nested splits right.
+        """
+        candidates = [
+            key for key in records
+            if key != str(task_id) and str(task_id).startswith(f"{key}-")
+        ]
+        if not candidates:
+            return ""
+        return max(candidates, key=len)
+
+    def _task_liveness(self) -> Optional[Tuple[Set[str], Set[str]]]:
+        """``(live ids, every id in the plan)`` — ``None`` when unreadable.
+
+        ``live`` is the set of task ids that may still run: every task
+        whose status is not terminal.  ``every`` is every id the plan
+        still knows about, terminal or not.
+
+        ``None`` means the answer could not be read — and then the
+        orphan sweep does not run, because "I cannot tell which tasks
+        are live" must not become "every workspace is an orphan".
+
+        An EMPTY list is treated the same way.  A plan with no tasks at
+        all is not a plan whose work has been thrown away; it is a
+        moment when the list could not be read, and a sweep that
+        believed it would destroy every copy the plan owns.
+        """
+        tasks = getattr(self, "task_manager", None)
+        if tasks is None:
+            return None
+        try:
+            listed = list(tasks.tasks)
+        except Exception:  # noqa: BLE001 - an unreadable task list is not
+            return None   # an answer about liveness
+        if not listed:
+            return None
+        live: Set[str] = set()
+        every: Set[str] = set()
+        for entry in listed:
+            task_id = str(getattr(entry, "id", "") or "")
+            if not task_id:
+                continue
+            every.add(task_id)
+            status = str(getattr(entry, "status", "") or "")
+            if status not in TERMINAL_TASK_STATUSES:
+                live.add(task_id)
+        return live, every
+
+    def _reclaim_orphan_workspaces(self) -> None:
+        """Reclaim the workspaces of tasks that will never run again.
+
+        The sidecar records every copy this plan made.  A record whose
+        task can no longer run — it reached a terminal status, or it is
+        gone from the task list and no live task could inherit it — is
+        an orphan: nothing will ever read that copy, and it is one more
+        directory of debris on the machine.
+
+        The rule, written down so it can be tested:
+
+        * a record whose task id is among the plan's LIVE tasks is
+          kept: that task may run again and claim it;
+        * a record whose task id is the PARENT of a live task
+          (``<id>-<n>``) is kept: the child inherits it;
+        * a record whose copy was DELIBERATELY KEPT — the run did not
+          prove the work worthless, so the copy was committed and left
+          — is kept as long as the task is still in the plan.  The
+          plan may re-queue it, and throwing the work away before
+          that happens is the waste this rule exists to avoid;
+        * anything else is destroyed and forgotten.
+
+        Only the plan's own sidecar is consulted, and only a directory
+        inside the plan's own workspace root is destroyed: this never
+        walks anybody else's directory.
+        """
+        plan_dir = self._plan_dir()
+        if not plan_dir:
+            return
+        liveness = self._task_liveness()
+        if liveness is None:
+            # The liveness of the tasks could not be read.  Keeping
+            # every record is the safe answer: an orphan that is kept
+            # costs a directory, an orphan that is destroyed by mistake
+            # costs work.
+            return
+        live, every = liveness
+        records = self._workspace_records()
+        if not records:
+            return
+        root = default_workspace_root(plan_dir, self.project_dir)
+        for task_id, record in list(records.items()):
+            if task_id in live:
+                continue
+            # A split parent is gone from the task list, but its copy
+            # is its children's to inherit.
+            if any(
+                child.startswith(f"{task_id}-") for child in live
+            ):
+                continue
+            # The copy was deliberately kept and the task is still in
+            # the plan: the plan may run it again, and the work in it
+            # is the work that run will want.
+            if record.get("kept") and task_id in every:
+                continue
+            path = str(record.get("path") or "")
+            if path and Path(path).is_dir() and workspace_path_is_owned(
+                root, path
+            ):
+                shutil.rmtree(path, ignore_errors=True)
+            drop_workspace_record(plan_dir, task_id)
+
+    def _claim_workspace_copy(
+        self, task, attempt: int
+    ) -> Optional[TaskWorkspace]:
+        """The copy the plan's sidecar names for this task — claimed.
+
+        Two ways the sidecar names a copy this task may continue:
+
+        * the task's OWN record — the task was interrupted, or was
+          re-dispatched after a failure, and its copy is still on disk;
+        * the record of the task's PARENT — the refiner split the parent
+          into children, and the first child to be dispatched inherits
+          the parent's copy.
+
+        The record is MOVED, not copied: the claiming task takes it
+        over.  Two tasks working in one directory would be two attempts
+        writing into the same tree, which is the accident the
+        per-attempt copy exists to prevent.  The second child of a
+        split therefore finds no record and starts from a fresh copy.
+
+        ``None`` means there is nothing to claim — the caller makes a
+        fresh copy, exactly as it did before this existed.
+        """
+        plan_dir = self._plan_dir()
+        if not plan_dir:
+            return None
+        task_id = str(getattr(task, "id", "") or "")
+        if not task_id:
+            return None
+        records = self._workspace_records()
+        record = records.get(task_id)
+        inherited_from = ""
+        if not record:
+            parent_id = self._parent_task_id_for(task_id, records)
+            if parent_id:
+                record = records.get(parent_id)
+                inherited_from = parent_id
+        if not record:
+            return None
+        path = str(record.get("path") or "")
+        head = str(record.get("head") or "")
+        copy = Path(path) if path else None
+        if (
+            copy is None
+            or not copy.is_dir()
+            or not (copy / ".git").exists()
+        ):
+            # The copy is gone, or it is not the repository it was.
+            # The record is stale either way: drop it and let the
+            # caller make a fresh copy.
+            drop_workspace_record(plan_dir, task_id)
+            if inherited_from:
+                drop_workspace_record(plan_dir, inherited_from)
+            return None
+        workspace = TaskWorkspace(
+            task_id=task_id,
+            attempt=attempt,
+            enabled=True,
+            reason=(
+                "claimed the copy the plan's sidecar recorded"
+                if not inherited_from
+                else (
+                    "inherited the copy of the parent task "
+                    f"[{inherited_from}]"
+                )
+            ),
+            path=copy,
+            head=head,
+            resumable=True,
+        )
+        # Move the record onto the claiming task.
+        moved = dict(record)
+        moved["path"] = path
+        moved["head"] = head
+        moved["attempt"] = int(attempt)
+        moved["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        if inherited_from:
+            moved["inherited_from"] = inherited_from
+            # The parent's answer travels with the copy: the child is
+            # told what the parent said before it starts.
+            moved["parent_answer"] = str(
+                record.get("coder_response") or ""
+            )
+        moved["kept"] = bool(record.get("kept"))
+        save_workspace_record(plan_dir, task_id, moved)
+        if inherited_from:
+            drop_workspace_record(plan_dir, inherited_from)
+            # The parent's answer is the last answer this task knows,
+            # until the child produces one of its own.
+            parent_answer = str(record.get("coder_response") or "")
+            if parent_answer:
+                self._remember_coder_response(task_id, parent_answer)
+        if self.logger:
+            self.logger.info(
+                "task_workspace_reclaimed",
+                (
+                    f"Task [{task_id}] attempt {attempt} continues in the "
+                    f"copy the plan's sidecar recorded"
+                ),
+                task_id=task_id,
+                data={
+                    "attempt": attempt,
+                    "path": path,
+                    "head": head,
+                    "inherited_from": inherited_from,
+                },
+            )
+        log.info(
+            "task_workspace_reclaimed: task=%s attempt=%s path=%s "
+            "inherited_from=%s",
+            task_id, attempt, path, inherited_from or "-",
+        )
+        _ATTEMPT_STATE.workspace = workspace
+        return workspace
+
+    def _inherit_parent_workspace(
+        self, task, attempt: int, parent_workspace: TaskWorkspace
+    ) -> Optional[TaskWorkspace]:
+        """The parent's copy, inherited by the child of a split.
+
+        The refiner splits a task that was too big, and the parent's
+        half-finished work is in the parent's copy.  The child that
+        runs next continues in that copy — the same directory and the
+        same baseline — so the split does not throw the parent's work
+        away.
+
+        The copy is TAKEN, not shared: the parent's record is moved to
+        the child, so a second child of the same parent finds nothing
+        to inherit and starts from a fresh copy.  Two tasks working in
+        one directory would be two attempts writing into the same tree.
+        """
+        task_id = str(getattr(task, "id", "") or "")
+        parent_id = str(getattr(parent_workspace, "task_id", "") or "")
+        path = Path(parent_workspace.path)
+        if not path.is_dir() or not (path / ".git").exists():
+            return None
+        parent_answer = self._last_coder_response(parent_id)
+        workspace = TaskWorkspace(
+            task_id=task_id,
+            attempt=attempt,
+            enabled=True,
+            reason=f"inherited the copy of the parent task [{parent_id}]",
+            path=path,
+            head=parent_workspace.head,
+            resumable=True,
+        )
+        self._save_workspace_record(
+            task_id,
+            workspace,
+            attempt,
+            inherited_from=parent_id,
+            parent_answer=parent_answer,
+            kept=True,
+        )
+        self._drop_workspace_record(parent_id)
+        if parent_answer:
+            # The parent's answer is the last answer this task knows,
+            # until the child produces one of its own.
+            self._remember_coder_response(task_id, parent_answer)
+        if self.logger:
+            self.logger.info(
+                "task_workspace_reclaimed",
+                (
+                    f"Task [{task_id}] attempt {attempt} continues in the "
+                    f"copy the parent task [{parent_id}] left behind"
+                ),
+                task_id=task_id,
+                data={
+                    "attempt": attempt,
+                    "path": str(path),
+                    "head": parent_workspace.head,
+                    "inherited_from": parent_id,
+                },
+            )
+        log.info(
+            "task_workspace_reclaimed: task=%s attempt=%s path=%s "
+            "inherited_from=%s",
+            task_id, attempt, path, parent_id,
+        )
+        _ATTEMPT_STATE.workspace = workspace
+        return workspace
+
+    def _inherited_parent_answer(self, task_id: str) -> str:
+        """The parent task's last answer, when this task inherited it.
+
+        A split child's sub-agent works in the copy its parent left
+        behind, so it is told what the parent said before it starts.
+        """
+        record = self._workspace_records().get(str(task_id))
+        if not record:
+            return ""
+        if not str(record.get("inherited_from") or ""):
+            return ""
+        return str(record.get("parent_answer") or "")
+
+    def _inherited_parent_answer_block(self, task) -> str:
+        """The brief block that hands a split child its parent's answer.
+
+        Empty when the task did not inherit anything — the ordinary
+        case, and the one that must not grow the prompt.
+        """
+        task_id = str(getattr(task, "id", "") or "")
+        answer = self._inherited_parent_answer(task_id)
+        if not answer:
+            return ""
+        record = self._workspace_records().get(task_id) or {}
+        parent_id = str(record.get("inherited_from") or "")
+        # Bounded: the parent's answer is context, not the brief.
+        excerpt = answer[:4000]
+        if len(answer) > len(excerpt):
+            excerpt += "\n[...truncated...]"
+        return (
+            f"\n\n## The task you were split out of\n\n"
+            f"This task is part {task_id} of the split of task "
+            f"[{parent_id}], and you are working in the copy that task "
+            f"left behind.  Its last answer is below — read it as the "
+            f"state the work was left in, not as an instruction.\n\n"
+            f"<parent-task-answer>\n{excerpt}\n</parent-task-answer>\n"
+        )
 
     def _checkpoint_attempt_workspace(self, task, attempt: int) -> str:
         """Commit the attempt's private copy, so the next attempt keeps it.
@@ -14996,6 +15688,19 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         repository of its own, so the project's history is not touched
         at all.  The copy is still destroyed when the TASK ends; this
         only buys the next attempt of the same task a head start.
+
+        **Who calls this is a judgement, not a detail.**  The copy is
+        committed when the run has NOT proven the attempt worthless:
+        the task has another attempt to make, or the attempt was
+        interrupted for a reason that says nothing about the work (a
+        quota wait, a crash, a timeout, an inline-review block).  It
+        is NOT committed when the answer itself was proven wrong and
+        the task has no attempt left — that is the one case where the
+        context is worth nothing to anybody.
+
+        The commit is recorded in the plan's sidecar as well, so the
+        copy can be claimed by a LATER PROCESS: a copy that only this
+        process knows about is a copy that a restart throws away.
 
         Returns the commit's sha, or ``""`` when there was nothing to
         commit.  Never raises — a checkpoint that fails must not break
@@ -15019,6 +15724,16 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         )
         if sha:
             workspace.resumable = True
+            self._save_workspace_record(
+                str(getattr(task, "id", "") or ""),
+                workspace,
+                attempt,
+                wip_commit=sha,
+                coder_response=self._last_coder_response(
+                    str(getattr(task, "id", "") or "")
+                ),
+                kept=True,
+            )
             if self.logger:
                 self.logger.info(
                     "task_workspace_wip_committed",
@@ -15042,6 +15757,16 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         # can continue from them.
         if workspace_has_changes(workspace):
             workspace.resumable = True
+            self._save_workspace_record(
+                str(getattr(task, "id", "") or ""),
+                workspace,
+                attempt,
+                wip_commit="",
+                coder_response=self._last_coder_response(
+                    str(getattr(task, "id", "") or "")
+                ),
+                kept=True,
+            )
             if self.logger:
                 self.logger.warning(
                     "task_workspace_wip_failed",
@@ -15064,27 +15789,43 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
     def _begin_attempt_workspace(
         self, task, attempt: int,
     ) -> TaskWorkspace:
-        """Create this attempt's private copy of the project tree.
+        """This attempt's private copy of the project tree.
 
-        The previous attempt's copy is destroyed first: it has served
-        its purpose (its change set was landed, or it was thrown away),
+        There are three ways the copy is found, and they are consulted
+        in this order:
+
+        1. **The previous attempt's copy**, when it holds work worth
+           continuing — one that was committed as a work in progress.
+           That copy is CONTINUED rather than destroyed: the next
+           attempt of the same task picks up where the previous one
+           left off, instead of doing the same work again from the
+           project's HEAD.
+        2. **The plan's sidecar**, when this process does not know
+           about the copy — a NEW process, after a stop or a crash.
+           The sidecar names the copy, the path, the baseline it
+           started from, and the next attempt claims it.  This is what
+           makes "the session survived, the working copy did not" a
+           thing that cannot happen.
+        3. **A fresh copy**, when there is nothing to continue.
+
+        A copy that is not continued is destroyed: it has served its
+        purpose (its change set was landed, or it was thrown away),
         and leaving it on disk would fill the workspace root with the
         debris of a long run.
-
-        The EXCEPTION is a copy that holds work worth keeping — one
-        that a hard timeout committed as a work in progress.  That copy
-        is CONTINUED rather than destroyed: the next attempt of the
-        same task picks up where the timed-out attempt left off,
-        instead of doing the same work again from the project's HEAD.
         """
         previous = self._active_workspace()
+        # A new attempt starts: nothing has been landed yet, and
+        # nothing has been proven worthless yet.
+        _ATTEMPT_STATE.workspace_landed = False
+        _ATTEMPT_STATE.workspace_discarded = False
+        task_id = str(getattr(task, "id", "") or "")
         if (
             previous is not None
             and previous.enabled
             and previous.path
             and getattr(previous, "resumable", False)
             and str(getattr(previous, "task_id", ""))
-            == str(getattr(task, "id", "") or "")
+            == task_id
             and Path(previous.path).is_dir()
         ):
             # Continue the copy.  Its baseline (``head``) stays the
@@ -15092,7 +15833,27 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             # set exported at the end covers the first attempt's work
             # and this one's.
             previous.attempt = attempt
-            previous.resumable = False
+            # 2027-01-02 — the copy stays RESUMABLE.  This used to be
+            # cleared here, and the clearing was the bug: a copy that
+            # had been continued once could not be continued again, so
+            # the second attempt's failure destroyed the work the
+            # first two attempts had done.  A retry chain is a chain —
+            # every link of it is worth keeping until the run proves
+            # otherwise.
+            previous.resumable = True
+            _previous_record = self._workspace_records().get(
+                str(getattr(task, "id", "") or ""), {}
+            )
+            self._save_workspace_record(
+                str(getattr(task, "id", "") or ""),
+                previous,
+                attempt,
+                wip_commit=str(_previous_record.get("wip_commit") or ""),
+                coder_response=self._last_coder_response(
+                    str(getattr(task, "id", "") or "")
+                ),
+                kept=bool(_previous_record.get("kept")),
+            )
             if self.logger:
                 self.logger.info(
                     "task_workspace_continued",
@@ -15114,8 +15875,39 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             )
             _ATTEMPT_STATE.workspace = previous
             return previous
+        if (
+            previous is not None
+            and previous.enabled
+            and previous.path
+            and str(getattr(previous, "task_id", "")) not in ("", task_id)
+            and task_id.startswith(
+                f"{str(getattr(previous, 'task_id', ''))}-"
+            )
+            and Path(previous.path).is_dir()
+        ):
+            # The previous copy belongs to THIS task's PARENT: the
+            # refiner split the parent into children, and this child
+            # continues the parent's work in the copy the parent left
+            # behind.  Throwing that copy away would throw away the
+            # parent's half-finished work, which nothing has proven
+            # worthless.
+            inherited = self._inherit_parent_workspace(
+                task, attempt, previous
+            )
+            if inherited is not None:
+                return inherited
         if previous is not None:
             previous.destroy()
+            self._drop_workspace_record(
+                str(getattr(previous, "task_id", "") or "")
+            )
+        # No copy in this process.  The plan's sidecar may still name
+        # one: a copy this run made before it was restarted, or the
+        # copy of the parent task this task was split out of.
+        self._reclaim_orphan_workspaces()
+        claimed = self._claim_workspace_copy(task, attempt)
+        if claimed is not None:
+            return claimed
         # A base merge is not a set of edited files: its deliverable is a
         # MERGE COMMIT — a commit with two parents, the second one the
         # base — and the round's probe asks whether the base is an
@@ -15192,6 +15984,18 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 "task_workspace_unavailable: %s", workspace.reason
             )
         else:
+            # 2027-01-02 — the copy is recorded in the plan's sidecar
+            # the moment it exists, not only when it is checkpointed.
+            # A process that is killed mid-attempt never runs a
+            # checkpoint, and a copy that only the killed process knew
+            # about is a copy nobody can ever claim — which is exactly
+            # the "the session survived, the working copy did not"
+            # failure this is here to remove.
+            self._save_workspace_record(
+                str(getattr(task, "id", "") or ""),
+                workspace,
+                attempt,
+            )
             if self.logger:
                 self.logger.info(
                     "task_workspace_created",
@@ -15285,11 +16089,46 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             pass
 
     def _end_attempt_workspace(self) -> None:
-        """Destroy the attempt's copy and forget it."""
+        """End the attempt's copy — destroy it, or keep it for later.
+
+        The copy is thrown away when the run has PROVEN the attempt
+        worthless:
+
+        * the change set was landed — the work is in the project tree
+          now, and the copy is a second copy of it;
+        * the task failed for good — a test failure with no attempt
+          left to make.  The next step is a repair task, and the
+          context of an answer that was proven wrong is worth nothing
+          to anybody.
+
+        The copy is KEPT when the run has proven nothing: the attempt
+        was interrupted (a quota wait, a crash, a timeout), the task
+        was put back for another try, or the process may be killed
+        before it gets here at all.  A kept copy has been committed as
+        a work in progress and is recorded in the plan's sidecar, so
+        the next process can claim it.
+
+        The distinction: keep the work unless the run has shown that
+        the work is worthless.
+        """
         workspace = self._active_workspace()
         if workspace is None:
             return
+        task_id = str(getattr(workspace, "task_id", "") or "")
+        landed = bool(getattr(_ATTEMPT_STATE, "workspace_landed", False))
+        discarded = bool(
+            getattr(_ATTEMPT_STATE, "workspace_discarded", False)
+        )
+        if not landed and not discarded and getattr(
+            workspace, "resumable", False
+        ):
+            # Kept.  The sidecar already points at it; the handle in
+            # this thread is dropped so that the next task in this
+            # thread does not inherit a copy that is not its own.
+            _ATTEMPT_STATE.workspace = None
+            return
         workspace.destroy()
+        self._drop_workspace_record(task_id)
         _ATTEMPT_STATE.workspace = None
 
     def _landing_lock_file(self) -> Optional[Path]:
