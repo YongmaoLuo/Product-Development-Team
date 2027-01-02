@@ -546,6 +546,19 @@ class _StubCodingTool:
         return self._response
 
 
+#: An answer that carries the evidence the second pass now asks
+#: for before the reviewer is invoked: the terminal output that
+#: shows the work was done, and a file the claim can be read
+#: against.
+_EVIDENCE = (
+    "Changed src/signals.py:42.\n\n"
+    "```\n"
+    "$ pytest -q tests/test_signals_window.py\n"
+    "2 passed in 0.10s\n"
+    "```\n"
+)
+
+
 def _stub_agent(coding_tool) -> Any:
     """The smallest object ``_audit_task_second_pass`` will accept.
 
@@ -561,6 +574,11 @@ def _stub_agent(coding_tool) -> Any:
         project_dir = None
         _looks_like_audit_task = AutonomousAgent._looks_like_audit_task
         _audit_task_second_pass = AutonomousAgent._audit_task_second_pass
+        # The second pass runs the mechanical evidence gates before
+        # it calls the reviewer, so the stub carries them too.
+        _mechanical_evidence_gates = (
+            AutonomousAgent._mechanical_evidence_gates
+        )
         # Read off the class as well: the second pass passes it to
         # ``coding_tool.query``, so omitting it raises before the call
         # and the "did the review run?" assertion would read as a silent
@@ -603,7 +621,7 @@ def test_the_second_pass_gates_a_task_with_no_runnable_command():
     coding_tool = _StubCodingTool("AUDIT_VERDICT: FAILED\nREASON: no evidence")
     agent = _stub_agent(coding_tool)
 
-    passed, reason = agent._audit_task_second_pass(task, "I fixed it.")
+    passed, reason = agent._audit_task_second_pass(task, _EVIDENCE)
 
     assert coding_tool.calls, (
         "a task with no runnable command must reach the adversarial "
@@ -627,7 +645,7 @@ def test_the_second_pass_lets_a_sustained_answer_through():
     )
     agent = _stub_agent(coding_tool)
 
-    passed, reason = agent._audit_task_second_pass(task, "I fixed it.")
+    passed, reason = agent._audit_task_second_pass(task, _EVIDENCE)
 
     assert passed is True
     assert reason == ""
@@ -644,7 +662,7 @@ def test_a_task_with_a_runnable_command_skips_the_second_pass():
     coding_tool = _StubCodingTool("AUDIT_VERDICT: FAILED\nREASON: n/a")
     agent = _stub_agent(coding_tool)
 
-    passed, reason = agent._audit_task_second_pass(task, "I fixed it.")
+    passed, reason = agent._audit_task_second_pass(task, _EVIDENCE)
 
     assert coding_tool.calls == []
     assert (passed, reason) == (True, "")

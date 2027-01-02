@@ -402,7 +402,12 @@ def test_the_second_pass_reviews_the_report_not_the_chat_reply(tmp_path):
     project.mkdir()
     report = tmp_path / "report.md"
     report.write_text(
-        "证据：src/a.py:42 仍无重试；src/b.py:11 捕获后丢弃。\n裁定：不可行。\n",
+        "证据：src/a.py:42 仍无重试；src/b.py:11 捕获后丢弃。\n"
+        "```\n"
+        "$ pytest -q tests/test_retry.py\n"
+        "1 failed in 0.20s\n"
+        "```\n"
+        "裁定：不可行。\n",
         encoding="utf-8",
     )
 
@@ -429,7 +434,17 @@ def test_a_long_report_is_bounded_and_marked(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     report = tmp_path / "report.md"
-    report.write_text("A" * 25000, encoding="utf-8")
+    # The evidence goes FIRST: a report longer than the bound is cut
+    # before anybody reads it, so evidence at the end would reach
+    # neither the reviewer nor the gate that runs before it.
+    evidence = (
+        "证据在 src/a.py:42。\n"
+        "```\n"
+        "$ pytest -q tests/test_a.py\n"
+        "2 passed in 0.10s\n"
+        "```\n"
+    )
+    report.write_text(evidence + "A" * 25000, encoding="utf-8")
 
     agent = _audit_agent(project)
     task = _report_task(report, project)
@@ -437,9 +452,10 @@ def test_a_long_report_is_bounded_and_marked(tmp_path):
     agent._audit_task_second_pass(task, "chat reply")
 
     prompt = agent.coding_tool.query.call_args.args[0]
-    assert "A" * 20000 in prompt
+    kept = 20000 - len(evidence)
+    assert "A" * kept in prompt
     assert "...[truncated]" in prompt
-    assert "A" * 20001 not in prompt
+    assert "A" * (kept + 1) not in prompt
 
 
 def test_a_missing_report_fails_the_second_pass(tmp_path):
@@ -476,7 +492,15 @@ def test_a_report_task_is_reviewed_even_with_a_passing_command(tmp_path):
     project = tmp_path / "project"
     project.mkdir()
     report = tmp_path / "report.md"
-    report.write_text("结论如下。\n", encoding="utf-8")
+    report.write_text(
+        "结论如下。\n"
+        "证据在 src/a.py:42。\n"
+        "```\n"
+        "$ pytest -q tests/test_a.py\n"
+        "2 passed in 0.10s\n"
+        "```\n",
+        encoding="utf-8",
+    )
 
     agent = _audit_agent(project)
     task = _report_task(report, project)

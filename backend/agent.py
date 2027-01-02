@@ -129,6 +129,13 @@ from task import (
 from test_command_quality import inspect_command as inspect_test_command
 from test_command_quality import find_vacuous_pass as _find_vacuous_pass
 from test_command_quality import check_falsifiable as _check_falsifiable
+# 2027-01-02 — the deterministic part of the execution-time audit, as
+# rules rather than as a prompt. See the module's own docstring for what
+# each rule is aimed at.
+from execution_audit_gates import (
+    run_change_set_gates,
+    run_evidence_gates,
+)
 from config import AgentConfig
 from config_registry import ConfigRegistry
 from failure_classification import (
@@ -11228,6 +11235,39 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                     )
                             return False
 
+                    # 2027-01-02 — the deterministic part of the audit,
+                    # run BEFORE the review that spends a model.
+                    #
+                    # The inline review below is a model asked to grade
+                    # the change set, and it fails open: a network error
+                    # or an unparsable reply lets the task through.  The
+                    # defects it keeps catching are a narrow class that
+                    # no model is needed to see — a file that does not
+                    # parse, a test file that lost its tests, a binary
+                    # artefact replaced by a text stub, a commit the
+                    # answer claims and the repository does not have.
+                    # Those are rules, and a rule runs the same way every
+                    # time; a model is left with what only a model can
+                    # judge (does the change do what the spec asked).
+                    #
+                    # The gate reads THIS attempt's change set and THIS
+                    # attempt's baseline, so it judges what this attempt
+                    # produced.  It fails OPEN: a rule that cannot be
+                    # evaluated (no git, no baseline, a timeout) says so
+                    # and lets the task through.  Only a rule that
+                    # positively fires blocks.
+                    mechanical_blocks = self._mechanical_change_set_gates(
+                        task=task,
+                        baseline=baseline_sha,
+                        changed_files=changed_files,
+                        answer=coder_response,
+                    )
+                    if mechanical_blocks:
+                        self._block_on_mechanical_gates(
+                            task, mechanical_blocks, "change_set",
+                        )
+                        return False
+
                     # Inline spec+code self-review (DP3).
                     # The cross-verify layer proves the test command
                     # exits 0, but a subagent can still write code that
@@ -13485,6 +13525,48 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                 )
             coder_response = report_text
 
+        # 2027-01-02 — the evidence rules run BEFORE the reviewer.
+        #
+        # The second pass is a model asked "does this answer satisfy the
+        # spec?", and it fails open.  But a large part of what it is
+        # asked to judge is not a matter of opinion: an answer with no
+        # runnable test command has to carry the terminal output that
+        # shows the work was done, it has to point at a real file, and
+        # it must not hand the verification back to the user.  Those are
+        # rules, and a rule that fires IS a verdict — the model is not
+        # asked about a case the rules already settled, and the answer
+        # that would have been rejected is rejected without a token
+        # spent on it.
+        #
+        # The rules are judged on the SAME text the reviewer would have
+        # seen: for a report task that is the report file, not the chat
+        # reply that produced it.
+        evidence_blocks = self._mechanical_evidence_gates(
+            task=task,
+            answer=coder_response,
+            has_runnable_command=has_runnable_command,
+            is_report=is_report,
+        )
+        if evidence_blocks:
+            reason = "; ".join(block.reason for block in evidence_blocks)
+            if self.logger:
+                for block in evidence_blocks:
+                    self.logger.warning(
+                        "mechanical_audit_gate_blocked",
+                        f"Audit second pass for [{task.id}] was refused by "
+                        f"the mechanical gate [{block.gate}]: "
+                        f"{block.reason[:200]}",
+                        task_id=task.id,
+                        data={"stage": "second_pass", **block.as_data()},
+                    )
+                self.logger.warning(
+                    "task_audit_second_pass_failed",
+                    f"Audit second pass rejected [{task.id}]: {reason}",
+                    task_id=task.id,
+                    data={"reason": reason[:500]},
+                )
+            return False, f"mechanical_audit_gate: {reason}"
+
         spec = (
             f"## Task title\n{getattr(task, 'title', '')}\n\n"
             f"## Task description\n{getattr(task, 'description', '')}"
@@ -14672,6 +14754,137 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         # Keep the last 4000 chars so the prompt never gets bloated
         # on huge diffs — the LLM only needs the headline stat.
         return (proc.stdout or "")[-4000:]
+
+    def _mechanical_change_set_gates(
+        self,
+        task,
+        baseline: str,
+        changed_files: list[str],
+        answer: str,
+    ) -> list:
+        """Run the deterministic change-set rules over this attempt's work.
+
+        The change set is the attempt's own, filtered the way the rest
+        of the executor filters it: a runtime artefact (a log, a lock
+        file, a cache directory) is not a deliverable and is not judged.
+
+        Never raises.  A gate that cannot answer must not become a gate
+        that blocks everything, so an internal failure is logged and the
+        task goes on to the review exactly as it did before.
+        """
+        try:
+            paths: list[str] = []
+            for raw in changed_files or []:
+                norm = _normalise_repo_path(str(raw))
+                if not norm or _is_runtime_artifact(norm):
+                    continue
+                paths.append(norm)
+            return run_change_set_gates(
+                tree_root=self._attempt_project_dir(task),
+                changed_files=paths,
+                baseline=baseline or "",
+                answer=answer or "",
+            )
+        except Exception as exc:  # noqa: BLE001 — fail open
+            if self.logger:
+                self.logger.warning(
+                    "mechanical_audit_gate_error",
+                    f"Mechanical audit gates could not run for "
+                    f"[{getattr(task, 'id', '?')}]: "
+                    f"{type(exc).__name__}: {exc}",
+                    task_id=getattr(task, "id", None),
+                    data={"exception": type(exc).__name__},
+                )
+            return []
+
+    def _mechanical_evidence_gates(
+        self,
+        task,
+        answer: str,
+        has_runnable_command: bool,
+        is_report: bool,
+    ) -> list:
+        """Run the deterministic evidence rules over the answer under review.
+
+        Never raises, for the same reason the change-set gates do not:
+        a rule that cannot be evaluated says nothing.
+        """
+        try:
+            # The tree is only needed by the rules that ask whether a
+            # path in the answer really exists.  An agent that cannot
+            # say where its tree is still gets the rules that do not
+            # need it (the terminal output, the phrasing, the claimed
+            # commit).
+            tree_root = None
+            try:
+                tree_root = self._attempt_project_dir(task)
+            except Exception:  # noqa: BLE001
+                tree_root = None
+            return run_evidence_gates(
+                answer=answer or "",
+                tree_root=tree_root,
+                has_runnable_command=bool(has_runnable_command),
+                is_report=bool(is_report),
+            )
+        except Exception as exc:  # noqa: BLE001 — fail open
+            if self.logger:
+                self.logger.warning(
+                    "mechanical_audit_gate_error",
+                    f"Mechanical evidence gates could not run for "
+                    f"[{getattr(task, 'id', '?')}]: "
+                    f"{type(exc).__name__}: {exc}",
+                    task_id=getattr(task, "id", None),
+                    data={"exception": type(exc).__name__},
+                )
+            return []
+
+    def _block_on_mechanical_gates(
+        self,
+        task,
+        blocks: list,
+        stage: str,
+    ) -> None:
+        """Refuse the task the way a blocked review refuses it.
+
+        The same disposition as the inline review's block: the task goes
+        back to ``pending``, the checkpoint commit is not written, and
+        the reason is recorded on the task.  One event per rule that
+        fired, so the operator can see WHICH rule fired and not only
+        that something did.
+        """
+        reason = "; ".join(block.reason for block in blocks)
+        self.task_manager.record_task_failure(task.id, reason)
+        self.task_manager.update_task_status(task.id, "pending")
+        # Persist the reset-to-pending status so the next ``_load_tasks``
+        # reload reflects it.
+        try:
+            self._persist_task_status(task)
+        except Exception as persist_exc:  # noqa: BLE001
+            if self.logger is not None:
+                try:
+                    self.logger.warning(
+                        "task_persist_skipped",
+                        f"Could not persist task [{task.id}] "
+                        f"status='pending' (mechanical audit gate block) "
+                        f"to plan_execution.task_progress: "
+                        f"{type(persist_exc).__name__}: {persist_exc}",
+                        task_id=task.id,
+                        data={"error": str(persist_exc)[:500]},
+                    )
+                except Exception:
+                    pass
+        if self.logger:
+            for block in blocks:
+                self.logger.warning(
+                    "mechanical_audit_gate_blocked",
+                    f"Task [{task.id}] blocked by the mechanical audit gate "
+                    f"[{block.gate}]: {block.reason[:200]}",
+                    task_id=task.id,
+                    data={"stage": stage, **block.as_data()},
+                )
+        print(
+            f"Mechanical audit gate blocked the commit: {reason}"
+        )
 
     def _inline_spec_code_review(
         self,
