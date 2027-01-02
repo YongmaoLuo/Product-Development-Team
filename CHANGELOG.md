@@ -47,6 +47,30 @@ and this project adheres to
   (`scripts/ci_gate.sh` → `scripts/ci_gha.sh`) is untouched: it pushes to the
   cloud, where there is no local pytest process and no ledger to read.
 
+||||||| 3ccf7c87
+- **The deterministic part of the execution-time audit, written down as rules
+  (`backend/execution_audit_gates.py`).**
+  The execution-time audit chain has exactly two steps that spend a model — the
+  inline spec/code review and the second-pass adversarial review — and **both are
+  fail-open by design**: a network error, an empty reply or an unparsable verdict
+  lets the task through. What those two steps keep catching, though, is a narrow
+  and repetitive class of defect, and none of it needs a model to see.
+  **Nine rules now state that class as code.** Over the change set: a changed
+  `.py` file must parse, and a changed test file must also collect; a changed
+  test file must not have lost test functions against the attempt's baseline; a
+  changed source file must not have gained unified-diff markers; a changed binary
+  artefact must keep its magic bytes and must not have shrunk into a text stub; a
+  commit sha the answer claims must exist in the repository. Over the answer: a
+  task with no runnable `test_command` (or a report task) must carry terminal
+  output; the answer must name a real file or a `path:line`; the answer must not
+  hand the verification back to the user; and the claimed commit must exist.
+  **The rules run before the model is asked, and they fail open.** A rule that
+  cannot be evaluated — no git, no baseline, a timeout, an unreadable file — says
+  nothing and lets the task through; only a rule that positively fires blocks. A
+  blocked task goes back to `pending` and is not committed, exactly the way a
+  blocked inline review is disposed of, and the event is
+  `mechanical_audit_gate_blocked` carrying the rule that fired, its reason and
+  the paths it fired on.
 ||||||| 37d7de7f
 - **A task's work is kept until the run proves it worthless
   (`backend/agent.py`, `backend/task_workspace.py`).**
@@ -1955,6 +1979,26 @@ and this project adheres to
   collection error keeps its error, and a run that selected nothing at all
   still exits 5 — so a gate cannot go green by selecting less, and a red gate
   stays red.
+||||||| 3ccf7c87
+
+- **The execution-time audit now judges the mechanical part itself
+  (`backend/execution_audit_gates.py`, `backend/agent.py`).**
+  Two audit steps used to be the only ones that spent a model, and both were
+  fail-open — so a defect the model could not see was a defect that reached the
+  repository. The rules that now run before the model are **judgement, not
+  advice**: a file that does not parse, a test file that lost its tests, a binary
+  artefact replaced by a text stub, a commit the answer claims and the repository
+  does not have, and an answer that shows no work and hands the verification back
+  to the user are refused **without the model being asked at all**.
+  **What did not change:** the model still judges what only a model can judge —
+  whether the change does what the spec asked, and whether the answer satisfies
+  the spec. The rules judge the form (does it parse, does it collect, is the
+  artefact intact, does the claim exist); the model judges the meaning.
+  **The failure direction is stated, not implied.** A rule that fires blocks —
+  the task goes back to `pending` and no checkpoint commit is written. A rule
+  that cannot be evaluated does not block: no git, no baseline, a timeout, an
+  unreadable file, and the task goes on exactly as it did before. The audit does
+  not become a wall; it becomes the same answer, asked the same way, every time.
 ||||||| 307b493a
 - **The cross-round reuse judgement no longer has a "shared surface"
   (`backend/verification_round_scope.py`, `backend/verification_executor.py`).**

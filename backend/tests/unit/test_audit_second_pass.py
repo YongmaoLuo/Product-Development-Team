@@ -23,6 +23,15 @@ rule", 2026-08-24):
   top of an already-passing task, never a hard fail-blocker. The
   helper returns ``audit_inconclusive:<reason>`` and the caller
   treats the task as passed while logging the gap.
+
+2027-01-02 — the mechanical evidence gates now run BEFORE the
+reviewer.  An answer that shows no terminal output, names no file,
+or hands the verification back to the user is refused without the
+model being asked (see ``backend/execution_audit_gates.py``).  The
+cases below are about the LLM layer — how a verdict is read, what
+the prompt carries — so the answers they hand in carry the evidence
+the new contract asks for.  The gates themselves are pinned by
+``test_execution_audit_gates.py``.
 """
 
 from __future__ import annotations
@@ -33,6 +42,18 @@ from unittest.mock import MagicMock
 # tools/ is on sys.path via pytest.ini's pythonpath so
 # ``from agent import AutonomousAgent`` resolves to backend/agent.py.
 from agent import AutonomousAgent
+
+
+#: An answer that carries the evidence the second pass now requires
+#: before the reviewer is asked: the terminal output that shows the
+#: work was done, and a file the claim can be checked against.
+EVIDENCE_ANSWER = (
+    "Changed src/app.py:42.\n\n"
+    "```\n"
+    "$ pytest tests/test_app.py -q\n"
+    "2 passed in 0.10s\n"
+    "```\n"
+)
 
 
 def _make_agent() -> AutonomousAgent:
@@ -115,7 +136,7 @@ class TestAuditSecondPass(unittest.TestCase):
             test_commands=[],
         )
 
-        passed, reason = agent._audit_task_second_pass(task, "answer")
+        passed, reason = agent._audit_task_second_pass(task, EVIDENCE_ANSWER)
 
         self.assertTrue(passed)
         agent.coding_tool.query.assert_called_once()
@@ -134,7 +155,7 @@ class TestAuditSecondPass(unittest.TestCase):
             test_commands=[],
         )
 
-        passed, reason = agent._audit_task_second_pass(task, "「我已经修好了」")
+        passed, reason = agent._audit_task_second_pass(task, EVIDENCE_ANSWER)
 
         self.assertFalse(passed)
         self.assertIn("9/2 behaviour freeze", reason)
@@ -148,7 +169,7 @@ class TestAuditSecondPass(unittest.TestCase):
             description="verify 三个 API",
             verification_only=True,
         )
-        passed, reason = agent._audit_task_second_pass(task, "answer")
+        passed, reason = agent._audit_task_second_pass(task, EVIDENCE_ANSWER)
         self.assertTrue(passed)
         agent.coding_tool.query.assert_called_once()
         # The prompt must include the task description
@@ -164,7 +185,7 @@ class TestAuditSecondPass(unittest.TestCase):
             title="路径契约审计",
             description="定位真实 src/ 与 tests/ 目录",
         )
-        passed, _ = agent._audit_task_second_pass(task, "answer")
+        passed, _ = agent._audit_task_second_pass(task, EVIDENCE_ANSWER)
         self.assertTrue(passed)
         agent.coding_tool.query.assert_called_once()
 
@@ -179,7 +200,7 @@ class TestAuditSecondPass(unittest.TestCase):
             )
         )
         task = _make_task(title="内容审计", description="x", verification_only=True)
-        passed, reason = agent._audit_task_second_pass(task, "answer")
+        passed, reason = agent._audit_task_second_pass(task, EVIDENCE_ANSWER)
         self.assertTrue(passed)
         self.assertEqual(reason, "")
 
@@ -194,7 +215,7 @@ class TestAuditSecondPass(unittest.TestCase):
             )
         )
         task = _make_task(title="内容审计", description="x", verification_only=True)
-        passed, reason = agent._audit_task_second_pass(task, "answer")
+        passed, reason = agent._audit_task_second_pass(task, EVIDENCE_ANSWER)
         self.assertFalse(passed)
         self.assertIn("PROVIDERS symbol not found", reason)
 
@@ -203,7 +224,7 @@ class TestAuditSecondPass(unittest.TestCase):
         agent = _make_agent()
         agent.coding_tool.query = MagicMock(side_effect=TimeoutError("network"))
         task = _make_task(title="路径审计", description="x", verification_only=True)
-        passed, reason = agent._audit_task_second_pass(task, "answer")
+        passed, reason = agent._audit_task_second_pass(task, EVIDENCE_ANSWER)
         # The first-pass verdict stands; the audit is inconclusive, not failed.
         self.assertTrue(passed)
         self.assertIn("audit_inconclusive", reason)
@@ -218,7 +239,7 @@ class TestAuditSecondPass(unittest.TestCase):
             return_value="I'm not sure, looks plausible I guess"
         )
         task = _make_task(title="路径审计", description="x", verification_only=True)
-        passed, reason = agent._audit_task_second_pass(task, "answer")
+        passed, reason = agent._audit_task_second_pass(task, EVIDENCE_ANSWER)
         self.assertTrue(passed)
         self.assertIn("audit_inconclusive:no_verdict", reason)
 
@@ -232,7 +253,7 @@ class TestAuditSecondPass(unittest.TestCase):
             )
         )
         task = _make_task(title="路径审计", description="x", verification_only=True)
-        passed, reason = agent._audit_task_second_pass(task, "answer")
+        passed, reason = agent._audit_task_second_pass(task, EVIDENCE_ANSWER)
         self.assertFalse(passed)
         self.assertIn("missing test for fallback_chain", reason)
 
@@ -251,7 +272,7 @@ class TestAuditSecondPass(unittest.TestCase):
         agent.coding_tool.query = MagicMock(return_value="AUDIT_VERDICT: PASSED")
         task = _make_task(title="修复 VP-004", description="x", test_commands=[])
 
-        agent._audit_task_second_pass(task, "「上一轮已经改好了，EXIT_CODE=0」")
+        agent._audit_task_second_pass(task, EVIDENCE_ANSWER)
 
         prompt = agent.coding_tool.query.call_args.args[0]
         self.assertIn("this task has no test_command", prompt)
@@ -269,7 +290,7 @@ class TestAuditSecondPass(unittest.TestCase):
             title="内容审计", description="x", verification_only=True,
         )
 
-        agent._audit_task_second_pass(task, "answer")
+        agent._audit_task_second_pass(task, EVIDENCE_ANSWER)
 
         prompt = agent.coding_tool.query.call_args.args[0]
         self.assertNotIn("this task has no test_command", prompt)
@@ -389,7 +410,7 @@ class TestAuditIntegrationWithExecute(unittest.TestCase):
             return_value="AUDIT_VERDICT: FAILED\nREASON: nope"
         )
         task = _make_task(title="内容审计", description="x", verification_only=True)
-        passed, reason = agent._audit_task_second_pass(task, "answer")
+        passed, reason = agent._audit_task_second_pass(task, EVIDENCE_ANSWER)
         self.assertFalse(passed)
         # contract: when audit returns False, caller MUST downgrade
         # tests_passed to False (per integration test below).
