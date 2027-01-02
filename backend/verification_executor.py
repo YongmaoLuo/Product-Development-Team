@@ -164,7 +164,6 @@ from verification_round_scope import (
     effective_covers_paths,
     evidence_paths,
     expand_covers_to_files,
-    is_shared_surface,
     legacy_round_instances,
     load_round_instances,
     instance_of_round,
@@ -605,8 +604,8 @@ REUSED_FROM_ROUND_FIELD = "reused_from_round"
 # 逐字固定：它是跨模块的契约（父侧按它落库，卡片按它渲染）。
 #
 # 判定顺序与 :meth:`VerificationExecutor._seed_reused_verdicts` 一致：
-# 先看上一轮有没有这条、状态是什么，再看范围，再看共享面，再看范围与变更集
-# 是否相交，最后才是「复用」。**复用哪些验证点**由那条路径决定 —— 本词表
+# 先看上一轮有没有这条、状态是什么，再看范围，再看范围与变更集是否相交，
+# 最后才是「复用」。**复用哪些验证点**由那条路径决定 —— 本词表
 # 只解释它，不改变它。
 
 #: 复用了上一轮的结论（``decision`` = ``reused``）。
@@ -686,10 +685,10 @@ REUSE_REASON_PREV_NOT_PASSED = "prev_not_passed"
 #: 没有本轮的轮次作用域记录（或缺 head sha）—— 不知道变了什么，一律重跑。
 REUSE_REASON_NO_ROUND_SCOPE = "no_round_scope"
 
-#: 本轮变更集命中**共享面** —— 几乎所有结论都可能失效。
-REUSE_REASON_SHARED_SURFACE = "shared_surface"
-
 #: 本轮变更集与这条验证点的**范围相交**。
+#:
+#: 2027-01-02：原来还有一条 ``shared_surface``（变更集碰到"共享面"就全量重
+#: 跑）在它前面 —— 那是范围之外的另一把刀，与范围口径分叉。已删。
 REUSE_REASON_CHANGED_INTERSECT = "changed_intersect"
 
 #: 候选实例的 commit 与当前 HEAD **没有共同祖先** —— 候选来自另一条血统。
@@ -4777,16 +4776,16 @@ class VerificationExecutor(BaseExecutor):
     # 上一轮 PASSED 的验证点被当成本轮"已经跑过"而跳过，实测 27 个验证点
     # 只跑了 7 个，却报出 27 条结果。
     #
-    # 复用不是不能做，但**必须说得出凭什么**。那"凭什么"是四条判据（判据
+    # 复用不是不能做，但**必须说得出凭什么**。那"凭什么"是三条判据（判据
     # 内核在 :mod:`verification_round_scope`，执行器与编排器共用同一份口径）：
     #
     #   1. 上一轮该验证点是 ``PASSED``；
-    #   2. 该验证点声明了非空的范围（``covers_paths``）；
-    #   3. 本轮变更集与那个范围**不相交**；
-    #   4. 本轮变更集不碰任何**共享面**。
+    #   2. 该验证点有一份非空的范围（声明的 ``covers_paths`` ∪ **证据里引用到
+    #      的路径**）；
+    #   3. 本轮变更集与那个范围**不相交**。
     #
-    # 四条全真才复用；任何一条答不上来 → 全量重跑。复用是例外，例外必须
-    # 能被这四条复核出来。
+    # 三条全真才复用；任何一条答不上来 → 全量重跑。复用是例外，例外必须
+    # 能被这三条复核出来。
 
     def _resumable_completed_ids(self, items: List[Dict[str, Any]]) -> Set[str]:
         """这一轮可以跳过哪些验证点 —— **本轮**的结论才算。
@@ -5050,12 +5049,12 @@ class VerificationExecutor(BaseExecutor):
     def _seed_reused_verdicts(self, prev_instance: int) -> Set[str]:
         """把**上一个实例**可以复用的结论搬进本轮（返回复用的验证点 id）。
 
-        四条判据（全在 :func:`verification_round_scope.may_reuse` 里）：
+        三条判据（全在 :func:`verification_round_scope.may_reuse` 里）：
 
         1. 那一轮该验证点是 ``PASSED``；
-        2. 该验证点声明了非空的范围（``covers_paths``）；
-        3. 本轮变更集与那个范围**不相交**；
-        4. 本轮变更集不碰任何**共享面**。
+        2. 该验证点有一份非空的范围（声明的 ``covers_paths`` ∪ **证据里引用到
+           的路径**，见 :meth:`_verdict_scope_paths`）；
+        3. 本轮变更集与那个范围**不相交**。
 
         搬进来的结论以**本轮**的轮次号与实例号重新写入，并附
         ``reused_from_round=<来源轮号>``：不重新盖戳的话，
@@ -5069,6 +5068,12 @@ class VerificationExecutor(BaseExecutor):
         2026-12-20（缺陷 3）：判据 2（缺范围）**单独**答一次并把原因留下
         （``covers_missing``）—— 缺范围是**计划缺陷**，不能与"范围与变更集
         相交"混成一句"不复用"（见 :meth:`_covers_missing_reason_for_vp`）。
+
+        2027-01-02：判据 4（"共享面"命中就全量重跑）**已删** —— 它与判据 3
+        各答一次"要不要重跑"，答案可能不一致；现在只剩范围这一份口径。判据
+        2 的范围改成**声明 ∪ 证据**（:meth:`_verdict_scope_paths`）：owner 的
+        口径是"我改的文件 ∩ (我的 coverpath ∪ 我的 evidencepath) = ∅ 就复用"。
+        这与 :meth:`_reuse_decision` 读的是**同一份**范围。
 
         来源是**一个**实例 —— 最近一个**真的跑过**的那个（见
         :meth:`_reuse_previous_instance`）。轮次号不参与：旧周期的第 4 轮与
@@ -5106,7 +5111,7 @@ class VerificationExecutor(BaseExecutor):
                     self.plan_id,
                 )
             return set()
-        changed, shared_hit = scope
+        changed = scope
         prev_round = self._instance_round_of(prev_instance)
 
         reused: Set[str] = set()
@@ -5129,10 +5134,13 @@ class VerificationExecutor(BaseExecutor):
                 ):
                     self._verdicts.pop(vp_id, None)
                 continue
-            covers = self._covers_paths_for_vp(vp_id, verdict)
+            # 2027-01-02：范围 = 声明的 ``covers_paths`` ∪ **证据里引用到的
+            # 路径**（:meth:`_verdict_scope_paths`）。owner 的口径：改到的
+            # 文件落在 (coverpath ∪ evidencepath) 之外 → 复用。
+            covers = self._verdict_scope_paths(vp_id, verdict)
             status = str(verdict.get("status") or "")
             missing = covers_missing_reason(
-                status, covers, changed, shared_hit,
+                status, covers, changed,
                 project_root=self.project_dir,
             )
             if missing is not None:
@@ -5141,7 +5149,7 @@ class VerificationExecutor(BaseExecutor):
                 self._record_covers_missing(vp_id, missing)
                 continue
             if not may_reuse(
-                status, covers, changed, shared_hit,
+                status, covers, changed,
                 project_root=self.project_dir,
             ):
                 continue
@@ -5304,7 +5312,7 @@ class VerificationExecutor(BaseExecutor):
         candidate: int,
         current: int,
         records: Dict[int, Dict[str, Any]],
-    ) -> Optional[Tuple[Tuple[str, ...], bool]]:
+    ) -> Optional[Tuple[str, ...]]:
         """候选**实例**的结论要对着**哪个变更集**判。
 
         两份，缺一不可：
@@ -5352,8 +5360,7 @@ class VerificationExecutor(BaseExecutor):
                 self._mark_candidate_untrusted(candidate, exc)
                 return None
         changed = merge_change_sets(recorded, live)
-        shared_hit = any(is_shared_surface(path) for path in changed)
-        return changed, shared_hit
+        return changed
 
     def _mark_candidate_untrusted(
         self, candidate: int, exc: UnrelatedHistoryError,
@@ -5413,7 +5420,7 @@ class VerificationExecutor(BaseExecutor):
     def _reuse_change_sets(
         self,
         current: int,
-    ) -> Dict[int, Optional[Tuple[Tuple[str, ...], bool]]]:
+    ) -> Dict[int, Optional[Tuple[str, ...]]]:
         """每个候选**实例**的变更集（算一次，全轮共用）。
 
         算一次是因为它贵：现场那份要问 git。缓存的键是（当前**实例**、轮次号、
@@ -5432,7 +5439,7 @@ class VerificationExecutor(BaseExecutor):
         ):
             return cached[3]
         records = self._reuse_instance_records()
-        sets: Dict[int, Optional[Tuple[Tuple[str, ...], bool]]] = {}
+        sets: Dict[int, Optional[Tuple[str, ...]]] = {}
         for candidate in candidates:
             sets[candidate] = self._candidate_change_set(candidate, current, records)
         self._reuse_change_sets_cache = (instance, current, candidates, sets)
@@ -5442,7 +5449,7 @@ class VerificationExecutor(BaseExecutor):
         self,
         candidate: int,
         current: int,
-    ) -> Optional[Tuple[Tuple[str, ...], bool]]:
+    ) -> Optional[Tuple[str, ...]]:
         """一个候选实例的变更集（``None`` = 这个候选跳过）。"""
         return self._reuse_change_sets(current).get(candidate)
 
@@ -5804,13 +5811,16 @@ class VerificationExecutor(BaseExecutor):
         """这一条验证点的复用判断：``(decision, reason, source_round)``。
 
         判定顺序与 :meth:`_seed_reused_verdicts` **一致** —— 先看那一轮有没有
-        这条、状态是什么，再看范围，再看共享面，再看范围与变更集是否相交，
-        最后才是复用。
+        这条、状态是什么，再看范围，再看范围与变更集是否相交，最后才是复用。
 
         「范围与变更集相交」这一条**不另写一份判定**：它由
         :func:`verification_round_scope.may_reuse` 回答。走到这一步时，
-        状态已是 PASSED、范围齐全、也没命中共享面 —— 于是内核说不复用，
-        就只可能是范围与变更集相交。口径只有一份，不会分叉。
+        状态已是 PASSED、范围齐全 —— 于是内核说不复用，就只可能是范围与变更
+        集相交。口径只有一份，不会分叉。
+
+        2027-01-02：范围读的是 :meth:`_verdict_scope_paths`（声明 ∪ 证据），
+        与「本轮失效」那条判据**同一份**；原来那条"共享面"（与范围之外的另
+        一把刀）已删。
 
         2026-12-23（缺陷 4）：候选是**上一轮那一个实例**。判据本身一个字都没改
         —— 改的只是「去哪一轮找」。
@@ -5903,7 +5913,7 @@ class VerificationExecutor(BaseExecutor):
                 else:
                     scope_reason = scope_reason or REUSE_REASON_NO_ROUND_SCOPE
                 continue
-            changed, shared_hit = scope
+            changed = scope
             # 上一轮那一实例的裁决表里没有这条。
             verdict = self._verdicts_by_instance.get(candidate, {}).get(vp_id)
             if not isinstance(verdict, dict):
@@ -5915,23 +5925,22 @@ class VerificationExecutor(BaseExecutor):
                 verdict_reason = verdict_reason or REUSE_REASON_PREV_NOT_PASSED
                 continue
 
-            covers = self._covers_paths_for_vp(vp_id, verdict)
+            # 2027-01-02：范围 = 声明的 ``covers_paths`` ∪ **证据里引用到的
+            # 路径**（:meth:`_verdict_scope_paths`）—— 与"本轮失效"那条判据
+            # 读的是**同一份**范围（owner：coverpath ∪ evidencepath）。
+            covers = self._verdict_scope_paths(vp_id, verdict)
             # 缺范围 —— 原因**照抄**判定内核的原文
             # （``covers_missing`` 或 ``covers_missing:path_not_found:<path>``）。
             missing = covers_missing_reason(
-                status, covers, changed, shared_hit,
+                status, covers, changed,
                 project_root=self.project_dir,
             )
             if missing is not None:
                 verdict_reason = verdict_reason or missing
                 continue
-            # 共享面 —— 几乎所有结论都可能失效。
-            if shared_hit:
-                verdict_reason = verdict_reason or REUSE_REASON_SHARED_SURFACE
-                continue
             # 范围与变更集相交（由判定内核回答，口径只有一份）。
             if not may_reuse(
-                status, covers, changed, shared_hit,
+                status, covers, changed,
                 project_root=self.project_dir,
             ):
                 verdict_reason = verdict_reason or REUSE_REASON_CHANGED_INTERSECT
@@ -6178,7 +6187,7 @@ class VerificationExecutor(BaseExecutor):
         covers = self._covers_paths_for_vp(vp_id, verdict)
         status = str((verdict or {}).get("status") or "")
         return covers_missing_reason(
-            status, covers, (), False, project_root=self.project_dir,
+            status, covers, (), project_root=self.project_dir,
         )
 
     def covers_missing_reasons(self) -> Dict[str, str]:

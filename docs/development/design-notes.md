@@ -66,10 +66,13 @@ Where that boundary sits is fixed:
 - A **resumed** round — the one that continues an existing round instance —
   does not sync again. It finishes on the tree it started on.
 - When the base has moved by the time a round ends, the closing gate merges
-  it and starts the next round. That next round reuses the previous
-  verdicts whose declared scope the change cannot have touched
-  (`may_reuse`), and re-runs the rest; a change that touches a shared
-  surface re-runs everything.
+  it and starts the next round. That next round reuses the previous round's
+  verdicts whose scope the change cannot have touched (`may_reuse`), and
+  re-runs the rest. The scope is the **only** criterion: a conclusion is
+  about the slice of the repository it declared *or* named in its evidence,
+  and a change outside that slice does not touch it. There is no second
+  criterion beside the scope ("a shared surface") — two criteria can answer
+  "does this conclusion still hold?" differently.
 
 The alternative reads like diligence and is not. Every restart is triggered
 by the base having moved, so syncing on restart merges a fresh tree into a

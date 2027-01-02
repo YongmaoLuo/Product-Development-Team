@@ -6,8 +6,8 @@ An optimization round changes a handful of modules and leaves the rest of the
 repository alone.  The "rest of the repository" is the part nobody writes
 down, so the next round cannot tell a deliberate change from an accident:
 
-* a shared-surface entry quietly dropped from the list, so a change to the
-  state machine stops forcing the full re-run;
+* a second, parallel way to refuse reuse quietly reappearing beside the
+  scope, so the two answer "should this verdict still hold?" differently;
 * a frozen metric renamed, so two reports stop being comparable;
 * a process-level measurement dependency leaking into a module that owns a
   different concern;
@@ -24,10 +24,11 @@ later.
 
 What is guarded
 ---------------
-1. **The shared surface.**  The reuse predicate must keep refusing to reuse a
-   verdict when the change set touches a shared-surface path -- including the
-   case where the caller passes ``shared_hit=False`` and the predicate has to
-   notice the change set by itself.
+1. **The reuse predicate.**  The predicate must still permit reuse when the
+   change set is outside the declared scope, and refuse it when the change
+   set lands inside it.  (2027-01-02: the "shared surface" list this file
+   used to freeze is gone — a change to ``backend/prompts.py`` no longer
+   forces a full re-run on its own; the scope alone decides.)
 2. **The frozen vocabulary.**  The effect report's metric set, the
    source-comment rule and the manifest/lock agreement are *executed* here,
    not assumed.
@@ -67,172 +68,68 @@ import verification_round_scope  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# 1. The shared surface
+# 1. The reuse predicate
 # ---------------------------------------------------------------------------
 
-#: The shared-surface list, written out here rather than read back from the
-#: module.  A guard that compares the module against itself proves nothing;
-#: this literal is the second copy that makes a silent edit visible.
-EXPECTED_SHARED_SURFACE_PREFIXES: tuple[str, ...] = (
-    "backend/state_machine/",
-    "backend/phase_vocabulary.py",
-    "backend/prompts.py",
-    "scripts/run_tests.sh",
-    "scripts/ci_gha.sh",
-    ".github/workflows/",
-)
-
-#: A change set that touches a shared-surface path.  The first entry is a
-#: directory entry (matched by prefix), the other two are file entries
-#: (matched by equality).
-SHARED_SURFACE_CHANGES: tuple[str, ...] = (
-    "backend/state_machine/some_module.py",
-    "backend/prompts.py",
-    ".github/workflows/ci.yml",
-)
-
-#: A change set that touches nothing shared, so the predicate is free to say
-#: "reuse" -- which is what keeps the refusals below from being vacuous.
+#: A change set that is outside the declared scope, so the predicate is free
+#: to say "reuse" -- which is what keeps the refusal below from being
+#: vacuous.
 ORDINARY_CHANGE = "backend/verify_budget.py"
 
-
-def test_the_shared_surface_list_is_frozen() -> None:
-    """The shared-surface list, its entries and their order, are the contract.
-
-    An entry that disappears from this list is a change that stops forcing
-    the full re-run, and nothing else in the tree would say so.
-    """
-    assert (
-        verification_round_scope.SHARED_SURFACE_PREFIXES
-        == EXPECTED_SHARED_SURFACE_PREFIXES
-    ), (
-        "the shared-surface list is a contract: a path on it forces a full "
-        "re-run, a path off it does not. Changing the list changes what "
-        "every verification point believes about the round."
-    )
+#: A change set that lands inside the declared scope.
+IN_SCOPE_CHANGE = "backend/agent.py"
 
 
-def test_a_shared_surface_change_refuses_reuse() -> None:
-    """A change set on the shared surface is never reused, whatever the caller says.
-
-    ``shared_hit=True`` is the caller's own verdict about the change set.
-    The predicate must act on it.
-    """
-    assert verification_round_scope.may_reuse(
-        "PASSED",
-        ["backend/agent.py"],
-        ["backend/state_machine/some_module.py"],
-        True,
-    ) is False, (
-        "a change to the shared surface must not reuse the previous verdict, "
-        "even when every other condition is satisfied."
-    )
-
-
-def test_the_shared_surface_is_rechecked_when_the_caller_forgets_it() -> None:
-    """The predicate re-derives the shared-surface verdict from the change set.
-
-    ``shared_hit=False`` is what a caller passes when it got the change set
-    wrong.  The predicate recomputes the answer, so a wrong caller cannot
-    let a shared-surface change through.
-    """
-    for changed in SHARED_SURFACE_CHANGES:
-        assert verification_round_scope.may_reuse(
-            "PASSED",
-            ["backend/agent.py"],
-            [changed],
-            False,
-        ) is False, (
-            f"the change set touches the shared surface ({changed}) but the "
-            "predicate reused the previous verdict anyway."
-        )
-
-
-def test_an_ordinary_change_still_permits_reuse() -> None:
-    """The counterweight: the refusals above are not a constant.
+def test_a_change_outside_the_scope_permits_reuse() -> None:
+    """The counterweight: the refusal below is not a constant.
 
     A predicate that always answers "no" would satisfy every other test in
-    this file.  This one says "yes" for a change set that is neither on the
-    shared surface nor inside the declared scope, which is the only way to
-    tell the refusals apart from a broken predicate.
+    this file.  This one says "yes" for a change set outside the declared
+    scope.
     """
     assert verification_round_scope.may_reuse(
         "PASSED",
         ["backend/agent.py"],
         [ORDINARY_CHANGE],
-        False,
     ) is True, (
         "an ordinary change set outside the declared scope must still permit "
-        "reuse; the shared-surface refusals are not a constant refusal."
+        "reuse; the refusal below is not a constant refusal."
     )
 
 
-def _is_shared_hit_computation(node: ast.AST) -> bool:
-    """Whether *node* is ``any(is_shared_surface(p) for p in changed)``.
+def test_a_change_inside_the_scope_refuses_reuse() -> None:
+    """A change set that lands inside the declared scope refuses the verdict."""
+    assert verification_round_scope.may_reuse(
+        "PASSED",
+        ["backend/agent.py"],
+        [IN_SCOPE_CHANGE],
+    ) is False, (
+        "a change inside the declared scope must not reuse the previous verdict."
+    )
 
-    The shape is checked structurally, not by matching the source text: a
-    rewrite that keeps the meaning but changes the spelling must not turn
-    this guard red, and a rewrite that changes the meaning must turn it red
-    even if it keeps the spelling.
+
+def test_the_predicate_has_no_shared_surface_bypass() -> None:
+    """There is no second, parallel way to refuse reuse.
+
+    2027-01-02: the "shared surface" list is gone.  A change to a file that
+    used to be on that list is judged by the scope alone -- so
+    ``backend/prompts.py`` is an ordinary change now.
     """
-    if not isinstance(node, ast.Call):
-        return False
-    if not isinstance(node.func, ast.Name) or node.func.id != "any":
-        return False
-    if len(node.args) != 1 or not isinstance(node.args[0], ast.GeneratorExp):
-        return False
-    generator = node.args[0]
-    if len(generator.generators) != 1:
-        return False
-    comprehension = generator.generators[0]
-    if not isinstance(comprehension.target, ast.Name):
-        return False
-    if not isinstance(comprehension.iter, ast.Name):
-        return False
-    if comprehension.iter.id != "changed":
-        return False
-    element = generator.elt
-    if not isinstance(element, ast.Call):
-        return False
-    if not isinstance(element.func, ast.Name) or element.func.id != "is_shared_surface":
-        return False
-    if len(element.args) != 1 or not isinstance(element.args[0], ast.Name):
-        return False
-    return element.args[0].id == comprehension.target.id
-
-
-def test_the_executor_derives_the_shared_hit_from_the_change_set() -> None:
-    """The executor computes ``shared_hit`` from the change set, in one place.
-
-    Two independent things are pinned here: the verdict is derived from the
-    change set by the shared-surface predicate, and there is exactly one
-    place that derives it.  A second derivation is a second answer to the
-    same question, and the two would eventually disagree.
-
-    The shape is read from the parsed module rather than from the source
-    text.  The behaviour of the predicate itself is already pinned by the
-    reuse checks above; what is left to guard here is that the executor
-    keeps *calling* that shape.  A text match would fire on a rewrite that
-    kept the meaning and stay quiet on one that changed it.
-    """
-    executor = REPO_ROOT / "backend" / "verification_executor.py"
-    tree = ast.parse(executor.read_text(encoding="utf-8"))
-
-    assignments = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
-        and len(node.targets) == 1
-        and isinstance(node.targets[0], ast.Name)
-        and node.targets[0].id == "shared_hit"
+    leftover = [
+        name for name in dir(verification_round_scope)
+        if "shared" in name.lower()
     ]
-    assert len(assignments) == 1, (
-        f"expected exactly one place where the executor computes "
-        f"shared_hit, found {len(assignments)}"
+    assert not leftover, (
+        "a second, parallel criterion came back beside the scope: "
+        f"{leftover!r}"
     )
-    assert _is_shared_hit_computation(assignments[0].value), (
-        "the executor no longer derives shared_hit from the change set with "
-        "the shared-surface predicate"
+    assert verification_round_scope.may_reuse(
+        "PASSED",
+        ["backend/agent.py"],
+        ["backend/prompts.py"],
+    ) is True, (
+        "a change to backend/prompts.py is an ordinary change now: it is "
+        "outside the declared scope, so the verdict may be reused."
     )
 
 

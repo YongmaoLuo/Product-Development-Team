@@ -325,8 +325,9 @@ def test_authored_file_entry_is_preserved():
 def test_authored_entries_are_not_absorbed_by_a_directory():
     """2026-12-28：不再有「目录吸收文件条目」—— 声明了几条就是几条（去重保序）。
 
-    读侧会给目录条目判无效（``covers_missing:not_a_file``），这里不再把它
-    当成能吞掉文件条目的条目。
+    2027-01-02 起目录条目**重新合法**（读侧不再按
+    ``covers_missing:not_a_file`` 拒复用），这里仍然不把它当成能吞掉文件
+    条目的条目。
     """
     plan = [
         {

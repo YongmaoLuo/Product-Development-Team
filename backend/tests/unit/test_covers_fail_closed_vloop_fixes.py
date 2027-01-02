@@ -64,7 +64,7 @@ PREV_ROUND = 1
 #: 本轮改到的文件 —— 落在下面的范围**之内**（与范围相交 → 不可复用）。
 CHANGED = ("backend/verification/worker.py",)
 
-#: 本轮改到的文件 —— 与范围**不相交**，也不命中共享面（可复用的那一种）。
+#: 本轮改到的文件 —— 与范围**不相交**（可复用的那一种）。
 DISJOINT = ("backend/server.py",)
 
 #: 一条验证点**声明了**的范围（目录前缀）。
@@ -190,22 +190,21 @@ def test_may_reuse_empty_covers_is_false_with_covers_missing() -> None:
     """
     prev_status = "PASSED"
     covers_paths: List[str] = []
-    shared_hit = False
 
-    assert may_reuse(prev_status, covers_paths, CHANGED, shared_hit) is False
+    assert may_reuse(prev_status, covers_paths, CHANGED) is False
     assert (
-        covers_missing_reason(prev_status, covers_paths, CHANGED, shared_hit)
+        covers_missing_reason(prev_status, covers_paths, CHANGED)
         == "covers_missing"
     )
     # 缺键（``None``）与空列表同义。
-    assert covers_missing_reason(prev_status, None, CHANGED, shared_hit) == "covers_missing"
+    assert covers_missing_reason(prev_status, None, CHANGED) == "covers_missing"
 
     # 范围齐全 → 没有"缺范围"这条原因；其它不可复用的理由照旧。
-    assert covers_missing_reason(prev_status, list(COVERS), CHANGED, shared_hit) is None
+    assert covers_missing_reason(prev_status, list(COVERS), CHANGED) is None
     assert (
-        may_reuse(prev_status, list(COVERS), DISJOINT, shared_hit) is True
+        may_reuse(prev_status, list(COVERS), DISJOINT) is True
     )
-    assert may_reuse(prev_status, list(COVERS), CHANGED, shared_hit) is False
+    assert may_reuse(prev_status, list(COVERS), CHANGED) is False
 
 
 # ---------------------------------------------------------------------------
@@ -329,14 +328,14 @@ def test_malformed_scope_treated_as_covers_missing() -> None:
     """
     for malformed in (123, {"backend": "x"}, object(), [None, 5, ""], ("   ",)):
         assert (
-            covers_missing_reason("PASSED", malformed, CHANGED, False)
+            covers_missing_reason("PASSED", malformed, CHANGED)
             == "covers_missing"
         ), f"malformed covers must read as covers_missing: {malformed!r}"
-        assert may_reuse("PASSED", malformed, CHANGED, False) is False
+        assert may_reuse("PASSED", malformed, CHANGED) is False
 
     # 畸形变更集 → "不知道变了什么" → 同样拒绝复用（不抛异常）。
-    assert may_reuse("PASSED", list(COVERS), 123, False) is False
-    assert covers_missing_reason("PASSED", list(COVERS), 123, False) is None
+    assert may_reuse("PASSED", list(COVERS), 123) is False
+    assert covers_missing_reason("PASSED", list(COVERS), 123) is None
 
 
 # ---------------------------------------------------------------------------
@@ -358,11 +357,11 @@ def test_covers_pointing_at_a_missing_path_is_not_reusable(tmp_path: Path) -> No
     changed = ["backend/server.py"]
 
     assert may_reuse(
-        "PASSED", covers, changed, False, project_root=project,
+        "PASSED", covers, changed, project_root=project,
     ) is False, "指向不存在路径的范围不得被复用"
 
     reason = covers_missing_reason(
-        "PASSED", covers, changed, False, project_root=project,
+        "PASSED", covers, changed, project_root=project,
     )
     assert reason is not None, "路径不存在这件事必须读得出"
     assert "covers_missing" in reason, reason
@@ -372,12 +371,12 @@ def test_covers_pointing_at_a_missing_path_is_not_reusable(tmp_path: Path) -> No
     # 指向**存在**的具体文件不受这条判据影响（口径不被放宽）。
     # 2026-12-28：范围只接受具体文件 —— 这里用树里真实存在的一个文件。
     ok_reason = covers_missing_reason(
-        "PASSED", ["backend/verification/worker.py"], changed, False,
+        "PASSED", ["backend/verification/worker.py"], changed,
         project_root=project,
     )
     assert ok_reason is None, ok_reason
     assert may_reuse(
-        "PASSED", ["backend/verification/worker.py"], changed, False,
+        "PASSED", ["backend/verification/worker.py"], changed,
         project_root=project,
     ) is True
 

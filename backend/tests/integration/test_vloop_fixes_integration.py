@@ -188,7 +188,7 @@ PROVIDER = "MiniMax Token Plan Huawei"
 REUSE_COVERS = ("backend/verification/",)
 
 #: This round's change set: disjoint from :data:`REUSE_COVERS` and off
-#: the shared surface, so the reuse judgement has a reason to say yes.
+#: the scope, so the reuse judgement has a reason to say yes.
 REUSE_CHANGES = ("backend/server.py",)
 
 
@@ -1151,7 +1151,7 @@ def test_chain5_cross_round_reuse_nonzero(state_db, plan_dir):
         head_sha="sha-of-round-1",
     )
 
-    # 本轮的轮次作用域：变更集与范围不相交，也不碰共享面。
+    # 本轮的轮次作用域：变更集与范围不相交。
     record_round_scope(
         target_dir,
         QUOTA_ROUND,

@@ -1,4 +1,4 @@
-"""执行器按**本轮 + 四条判据**决定复用（2026-11-05）。
+"""执行器按**本轮 + 三条判据**决定复用（2026-11-05）。
 
 背景
 ----
@@ -6,15 +6,14 @@
 在这一轮被当成已完成而跳过（实测 27 个验证点只跑了 7 个，却报出 27 条结果）。
 索引桶同样混入历史轮 —— 上一轮的结论在内存里与本轮真跑出来的长得一模一样。
 
-复用不是不能做，但**必须说得出凭什么**。那"凭什么"是四条判据（判据内核在
+复用不是不能做，但**必须说得出凭什么**。那"凭什么"是三条判据（判据内核在
 :mod:`verification_round_scope`，执行器与编排器共用同一份口径）：
 
 1. 上一轮该验证点是 ``PASSED``；
-2. 该验证点声明了非空的范围（``covers_paths``）；
-3. 本轮变更集与那个范围**不相交**；
-4. 本轮变更集不碰任何**共享面**。
+2. 该验证点有一份非空的范围（声明的 ``covers_paths`` ∪ 证据里引用到的路径）；
+3. 本轮变更集与那个范围**不相交**。
 
-默认是"本轮真跑" —— 复用是例外，例外必须能被那四条复核出来。
+默认是"本轮真跑" —— 复用是例外，例外必须能被那三条复核出来。
 
 本文件钉住执行器这一侧的七条：
 
@@ -22,7 +21,7 @@
    轮次作用域记录 = 不知道变了什么 → 全量重跑）。
 2. ``test_reuse_when_disjoint`` — 变更集与范围不相交 → 复用。
 3. ``test_rerun_when_touched`` — 变更集落在范围里 → 重跑。
-4. ``test_shared_surface_forces_full_rerun`` — 共享面命中 → 全量重跑。
+4. ``test_a_change_inside_the_scope_forces_a_rerun`` — 变更集落在范围里 → 重跑。
 5. ``test_reused_marker_recorded`` — 复用项带 ``reused_from_round``。
 6. ``test_reused_verdict_restamped_to_current_round`` — 复用项以**本轮**的轮次号
    重新写入（否则本轮视图会把它当历史轮排除）。
@@ -265,7 +264,7 @@ def test_historical_passed_not_reused_by_default(tmp_path: Path) -> None:
     """上一轮的 PASSED 默认**不**复用。
 
     没有本轮的轮次作用域记录 = 不知道这一轮相对上一轮改了什么 = 全量重跑
-    （安全的一侧）。复用是例外，例外必须能被那四条判据复核出来。
+    （安全的一侧）。复用是例外，例外必须能被那三条判据复核出来。
     """
     plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
     conn, repo = _db(tmp_path, 2)
@@ -343,14 +342,16 @@ def test_rerun_when_touched(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. 共享面命中 → 全量重跑
+# 4. 变更集落在范围之外 → 复用（2027-01-02：没有"共享面"了）
 # ---------------------------------------------------------------------------
 
 
-def test_shared_surface_forces_full_rerun(tmp_path: Path) -> None:
-    """共享面（提示词 / 状态机 / 跑测试的脚本…）一改 → 本轮全量重跑。
+def test_a_change_outside_the_scope_is_reused(tmp_path: Path) -> None:
+    """改到范围**之外** → 复用。
 
-    范围不相交也不能救它：共享面一改，几乎所有验证点的结论都可能失效。
+    2027-01-02：原来 ``backend/prompts.py`` 命中"共享面" → 本轮全量重跑。
+    那条一刀切与范围口径分叉：这条验证点判的东西与提示词文件无关，它凭什么
+    失效？现在只按范围判 —— 改到范围外 → 复用。
     """
     plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
     conn, repo = _db(tmp_path, 2)
@@ -360,10 +361,28 @@ def test_shared_surface_forces_full_rerun(tmp_path: Path) -> None:
 
         plan_dir = _plan_dir(tmp_path)
         # 上一轮也要有自己的作用域记录 —— 「上一轮」现在按**轮次实例**说：
-        # 执行顺序上紧挨着当前轮的那一个。没有它就**没有**上一轮，本用例
-        # 就会因为「没有上一轮」而通过，而不是因为「变更集命中共享面」。
+        # 执行顺序上紧挨着当前轮的那一个。没有它就**没有**上一轮。
         _write_scope(plan_dir, 1)
         _write_scope(plan_dir, 2, ("backend/prompts.py",))
+        ex = _executor(plan_dir, plan, repo=repo)
+
+        assert ex._seed_reused_verdicts(1) == {"VP-001"}
+        assert "VP-001" in ex._resumable_completed_ids(plan["vps"])
+    finally:
+        conn.close()
+
+
+def test_a_change_inside_the_scope_forces_a_rerun(tmp_path: Path) -> None:
+    """改到范围**之内** → 本轮重跑（这一条没变）。"""
+    plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
+    conn, repo = _db(tmp_path, 2)
+    try:
+        repo.append_verdict(PLAN_ID, _previous_verdict(tmp_path, "VP-001", plan))
+        conn.commit()
+
+        plan_dir = _plan_dir(tmp_path)
+        _write_scope(plan_dir, 1)
+        _write_scope(plan_dir, 2, ("backend/verification/module.py",))
         ex = _executor(plan_dir, plan, repo=repo)
 
         assert ex._seed_reused_verdicts(1) == set()

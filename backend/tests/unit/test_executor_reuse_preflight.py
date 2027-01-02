@@ -69,7 +69,6 @@ from verification_executor import (  # noqa: E402
     REUSE_REASON_PREV_NOT_PASSED,
     REUSE_REASON_PREV_VERDICT_MISSING,
     REUSE_REASON_REUSED_FROM_ROUND,
-    REUSE_REASON_SHARED_SURFACE,
     VerificationExecutor,
     definition_fingerprint_for_vp,
 )
@@ -91,17 +90,16 @@ PREV_ROUND = 1
 
 #: The scope the previous round's conclusion was responsible for.
 #:
-#: A **file**, not a directory: since 2026-12-28 ``covers_paths`` only
-#: accepts concrete files, and a directory entry is read as "no usable
-#: scope" (``covers_missing:not_a_file``) as soon as the executor can see
-#: the tree.
+#: A **file**, not a directory.  2027-01-02: a directory entry is a legal
+#: scope again (it matches itself plus everything below it, and
+#: ``narrow_covers_paths`` shrinks it to the files the point names).
 COVERS = ("backend/verification/module.py",)
 
-#: A change that is outside the scope and outside the shared surface.
+#: A change that is outside the scope.
 DISJOINT_CHANGES = ("backend/server.py",)
 
-#: A change on the shared surface.
-SHARED_SURFACE_CHANGE = ("backend/prompts.py",)
+#: A change outside the declared scope.
+OUTSIDE_SCOPE_CHANGE = ("backend/prompts.py",)
 
 
 # ---------------------------------------------------------------------------
@@ -535,7 +533,7 @@ def test_the_reasons_name_every_cause(tmp_path: Path) -> None:
     )
     plan_dir = _plan_dir(tmp_path)
     # The change lands inside ``backend/verification/`` — the scope of
-    # VP-CHANGED — but not on the shared surface.
+    # VP-CHANGED — but outside the scope.
     _write_scope(plan_dir, CURRENT_ROUND, ("backend/verification/module.py",))
     repo, _context = _worker_repo(
         plan_dir,
@@ -572,11 +570,19 @@ def test_the_reasons_name_every_cause(tmp_path: Path) -> None:
     )
 
 
-def test_a_shared_surface_change_is_named(tmp_path: Path) -> None:
-    """A change on the shared surface is its own reason."""
+def test_a_change_outside_the_scope_is_reused_not_named_as_a_special_reason(
+    tmp_path: Path,
+) -> None:
+    """A change outside the scope is **reused** — there is no special reason.
+
+    2027-01-02: the "shared surface" reason (``shared_surface``) is gone.  A
+    change to ``backend/prompts.py`` is just an ordinary change: the verdict
+    is reused when it is outside the point's scope, and re-run when it is
+    inside it.
+    """
     plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
     plan_dir = _plan_dir(tmp_path)
-    _write_scope(plan_dir, CURRENT_ROUND, SHARED_SURFACE_CHANGE)
+    _write_scope(plan_dir, CURRENT_ROUND, OUTSIDE_SCOPE_CHANGE)
     repo, _context = _worker_repo(
         plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
     )
@@ -584,7 +590,24 @@ def test_a_shared_surface_change_is_named(tmp_path: Path) -> None:
 
     payload = ex._run_reuse_preflight()
 
-    assert _reasons(payload)["VP-001"] == REUSE_REASON_SHARED_SURFACE
+    assert _reasons(payload)["VP-001"] == REUSE_REASON_REUSED_FROM_ROUND
+
+
+def test_a_change_inside_the_scope_is_named_as_changed_intersect(
+    tmp_path: Path,
+) -> None:
+    """A change inside the scope still refuses the conclusion, and says so."""
+    plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
+    plan_dir = _plan_dir(tmp_path)
+    _write_scope(plan_dir, CURRENT_ROUND, ("backend/verification/module.py",))
+    repo, _context = _worker_repo(
+        plan_dir, [_verdict(plan, "VP-001", "PASSED", round_no=PREV_ROUND)],
+    )
+    ex = _executor(plan_dir, plan, repo=repo)
+
+    payload = ex._run_reuse_preflight()
+
+    assert _reasons(payload)["VP-001"] == REUSE_REASON_CHANGED_INTERSECT
 
 
 def test_a_missing_round_scope_is_named(tmp_path: Path) -> None:

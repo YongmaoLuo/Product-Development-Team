@@ -1732,6 +1732,39 @@ and this project adheres to
   nothing to answer.
 
 ### 判定语义变更
+- **The cross-round reuse judgement no longer has a "shared surface"
+  (`backend/verification_round_scope.py`, `backend/verification_executor.py`).**
+  A change to `backend/prompts.py`, `backend/state_machine/`, the CI workflows
+  or the test scripts used to refuse **every** conclusion in the round, no
+  matter what that conclusion was about. That was a second criterion beside
+  the scope criterion, and two criteria can answer "does this conclusion
+  still hold?" differently. A verification point that judged something
+  unrelated to `prompts.py` had no reason to be invalidated by it.
+  **The judgement is now the scope, and only the scope**: reuse when the
+  previous round's conclusion was `PASSED`, its scope is non-empty, and the
+  changed files do not intersect that scope. The shared-surface list, the
+  `shared_surface` reason word is gone, and so is the argument that carried
+  the shared-surface hit; `may_reuse` and `covers_missing_reason` lost it.
+- **A verification point's scope is the union of what it declared and what its
+  evidence names (`backend/verification_executor.py`).**
+  The reuse judgement read the **declared** scope (`covers_paths`) while the
+  "is this conclusion still valid?" judgement read the **union** (declared ∪
+  the paths the evidence names). One conclusion, two readings. Both now read
+  `_verdict_scope_paths`, so the two answers cannot drift apart.
+- **A directory is a valid scope again, and it is narrowed to the files the
+  point actually names (`backend/verification_round_scope.py`,
+  `backend/verification_agent.py`).**
+  Since 2026-12-28 `covers_paths` accepted concrete files only: a directory
+  entry was refused outright by the read side (`covers_missing:not_a_file`)
+  and by the generation side. That made a directory scope **unusable** — and
+  a directory scope is what a plan has when the point covers a slice of a
+  directory rather than one file. A directory is legal now: it matches itself
+  plus everything below it, and the new `narrow_covers_paths` replaces it
+  with the concrete files the point's own text (`expected_result` / `title` /
+  `description` / `evidence` / `reasons`) names, when it names any. When it
+  names none, the point really does cover the whole directory and the
+  directory entry stays. The generation side applies that narrowing before
+  the plan is persisted.
 - **The verification sub-agent now judges from a narrower reading of the tree
   (`backend/verification_subagent.py`, `backend/verification_split_llm.py`,
   `backend/verification_plan_translator.py`).**
