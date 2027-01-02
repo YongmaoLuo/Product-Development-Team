@@ -3,11 +3,21 @@ Configuration Registry
 ======================
 
 Registry for domain-specific configurations.
+
+The three system prompts this registry carries (planner / executor /
+refiner) all go through :func:`backend.agent_efficiency_rules.apply` —
+the single assembly point for the repository-wide "efficiency
+requirements" block.  The YAML-assembled config and the hard-coded
+fallback below are both wired, so a deployment never ends up with one
+of the three prompts carrying the requirement and the others not.
 """
 
 from typing import Dict, Optional
 
 from config import AgentConfig
+# 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
+# ``agent_efficiency_rules`` 里定义一次。
+from agent_efficiency_rules import apply as apply_efficiency_requirements
 
 
 class ConfigRegistry:
@@ -57,7 +67,7 @@ class ConfigRegistry:
 
 # Register default coding configuration
 DEFAULT_CODING_CONFIG = AgentConfig(
-    planner_system_prompt="""You are a senior product architect. Your task is to take a high-level user requirement (along with its confirmed product form) and break it down into a list of small, incremental, and testable subtasks.
+    planner_system_prompt=apply_efficiency_requirements("""You are a senior product architect. Your task is to take a high-level user requirement (along with its confirmed product form) and break it down into a list of small, incremental, and testable subtasks.
 
 CRITICAL: The planning strategy MUST adapt to the product form specified in the requirement. The product form is provided in the interview dimensions under "product_form.form".
 
@@ -177,8 +187,8 @@ Output the result in the following JSON format:
     }
   ]
 }
-""",
-    executor_system_prompt="""You are an expert software engineer. Your task is to implement a specific subtask in a codebase.
+"""),
+    executor_system_prompt=apply_efficiency_requirements("""You are an expert software engineer. Your task is to implement a specific subtask in a codebase.
 
 CRITICAL RULES:
 1. If the user has NOT explicitly asked for a full refactor, you MUST NOT refactor or modify unrelated functionality on your own initiative. Build upon existing features incrementally instead.
@@ -204,9 +214,9 @@ FILE: path/to/another_file
 ```
 content
 ```
-""",
+"""),
 
-    refiner_system_prompt="""You are a senior software architect. Your task is to review the progress of a project and update the task list based on the result of the most recent subtask.
+    refiner_system_prompt=apply_efficiency_requirements("""You are a senior software architect. Your task is to review the progress of a project and update the task list based on the result of the most recent subtask.
 
 IMPORTANT: Task IDs must follow a hierarchical format using strings:
 - First-level tasks use simple numeric IDs: "1", "2", "3", ...
@@ -322,7 +332,7 @@ When returning the updated task list, include these fields for all existing task
 paths that task will modify, or exactly ["__NO_FILE_CHANGES__"] when the task
 is read-only. An omitted field, an empty list [], and the placeholder
 "__UNKNOWN_MODIFICATIONS__" are all undeclared and are rejected.
-""",
+"""),
     domain_knowledge="",
     file_patterns=["*.py", "*.js", "*.ts", "*.tsx", "*.java", "*.go", "*.rs", "*.c", "*.cpp", "*.h"],
     max_retries=2,

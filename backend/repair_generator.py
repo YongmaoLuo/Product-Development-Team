@@ -80,6 +80,10 @@ from typing import (
 )
 
 from coding_tool import CodingTool, JsonSession, query_json_in_session
+# 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
+# ``agent_efficiency_rules`` 里定义一次。修复生成的两份 system 提示
+# （修复内容、验收命令补齐）都经它挂上这条要求。
+from agent_efficiency_rules import apply as apply_efficiency_requirements
 from config_paths import PROJECT_ROOT, resolve_config_dir
 from dispatch_sessions import (
     finish_dispatch,
@@ -2503,7 +2507,7 @@ class RepairTaskGenerator:
 # ``depends_on``, ``status``). The state machine can therefore trust
 # the tags even when the LLM misbehaves.
 
-REPAIR_CONTENT_SYSTEM_PROMPT = """你是一位资深技术架构师，专注于把验证失败的 VP 转写成可执行的修复任务。
+REPAIR_CONTENT_SYSTEM_PROMPT = apply_efficiency_requirements("""你是一位资深技术架构师，专注于把验证失败的 VP 转写成可执行的修复任务。
 
 **严格输出 JSON**：
 {
@@ -2544,7 +2548,7 @@ REPAIR_CONTENT_SYSTEM_PROMPT = """你是一位资深技术架构师，专注于�
    - 确实不在本次范围内的出现点，也要写出来，注明「范围外 + 原因」，不许静默省略。
    - **扩的是修复面，不是判据面**：验收命令仍按窄判据写（只选本轮失败的用例）。
      同一类的其它出现点没有对应的失败用例时，不要因此把验收命令写宽。
-"""
+""")
 
 
 #: System prompt for the bounded fill loop
@@ -2557,7 +2561,7 @@ REPAIR_CONTENT_SYSTEM_PROMPT = """你是一位资深技术架构师，专注于�
 #: and is only sent for verification points that turned out to have no
 #: command the framework could reuse — the case the disclaimer above
 #: leaves uncovered.
-TEST_COMMAND_FILL_SYSTEM_PROMPT = """你是一位资深工程师，为**已经写好的修复任务**补一条验收命令。
+TEST_COMMAND_FILL_SYSTEM_PROMPT = apply_efficiency_requirements("""你是一位资深工程师，为**已经写好的修复任务**补一条验收命令。
 
 背景：修复任务的内容（title / description / acceptance_criteria / files_to_modify）
 已经生成完毕，现在只缺一条验收命令。
@@ -2586,7 +2590,9 @@ TEST_COMMAND_FILL_SYSTEM_PROMPT = """你是一位资深工程师，为**已经�
    citations.json 审查结论），就**不要为它编一条命令**—— 宁可少给一条，
    也不要给一条恒真的假命令。恒真的假命令会把"修好了"显示成"没修也过"。
 8. 只输出 JSON，不要 markdown 代码块标记。
-"""
+""")
+# 2027-01-02: 「效率要求」由 ``apply_efficiency_requirements`` 追加在末尾
+# （单一组装点，文案只在 ``agent_efficiency_rules`` 里定义一次）。
 
 
 #: Matches the part of a generated repair-task id that carries its

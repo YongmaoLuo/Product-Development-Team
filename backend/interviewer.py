@@ -12,12 +12,15 @@ from datetime import datetime
 
 from coding_tool import CodingTool, JsonSession, query_in_session
 from plan_sessions import KEY_INTERVIEW, persist_session, persisted_session
+# 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
+# ``agent_efficiency_rules`` 里定义一次。
+from agent_efficiency_rules import apply as apply_efficiency_requirements
 
 
 REQUIRED_DIMENSIONS = ["background", "goals", "scope", "acceptance"]
 OPTIONAL_DIMENSIONS = ["constraints"]
 
-INTERVIEWER_SYSTEM_PROMPT = """你是一位资深的需求分析师。你的任务是通过多轮对话收集用户的真实需求，确保信息完备。
+INTERVIEWER_SYSTEM_PROMPT = apply_efficiency_requirements("""你是一位资深的需求分析师。你的任务是通过多轮对话收集用户的真实需求，确保信息完备。
 
 你必须覆盖以下维度：
 - background（背景）：解决什么问题、面向谁、当前痛点
@@ -60,9 +63,9 @@ INTERVIEWER_SYSTEM_PROMPT = """你是一位资深的需求分析师。你的任�
   "complete": false
 }
 ```
-"""
+""")
 
-SCOPE_PRECHECK_SYSTEM_PROMPT = """你是一位产品形态分类专家。根据用户的初始需求，判断用户想要交付的产品形态（product_form），
+SCOPE_PRECHECK_SYSTEM_PROMPT = apply_efficiency_requirements("""你是一位产品形态分类专家。根据用户的初始需求，判断用户想要交付的产品形态（product_form），
 并初步划分 in_scope / out_of_scope。
 
 product_form 取值（4 类枚举，必须小写）：
@@ -83,7 +86,7 @@ product_form 取值（4 类枚举，必须小写）：
   "out_of_scope": ["..."],
   "open_questions": ["..."]
 }
-"""
+""")
 
 
 # DP8 4-class lowercase enum. Anything outside this set defaults to

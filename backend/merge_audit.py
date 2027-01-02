@@ -139,6 +139,9 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import base_drift
 from utils.atomic_io import atomic_write_json
+# 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
+# ``agent_efficiency_rules`` 里定义一次。
+from agent_efficiency_rules import apply as apply_efficiency_requirements
 
 logger = logging.getLogger(__name__)
 
@@ -682,7 +685,7 @@ def review_digest(flagged: Iterable[PathAudit]) -> str:
 # ── the request to the auditor ───────────────────────────────────────────
 
 
-REVIEW_SYSTEM_PROMPT = """你是一位**独立的合并结果审计员**。你的任务不是修代码，而是判断一次合并的结果**对不对**。
+REVIEW_SYSTEM_PROMPT = apply_efficiency_requirements("""你是一位**独立的合并结果审计员**。你的任务不是修代码，而是判断一次合并的结果**对不对**。
 
 背景：某个分支把 base（通常是 origin/main）合并进来，合并过程中可能产生冲突。人类或工具解了冲突。框架已经用确定性的三方比对把每个文件分好类，只有**结果不等于任何一方**（两边各自改了不同位置、被手工拼接、或者出现了两边都没有的内容）或者**某一侧的改动被回退成了 base** 的文件才会交给你。
 
@@ -744,7 +747,7 @@ result 的每一处新增/删除，都必须能归因到 ours 或 theirs 在**�
 - **每个**被复核的路径都必须出现在 `files` 里，且它的 `verdict` 合法。
 - 顶层 `verdict` 是 "fail" 时，至少有一个文件是 "fail" 且 `problems` 非空。
 - 顶层 `verdict` 是 "pass" 时，所有文件都必须是 "pass"。
-"""
+""")
 
 
 def _diff_text(

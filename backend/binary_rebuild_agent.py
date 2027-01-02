@@ -51,6 +51,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, List, Optional
 
+# 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
+# ``agent_efficiency_rules`` 里定义一次。
+from agent_efficiency_rules import apply as apply_efficiency_requirements
+
 from binary_freshness import (
     KIND_PURE_PYTHON,
     FreshnessReport,
@@ -167,7 +171,9 @@ class BinaryRebuildAgent:
 
     def build_system_prompt(self) -> str:
         """Constant system prompt: role + hard forbiddens + output contract."""
-        return (
+        # 2027-01-02: 「效率要求」由 ``apply_efficiency_requirements`` 追加在
+        # 末尾（单一组装点，文案只在 ``agent_efficiency_rules`` 里定义一次）。
+        return apply_efficiency_requirements(
             "You are a build-system specialist sub-agent spawned by an "
             "automated verification pipeline. Your ONLY job is to rebuild a "
             "stale compiled artefact so that it becomes newer than its "

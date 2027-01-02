@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from coding_tool import CodingTool, query_json_in_session
+# 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
+# ``agent_efficiency_rules`` 里定义一次。PRD 的两份 system 提示（软件形态 /
+# skill 形态）都经它挂上这条要求。
+from agent_efficiency_rules import apply as apply_efficiency_requirements
 from dispatch_sessions import (
     finish_dispatch,
     open_dispatch_session,
@@ -47,7 +51,7 @@ REQUIRED_INTERVIEW_DIMENSIONS = (
 )
 
 
-PRD_SYSTEM_PROMPT_SOFTWARE = """你是一位资深产品经理。根据需求访谈结果和已有代码分析，生成结构化的 PRD 文档。
+PRD_SYSTEM_PROMPT_SOFTWARE = apply_efficiency_requirements("""你是一位资深产品经理。根据需求访谈结果和已有代码分析，生成结构化的 PRD 文档。
 
 重要：直接输出 JSON 内容，不要输出任何对话、解释、确认或提问。
 
@@ -109,9 +113,11 @@ CPEA 逻辑链要求：
 2. decision_points 至少包含 3 个决策点
 3. 每个字段使用中文
 4. alternatives 是字符串数组
-5. 不要输出 markdown 代码块标记，只输出纯 JSON"""
+5. 不要输出 markdown 代码块标记，只输出纯 JSON""")
+# 2027-01-02: 「效率要求」由 ``apply_efficiency_requirements`` 追加在末尾
+# （单一组装点，文案只在 ``agent_efficiency_rules`` 里定义一次）。
 
-PRD_SYSTEM_PROMPT_SKILL = """你是一位资深产品架构师，专门设计 Claude Skill 编排方案。根据需求访谈结果和已有代码分析，生成结构化的 Skill PRD 文档。
+PRD_SYSTEM_PROMPT_SKILL = apply_efficiency_requirements("""你是一位资深产品架构师，专门设计 Claude Skill 编排方案。根据需求访谈结果和已有代码分析，生成结构化的 Skill PRD 文档。
 
 重要：直接输出 JSON 内容，不要输出任何对话、解释、确认或提问。
 
@@ -181,7 +187,9 @@ CPEA 逻辑链要求：
 关键提醒：
 - 决策点必须体现 "skill 编排" 的思维（复用、组合、Claude 作为智能层）
 - 不要生成传统软件架构的决策点（如"数据库选型""API 框架选择"）
-- 如果涉及数据存储，优先考虑复用现有 skill（如 notion-api）而非自建存储"""
+- 如果涉及数据存储，优先考虑复用现有 skill（如 notion-api）而非自建存储""")
+# 2027-01-02: 「效率要求」由 ``apply_efficiency_requirements`` 追加在末尾
+# （单一组装点，文案只在 ``agent_efficiency_rules`` 里定义一次）。
 
 
 # Prompt registry keyed by product form
