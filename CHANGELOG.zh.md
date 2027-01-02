@@ -52,6 +52,29 @@
   测试。决定性规则必须**锚在环境自己写的那一行上**，测试自己的话永远不会被读成
   这次失败的性质。`criterion_defect` **故意**仍然交给模型：那份让回路继续走下去
   的替换判据，只有模型提得出来。
+||||||| 461dcfad
+- **一条把存量 `code_review` 判据改写成 `repo_check` 判据的转换通道
+  （`backend/verification_mechanical_conversion.py`），外加一份对存量计划只读的
+  dry-run 报告（`scripts/verification_mechanical_conversion_report.py`）。**
+  `repo_check`（2027-01-01）把机械可判的判据写成**声明式检查**，由框架自己跑 ——
+  没有 LLM，判定是 (树, 声明) 的纯函数。但它一条都没碰到**盘上已有的计划**：落地后
+  48h 内，144 份存量计划里 `repo_check` 仍然是 **0** 条；窗内跑过验证轮的那 8 个
+  计划，Phase-1 生成次数是 **0**（244 次入口全是 `Reusing on-disk plan`）——
+  生成侧那条提示词够不到一份已经存在的计划。仓库自己的尺子量得出这个缺口：存量
+  **2523** 条 `code_review` 里，**251** 条是「机械可判却写成散文」（全方法口径
+  255 条违规：`code_review` 251、`e2e` 3、`ui_validation` 1）。
+  **转换器读这句散文，写出声明 —— 或者拒绝。** `convert_vp_to_repo_check()` 在
+  判据的断言能被完整抽出来时返回一条 `repo_check`，抽不出来时返回 `None`：抽不出
+  那一行该包含什么的锚点、不知道属于哪个文件的摘要、少于三个 revision 的合并
+  判据。它宁可拒绝也不猜 —— 一条断言错了的检查会给一棵没问题的树判 FAILED，
+  比没有检查更坏。
+  **它也拒绝丢掉半条判据。** 尺子命中的每个机械词族都必须有对应的 check；哪个族
+  没有对应的 check，就意味着转过去之后那部分**从此没人查**，而判定照样是 PASSED。
+  这条规则也正是 dry-run 量出来的东西：251 条被判违规的判据里，**1** 条整条转得
+  过去，**84** 条只被「合并保留」这一族挡住（它机器可判的那一面要
+  `base` / `ours` / `theirs` 三个 sha，散文里基本写不齐），**82** 条的机械那半
+  是仓库**已经有的**混合判据通道（`code_review` 判据上的 `mechanical_checks`，
+  子 agent 起来之前先跑）能接手的。
 
 - **一份共享的 `pkill` / `killall` 守卫，装到每一个能跑 Bash 的 agent 面上
   （`backend/coding_tool_hooks/shell_guard.py`、`backend/shell_guard.py`）。**
