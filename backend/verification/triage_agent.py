@@ -104,7 +104,9 @@ from typing import Any, Dict, List, Optional
 
 from verification.failure_triage import (
     ALL_FAILURE_CLASSES,
+    CRITERION_DEFECT,
     DELIVERABLE_DEFECT,
+    classify_decisive,
     validate_evidence_quote,
 )
 
@@ -487,6 +489,87 @@ class VPTriageJudge:
         return "\n".join(blocks)
 
     # ------------------------------------------------------------------
+    # The deterministic tier (2027-01-02, P1-3)
+    # ------------------------------------------------------------------
+    #
+    # 「固定代码能判的就别起 LLM，判不了的才升给 LLM」—— 这一段是那条原则
+    # 在**失败分诊**上的落法。
+    #
+    # The judge used to be the **first** thing that looked at a recorded
+    # failure.  It is now the **second**: tier A (``verification.
+    # failure_triage``) reads the recorded text first, and only the
+    # failures its decisive rules cannot name reach the model.
+    #
+    # Two properties keep the short-circuit honest:
+    #
+    # * **Only a decisive rule may answer.**  The decisive rules
+    #   (:func:`verification.failure_triage.classify_decisive`) are the
+    #   ones that only the environment itself writes — a provider's
+    #   quota wording, a shell's ``command not found``, a full disk —
+    #   and they are anchored to a line the environment wrote.  A word
+    #   in a test's own output is never read as the failure's nature.
+    # * **The anchor is verbatim.**  The conclusion carries the exact
+    #   fragment the rule matched, and it is checked against the
+    #   recorded text before it is used — so the invariant "a non-empty
+    #   ``evidence_quote`` on a conclusion is a quote that was verified"
+    #   holds for this conclusion too.
+    #
+    # ``criterion_defect`` is **excluded** from the short-circuit: the
+    # replacement criterion that keeps the loop moving is something only
+    # the model can propose, so a deterministic verdict there would stop
+    # the loop where it used to continue.
+
+    def _deterministic_conclusion(
+        self, vp_id: str, texts: List[str],
+    ) -> Optional[TriageConclusion]:
+        """The conclusion tier A reaches on its own, or ``None``.
+
+        ``None`` means "tier A has no opinion" — the case goes to the
+        model, exactly as before.
+        """
+        for text in texts:
+            if not text:
+                continue
+            try:
+                found = classify_decisive(text)
+            except Exception as exc:  # noqa: BLE001 — a broken rule is no verdict
+                logger.warning(
+                    "[triage] the deterministic rules raised for %s "
+                    "(%s: %s); the judge is asked instead",
+                    vp_id or "unknown", type(exc).__name__, exc,
+                )
+                return None
+            if found is None:
+                continue
+            failure_class, anchor = found
+            if failure_class == CRITERION_DEFECT:
+                # The replacement lives in the model's answer; tier A
+                # cannot propose one, so this case still goes to it.
+                continue
+            if not validate_evidence_quote(anchor, text):
+                # Not an anchor: a rule that matched a line of the text
+                # is quoting it, and a quote that cannot be verified is
+                # not a quote.
+                continue
+            logger.info(
+                "[triage] %s → %s (decisive rule, no model call)",
+                vp_id or "unknown", failure_class,
+            )
+            return TriageConclusion(
+                vp_id=vp_id,
+                failure_class=failure_class,
+                conclusive=True,
+                evidence_quote=anchor,
+                rationale=(
+                    "the deterministic tier named the failure from the "
+                    "recorded text: {!r}".format(anchor)
+                ),
+                replacement=None,
+                available=True,
+            )
+        return None
+
+    # ------------------------------------------------------------------
     # The call
     # ------------------------------------------------------------------
 
@@ -539,6 +622,13 @@ class VPTriageJudge:
             for entry in history
             for text in _recorded_texts(entry)
         ]
+
+        # 2027-01-02 (P1-3): **tier A first**.  The deterministic rules
+        # read the recorded failure before the model does — and a failure
+        # they can name costs no model call at all.
+        decided = self._deterministic_conclusion(vp_id, quotable)
+        if decided is not None:
+            return decided
 
         try:
             response = self.coding_tool.query_json(

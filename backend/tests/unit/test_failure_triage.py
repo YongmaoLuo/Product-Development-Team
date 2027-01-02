@@ -521,3 +521,178 @@ def test_the_text_fallback_reads_the_gate_wording():
         "", "gate: FAIL (exit 1) — a phase failed"
     ) == "deliverable_defect"
     assert triage.decision_key("VP-007", "PASSED") == ""
+
+# ---------------------------------------------------------------------------
+# The decisive rules (2027-01-02, P1-3)
+# ---------------------------------------------------------------------------
+#
+# 「固定代码能判的就别起 LLM，判不了的才升给 LLM」—— tier A 判得出来的失败，
+# tier B（一次无工具的 LLM 调用）就不必起。
+#
+# 判据是**只有环境自己会写的那几行**：provider 的配额文案、外壳的
+# ``command not found``、磁盘写满。每条规则一个正例一个反例；反例是那条
+# 规则**最像**但**不算**的文本 —— 一个叫 ``test_timeout`` 的用例、一条
+# 断言 ``invalid json`` 的测试、一个还没写出来的脚本路径。
+#
+# 而且锚要**逐字**：结论带的锚就是文本里那一段，不是转述。
+
+#: The decisive rules, each with the text it must catch and the text it
+#: must leave alone.
+DECISIVE_CASES = [
+    # --- the provider is out of budget -------------------------------
+    (
+        "E   ApiError: 402 payment required for this account",
+        "infra",
+        "the provider refused for billing",
+    ),
+    (
+        "E   ApiError: insufficient_quota: usage limit reached",
+        "infra",
+        "the provider refused for quota",
+    ),
+    (
+        "Error: You exceeded your current quota, please check your plan",
+        "infra",
+        "the provider named the quota",
+    ),
+    (
+        "E   ApiError: 429 Too Many Requests",
+        "infra",
+        "the provider is rate limiting",
+    ),
+    # --- a timeout that names itself ---------------------------------
+    (
+        "E   TimeoutError: deadline exceeded",
+        "infra",
+        "the call ran out of time",
+    ),
+    (
+        "watchdog: the subprocess timed out after 3600s",
+        "infra",
+        "the watchdog named the elapsed time",
+    ),
+    # --- the machine, not the work -----------------------------------
+    (
+        "OSError: [Errno 28] No space left on device",
+        "infra",
+        "the disk is full",
+    ),
+    (
+        "bash: pytest: command not found",
+        "infra",
+        "the binary is not installed",
+    ),
+    (
+        "bash: line 1: pytest: command not found",
+        "infra",
+        "the shell numbered the line first",
+    ),
+    # --- the check collected nothing ---------------------------------
+    (
+        "collected 0 tests",
+        "criterion_defect",
+        "the check collected nothing",
+    ),
+    # --- outside the agreed scope ------------------------------------
+    (
+        "[pdt] refusing to edit a file this task did not declare: src/app.py",
+        "out_of_scope",
+        "the framework's own wording for out of scope",
+    ),
+]
+
+
+@pytest.mark.parametrize("text,expected,why", DECISIVE_CASES)
+def test_the_decisive_rules_catch_their_own_case(text, expected, why):
+    """Each rule catches the text it was written for.
+
+    ``why`` is in the parameter list on purpose: a table of bare
+    strings says nothing about **which**现场 each rule covers, and a
+    rule nobody can describe is a rule nobody can maintain.
+    """
+    triage = _triage()
+
+    found = triage.classify_decisive(text)
+
+    assert found is not None, f"{why}: the rule did not fire"
+    failure_class, anchor = found
+    assert failure_class == expected, f"{why}: got {failure_class!r}"
+    assert anchor in text, (
+        f"{why}: the anchor {anchor!r} is not a verbatim fragment of the text"
+    )
+
+
+DECISIVE_NEGATIVE_CASES = [
+    # A test whose **name** carries the word: the output is the test's
+    # own text, and a word in it says nothing about the failure.
+    (
+        "FAILED tests/test_api.py::test_timeout_configuration",
+        "a test named after a timeout is not a timeout",
+    ),
+    (
+        "tests/test_api.py::test_429_limit FAILED\n"
+        "E   assert 200 == 429\n",
+        "a test that asserts on 429 is not a rate limit",
+    ),
+    (
+        "E   AssertionError: assert 'invalid json' not in body",
+        "a test that asserts on invalid json is not a parse error",
+    ),
+    # A missing **path** is the plan's own future, not the environment.
+    (
+        "bash: ./scripts/run.sh: command not found",
+        "a missing script is not a missing binary",
+    ),
+    (
+        "cat: data/missing.csv: No such file or directory",
+        "a missing data file is not the environment",
+    ),
+    # The ordinary failure: nothing about the environment.
+    (
+        "E   AssertionError: assert 3 == 4",
+        "an ordinary assertion failure is not decisive",
+    ),
+]
+
+
+@pytest.mark.parametrize("text,why", DECISIVE_NEGATIVE_CASES)
+def test_the_decisive_rules_stay_quiet_about_the_near_misses(text, why):
+    """The rule that is *almost* right must not fire.
+
+    This is the whole reason the decisive rules are a table of their
+    own: a phrase in a test's own output says what the test said about
+    it, not what happened to the run.
+    """
+    triage = _triage()
+
+    assert triage.classify_decisive(text) is None, why
+
+
+def test_a_decisive_rule_is_also_a_text_marker():
+    """One table, one source of truth.
+
+    The decisive rules are written out once; the general text fallback
+    reads the same list, so the two cannot drift apart.
+    """
+    triage = _triage()
+
+    assert triage.classify_deterministic(
+        "", "E   ApiError: insufficient_quota"
+    ) == "infra"
+    assert triage.classify_deterministic(
+        "", "collected 0 tests"
+    ) == "criterion_defect"
+
+
+def test_a_signal_that_names_its_event_is_not_read_by_its_text():
+    """An unknown signal stays unknown — the rule from before still holds.
+
+    The decisive rules widened the *text* table; they must not have
+    changed what a caller that already knows which event it is looking
+    at gets back.
+    """
+    triage = _triage()
+
+    assert triage.classify_deterministic(
+        "cosmic_rays", "E   ApiError: insufficient_quota"
+    ) is None
