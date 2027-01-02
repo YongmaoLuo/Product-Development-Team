@@ -609,6 +609,42 @@ and this project adheres to
 
 ### Fixed
 
+- **A VP attempt that did not ANSWER keeps its conversation, and the
+  summarizer inherits it (`backend/verification_subagent.py`).**
+  The session record that lets an attempt continue its own conversation
+  was cleared for every attempt that did not produce a verdict — a
+  verdict-parse garble, a watchdog kill, a transport error, a stuck
+  agent. The reason was "the last answer was no good, so the retry must
+  not re-read it". But those four events are not "the answer is no
+  good": they are "**this attempt never answered**". There is no answer
+  to re-read, and there is half a conversation worth keeping — the tests
+  it already ran, the files it already read.
+  **Only a proven-unusable answer clears the record now.** An attempt
+  that produced a verdict still clears it; every attempt that did not
+  answer keeps it, and the next attempt continues the same conversation
+  (the same session id, `stage="resumed"`).
+  **A stuck attempt is retried before it is summarized.** The work
+  clock / wall cap killing a sub-agent (`StuckAgentError`) used to go
+  straight to the summarizer; it now costs one retry on the same
+  conversation first, and the kill is written to the attempt log under
+  its own event (`attempt_interrupted_by_work_clock`), carrying the
+  attempt number, the elapsed time, the threshold and whether the
+  in-flight dispatch was actually ended. The summarizer still takes over
+  when the budget is spent, and the routing event is only written when
+  it really runs.
+  **The summarizer now inherits that attempt's own conversation**
+  (`query_json_in_session`) instead of starting a fresh tool-less LLM
+  that re-reads the tail of the progress log. The owner: 「汇总器是用于
+  汇总结论，而不是审核。如果是审核，上下文肯定是要独立而干净的。但汇总器
+  如果只是汇总结论的话，那你继承上下文不也是应该的吗，还省去了读的步骤啊。」
+  The prompt is one sentence: the conversation is the answer's source,
+  and rebuilding it would throw it away. When there is no resumable
+  session, or the inherited call fails, the old route is unchanged —
+  read the log tail, ask a fresh LLM, keep the `failure_class=infra`
+  classification. The stale-input guard (VP-045) stays with the old
+  route only: the inherited route reads no progress log, so it has no
+  stale input to judge and is never degraded to UNKNOWN because of one.
+
 - **A VP attempt killed by the wall cap continues its own conversation
   (`backend/verification_subagent.py`).**
   A verification point whose dispatch was killed by the wall cap (5400s
