@@ -424,8 +424,12 @@ async def test_summarize_vp_result_reads_only_tail_of_large_log(tmp_path: Path):
 @pytest.mark.asyncio
 async def test_self_heal_loop_routes_stuck_agent_to_summarizer(tmp_path: Path):
     """When _execute_attempt raises StuckAgentError, _self_heal_loop
-    catches it and calls _summarize_vp_result instead of retrying
-    with the same stuck agent."""
+    catches it and calls _summarize_vp_result.
+
+    2027-01-02（B1）：卡死现在先**重试一次**（续同一段对话），预算用完
+    才交给汇总器 —— 汇总器是最后一道退路，不是第一反应。所以这条测试
+    断言的是"汇总器在预算耗尽时被调用"，而不是"第一次卡死就汇总"。
+    """
     from verification_subagent import (
         StuckAgentError,
         VerificationSubAgent,
@@ -453,16 +457,20 @@ async def test_self_heal_loop_routes_stuck_agent_to_summarizer(tmp_path: Path):
         output_file=str(pytest_log),
     )
 
+    attempts = []
+
     async def fake_execute_attempt(*args, **kwargs):
+        attempts.append(kwargs.get("attempt"))
         raise stuck_exc
 
     agent._execute_attempt = fake_execute_attempt  # type: ignore[method-assign]
 
-    # Stub _summarize_vp_result to return a clear FAILED verdict
-    # (proves the loop did NOT consume a retry budget and did NOT
-    # call _execute_attempt again).
+    # Stub _summarize_vp_result to return a clear FAILED verdict.
+    summarized = []
+
     async def fake_summarize(*args, **kwargs):
         from verification_subagent import Verdict
+        summarized.append(kwargs)
         return Verdict(
             verdict="FAILED",
             reasons=["pytest summary: 99 failed, 1 passed"],
@@ -488,6 +496,19 @@ async def test_self_heal_loop_routes_stuck_agent_to_summarizer(tmp_path: Path):
     )
     assert verdict.verdict == "FAILED"
     assert "99 failed" in verdict.reasons[0]
+    # 2027-01-02（B1）：预算用完才汇总 —— max_retries=1 时卡死两次。
+    assert attempts == [0, 1], (
+        f"the stuck attempt must be retried once before the summarizer "
+        f"takes over; got {attempts!r}"
+    )
+    assert len(summarized) == 1, (
+        f"the summarizer must run exactly once; got {len(summarized)}"
+    )
+    # 2027-01-02（D1）：汇总器拿到的是这次 attempt 自己的会话。
+    assert summarized[0].get("session") is not None, (
+        "the summarizer must inherit the attempt's own session; got "
+        f"{sorted(summarized[0])!r}"
+    )
 
 
 # ---------------------------------------------------------------------------

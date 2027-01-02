@@ -488,6 +488,29 @@
 
 ### 修复
 
+- **没答上来的 VP attempt 留住自己的会话，汇总器继承它
+  （`backend/verification_subagent.py`）。**
+  让 attempt 续自己那段对话的会话记录，原先在**每一个没产出判决**的 attempt
+  结束时就被清掉 —— 判决 JSON 解析不了、watchdog 杀掉、传输层炸了、卡死。理由是
+  「上一份答案不能用，所以重试不许再读一遍它」。但这四件事都不是"答案不能用"，
+  它们是"**这一轮根本没答上来**"：压根没有答案可读，只有半段对话值得留着 ——
+  已经跑过的测试、已经读过的文件。
+  **现在只有「答案被证明不能用」才清记录。** 出了判决的 attempt 照旧清；没答上来的
+  那些一律留着，下一个 attempt 续同一段对话（同一个 session id，`stage="resumed"`）。
+  **卡死的 attempt 先重试，再谈汇总。** work-clock / 墙钟上限杀掉子代理
+  （`StuckAgentError`）原来直接交给汇总器；现在先在**同一段对话**上重试一次，
+  这次杀掉也写进 attempt 日志，有自己的事件名（`attempt_interrupted_by_work_clock`），
+  带着 attempt 号、已用时长、阈值，以及在飞的 dispatch 是否真的被收掉。预算用完时
+  汇总器仍然接手，而那条路由事件只在汇总器**真的被调用**时才记。
+  **汇总器现在继承这次 attempt 自己的对话**（`query_json_in_session`），而不是新起
+  一个无工具的 LLM 去重读 progress.log 的尾 200 行。owner 的原话：「汇总器是用于
+  汇总结论，而不是审核。如果是审核，上下文肯定是要独立而干净的。但汇总器如果只是
+  汇总结论的话，那你继承上下文不也是应该的吗，还省去了读的步骤啊。」
+  请求只有一句话：那段对话正是答案的来源，重建一遍等于把它顶掉。没有可续的会话、
+  或者继承调用失败时，旧退路**一字不改** —— 读日志尾、问一个新的 LLM、失败分类仍是
+  `failure_class=infra`。陈旧输入守卫（VP-045）只跟着旧退路：继承那条路不读
+  progress.log，因此没有陈旧输入可判，也不会因为它被判成 UNKNOWN。
+
 - **被 wall cap 杀掉的 VP attempt 续自己那段对话
   （`backend/verification_subagent.py`）。**
   一个 dispatch 被 wall cap（5400s 挂钟，从外面 SIGKILL）杀掉的验证点，在现场计划里留下
