@@ -88,7 +88,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 
 # ---------------------------------------------------------------------------
@@ -299,12 +299,110 @@ _DETERMINISTIC_SIGNALS: Dict[str, str] = {
     "blocked_path": OUT_OF_SCOPE,
 }
 
+# ---------------------------------------------------------------------------
+# Tier A — the decisive rules (2027-01-02, P1-3)
+# ---------------------------------------------------------------------------
+#
+# 「固定代码能判的就别起 LLM，判不了的才升给 LLM」—— 这一节是那条原则在
+# **失败分诊**上的落法：tier A 判得出来的失败，tier B（一次无工具的 LLM
+# 调用）就不必起。
+#
+# 为什么另有一张表，而不是直接用上面的 :data:`_TEXT_MARKERS`：
+#
+# * :data:`_TEXT_MARKERS` 回答的是「这段错误文本长什么样」—— 它的判据是
+#   **词**（``timeout`` / ``429`` / ``invalid json``），而一段**测试输出**
+#   里到处都是这些词：一个叫 ``test_timeout`` 的用例、一个 ``429 passed``
+#   的计数、一条断言 ``invalid json`` 的测试。
+# * 这一张表回答的是另一个问题：「这段**已记录的失败文本**能不能直接读成
+#   这次失败的性质」。能读的只有两种文本：框架自己的机器字段，和**只有
+#   运行环境自己会写**的那几行（外壳的 ``command not found``、provider
+#   的配额文案、磁盘的 ``No space left on device``）。
+#
+# 所以这一张表里的每一条都满足两个条件：
+#
+# 1. **只有环境自己会写出这句话** —— 供应商的配额文案、外壳的
+#    ``command not found``、磁盘写满的 ``No space left on device``；
+# 2. **锚在一条自己的行上** —— 一段**测试运行**的输出里，只有 pytest 自己
+#    渲染的那几行（``E   …``）算环境的话；测试自己断言的字符串不算。
+#    这条锚定是 ``task_command_probe`` 已经写下的教训（「输出里出现的是
+#    测试的话，就不许把其中任何短语读成环境签名」），这里沿用它。
+#
+# 判不出来的照旧 ``None`` → tier B。**规则出错静默回落**（照旧问模型）：
+# 一条新规则出错绝不能变成新的阻断源。
+
+#: The rules that decide a failure's nature **on their own**.
+#:
+#: The provider's own wording comes from
+#: ``dynamic_provider_concurrency.EXHAUSTION_ERROR_MARKERS`` and
+#: ``RATE_LIMIT_ERROR_MARKERS`` — the framework's one classifier for
+#: "this provider is out of budget".  It is written out here rather
+#: than imported because this module is deliberately a self-contained
+#: base (see the module docstring): coupling the HITL loop's rules to
+#: the provider layer would make a change in one silently change the
+#: other.
+_DECISIVE_TEXT_MARKERS: Tuple[Tuple["re.Pattern[str]", str], ...] = tuple(
+    (re.compile(pattern, re.IGNORECASE), failure_class)
+    for pattern, failure_class in (
+        # --- the provider is out of budget ----------------------------
+        (r"exceeded your current quota", INFRA),
+        (r"\binsufficient[ _]quota\b", INFRA),
+        (r"\bquota exceeded\b", INFRA),
+        (r"\bpayment required\b", INFRA),
+        (r"\bcredit balance is insufficient\b", INFRA),
+        (r"\bplan limit\b", INFRA),
+        (r"用量上限", INFRA),
+        (r"plan 用量", INFRA),
+        (r"too many requests", INFRA),
+        (r"\brate limit\b", INFRA),
+        (r"速率限制", INFRA),
+        # --- a timeout that names itself ------------------------------
+        (r"deadline exceeded", INFRA),
+        (r"\betimedout\b", INFRA),
+        (r"context deadline", INFRA),
+        (r"timed out after \d+", INFRA),
+        # --- the machine, not the work --------------------------------
+        (r"no space left on device", INFRA),
+        # The shell's own complaint, and only for a **binary** (a name
+        # with no ``/``): a missing path is the plan's own future, not
+        # the environment's.
+        (
+            r"(?m)^\s*(?:/[\w./-]*/)?(?:ba|z|da|k)?sh: (?:[^\n]*[\s:;])?"
+            r"[\w.+-]+: command not found",
+            INFRA,
+        ),
+        # --- the check collected nothing -------------------------------
+        (r"\b0 tests collected\b", CRITERION_DEFECT),
+        (r"collected 0 test", CRITERION_DEFECT),
+        (r"no tests to run", CRITERION_DEFECT),
+        # --- outside the agreed scope ----------------------------------
+        (
+            r"refusing to edit a file this task did not declare",
+            OUT_OF_SCOPE,
+        ),
+        (r"\bundeclared_write\b", OUT_OF_SCOPE),
+    )
+)
+
+#: The marks a **test run** leaves in its output.
+#:
+#: When they are there, the text is the test's own — and a phrase in it
+#: may be something the test asserted *about*.  So only pytest's own
+#: rendering of an exception counts as the framework's words.
+_TEST_RUN_MARKS = ("FAILED", "E   ", "PASSED", "=====")
+
+#: pytest's rendering of an exception line.
+_PYTEST_ERROR_PREFIX = "E "
+
+
 #: The text markers tier A falls back to when the caller has only the
 #: raw error text and no signal name. Ordered most specific first:
 #: "watchdog killed the subprocess" has to win over the plain
 #: "timeout" pattern. The classes are the ones the signal table
 #: carries — the text fallback must not route a failure somewhere the
 #: named signal would not have.
+#:
+#: The decisive rules (:data:`_DECISIVE_TEXT_MARKERS`) are part of it —
+#: they are written out once, above, and appended here.
 _TEXT_MARKERS: Tuple[Tuple["re.Pattern[str]", str], ...] = tuple(
     (re.compile(pattern, re.IGNORECASE), failure_class)
     for pattern, failure_class in (
@@ -365,7 +463,9 @@ _TEXT_MARKERS: Tuple[Tuple["re.Pattern[str]", str], ...] = tuple(
         ),
         (r"undeclared_write", OUT_OF_SCOPE),
     )
-)
+) + _DECISIVE_TEXT_MARKERS
+
+
 
 #: The verdict literals the verification layer uses. A value from this
 #: set is a verdict, never a failure class — the two vocabularies are
@@ -428,12 +528,81 @@ def _classify_by_text(text) -> Optional[str]:
     matches nothing returns ``None`` for the same reason an unknown
     signal does — the semantic tier exists for that case.
     """
+    found = _match_markers(text, _TEXT_MARKERS)
+    return found[0] if found is not None else None
+
+
+def _match_markers(
+    text, markers: Sequence[Tuple["re.Pattern[str]", str]],
+) -> Optional[Tuple[str, str]]:
+    """The class and the **matched fragment** the first marker hits.
+
+    The fragment is the part of the text the rule matched — character
+    for character.  That is what makes it usable as an anchor: it is
+    not a paraphrase of the text, it **is** the text.
+    """
     if not text:
         return None
     haystack = str(text)
-    for pattern, failure_class in _TEXT_MARKERS:
-        if pattern.search(haystack):
-            return failure_class
+    for pattern, failure_class in markers:
+        match = pattern.search(haystack)
+        if match:
+            return failure_class, match.group(0)
+    return None
+
+
+def decisive_lines(text: str) -> List[str]:
+    """The lines a decisive rule may match on.
+
+    A **test run**'s output is the test's own text: a phrase in it may
+    be something the test asserted *about* ("assert 'timeout' not in
+    output").  So when the output carries the marks of a test run, only
+    pytest's own rendering of an exception counts as the framework's
+    words — every other line is the test's.
+
+    The rule is borrowed from ``task_command_probe``, which had to learn
+    it the hard way: a probe that read a test's own wording as an
+    environment signature refused plans whose feature was simply not
+    written yet.
+    """
+    if not text:
+        return []
+    body = str(text)
+    if not any(mark in body for mark in _TEST_RUN_MARKS):
+        return body.splitlines()
+    return [
+        line for line in body.splitlines()
+        if line.lstrip().startswith(_PYTEST_ERROR_PREFIX)
+    ]
+
+
+def classify_decisive(text) -> Optional[Tuple[str, str]]:
+    """The class and the anchor a **decisive** rule reads out of the text.
+
+    Returns ``(failure_class, anchor)`` — the anchor being the verbatim
+    fragment of the text the rule matched — or ``None`` when no
+    decisive rule fires.
+
+    This is the question the semantic tier's short-circuit asks: *may
+    this recorded failure text be read as the nature of the failure?*
+    Only the decisive rules (:data:`_DECISIVE_TEXT_MARKERS`) may answer
+    it, and only on a line the environment itself wrote
+    (:func:`decisive_lines`).
+    """
+    if not text:
+        return None
+    body = str(text)
+    for line in decisive_lines(body):
+        found = _match_markers(line, _DECISIVE_TEXT_MARKERS)
+        if found is None:
+            continue
+        failure_class, anchor = found
+        # The anchor has to be **in** the text — a rule that matched a
+        # line of it is quoting it, and a quote that cannot be verified
+        # is not an anchor.
+        if not validate_evidence_quote(anchor, body):
+            continue
+        return failure_class, anchor
     return None
 
 
@@ -800,6 +969,8 @@ __all__ = [
     "METHOD_STRENGTH",
     "INFRA_UNRESOLVED_TERMINAL",
     "classify_deterministic",
+    "classify_decisive",
+    "decisive_lines",
     "classify_verdict",
     "decision_key",
     "disposition_for",

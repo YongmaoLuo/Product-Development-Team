@@ -303,3 +303,122 @@ def test_mapping_history_is_read_as_its_entries() -> None:
 
     assert conclusion.conclusive is True
     assert conclusion.evidence_quote == "schema rejected"
+
+# ---------------------------------------------------------------------------
+# 4. The deterministic tier answers first (2027-01-02, P1-3)
+# ---------------------------------------------------------------------------
+#
+# 「固定代码能判的就别起 LLM，判不了的才升给 LLM」。
+#
+# The judge used to be the first thing that looked at a recorded
+# failure.  Now tier A reads it first, and only the failures its
+# decisive rules cannot name reach the model.
+#
+# The anchor the deterministic conclusion carries is **verbatim**: it is
+# the fragment the rule matched, checked against the recorded text, so
+# the invariant "a non-empty ``evidence_quote`` is a quote that was
+# verified" holds for this conclusion too.
+
+#: A recorded failure the decisive rules can name: the provider is rate
+#: limiting, and pytest rendered the error on its own ``E`` line.
+_QUOTA_FAILURE = {
+    "id": "VP-007",
+    "actual_result": "E   ApiError: 429 Too Many Requests",
+}
+
+
+def test_a_failure_the_rules_can_name_costs_no_model_call() -> None:
+    """The quota is the provider's, not the work's — and it is decided
+    by a rule, so no model is asked."""
+    triage_agent = _triage_agent()
+    tool = _FakeCodingTool({
+        "failure_class": "deliverable_defect",
+        "evidence_quote": "x",
+        "rationale": "the model would have said this",
+    })
+
+    judge = triage_agent.VPTriageJudge(coding_tool=tool)
+    conclusion = judge.judge(
+        vp={"id": "VP-007"}, failure_history=[_QUOTA_FAILURE],
+    )
+
+    assert tool.calls == [], "判得了就不该起模型"
+    assert conclusion.failure_class == "infra"
+    assert conclusion.conclusive is True
+    assert conclusion.available is True
+    assert conclusion.evidence_quote == "Too Many Requests"
+    assert conclusion.evidence_quote in _QUOTA_FAILURE["actual_result"], (
+        "the anchor must be a verbatim fragment of the recorded text"
+    )
+
+
+def test_a_failure_the_rules_cannot_name_still_reaches_the_model() -> None:
+    """The ordinary failure: tier A has no opinion, so the model does."""
+    triage_agent = _triage_agent()
+    tool = _FakeCodingTool({
+        "failure_class": "deliverable_defect",
+        "evidence_quote": "assert 3 == 4",
+        "rationale": "the work is wrong",
+    })
+
+    judge = triage_agent.VPTriageJudge(coding_tool=tool)
+    conclusion = judge.judge(
+        vp={"id": "VP-007"},
+        failure_history=[{"actual_result": "E   assert 3 == 4"}],
+    )
+
+    assert len(tool.calls) == 1
+    assert conclusion.failure_class == "deliverable_defect"
+    assert conclusion.evidence_quote == "assert 3 == 4"
+
+
+def test_a_broken_criterion_still_reaches_the_model() -> None:
+    """``criterion_defect`` 照旧问模型。
+
+    The replacement criterion that keeps the loop moving is something
+    only the model can propose — so a deterministic verdict there would
+    stop the loop where it used to continue.
+    """
+    triage_agent = _triage_agent()
+    tool = _FakeCodingTool({
+        "failure_class": "criterion_defect",
+        "evidence_quote": "collected 0 tests",
+        "rationale": "the check collects nothing",
+        "replacement": {"title": "x", "verification_method": "api_test"},
+    })
+
+    judge = triage_agent.VPTriageJudge(coding_tool=tool)
+    conclusion = judge.judge(
+        vp={"id": "VP-007"},
+        failure_history=[{"actual_result": "collected 0 tests"}],
+    )
+
+    assert len(tool.calls) == 1, "判据坏了要找模型提替换判据"
+    assert conclusion.failure_class == "criterion_defect"
+    assert conclusion.replacement == {"title": "x", "verification_method": "api_test"}
+
+
+def test_a_broken_rule_falls_back_to_the_model(monkeypatch) -> None:
+    """规则自己出错 → 静默回落：照旧问模型。
+
+    一条新规则出错绝不能变成新的阻断源 —— 也不能变成"谁都别查了"。
+    """
+    triage_agent = _triage_agent()
+    tool = _FakeCodingTool({
+        "failure_class": "deliverable_defect",
+        "evidence_quote": "Too Many Requests",
+        "rationale": "the model answers",
+    })
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("the rule is broken")
+
+    monkeypatch.setattr(triage_agent, "classify_decisive", boom)
+
+    judge = triage_agent.VPTriageJudge(coding_tool=tool)
+    conclusion = judge.judge(
+        vp={"id": "VP-007"}, failure_history=[_QUOTA_FAILURE],
+    )
+
+    assert len(tool.calls) == 1, "回落就是照旧问模型"
+    assert conclusion.failure_class == "deliverable_defect"

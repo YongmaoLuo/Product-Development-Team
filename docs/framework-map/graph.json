@@ -2345,7 +2345,7 @@
       "stage": "verification"
     },
     {
-      "desc": "验证点分两层：PHASE_CORE(1) 是子任务级验证，PHASE_FINAL_GATE(2) 是全量关卡（backend/verification_phases.py:71、:73）。只有 Phase 1 全绿才放行 Phase 2（backend/verification_executor.py:4980）。",
+      "desc": "验证点分两层：PHASE_CORE(1) 是子任务级验证，PHASE_FINAL_GATE(2) 是全量关卡（backend/verification_phases.py:71、:73）。只有 Phase 1 全绿才放行 Phase 2（backend/verification_executor.py:4981）。",
       "facts": [
         {
           "label": "core 层",
@@ -2365,16 +2365,16 @@
       "stage": "verification"
     },
     {
-      "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:12214）。",
+      "desc": "一轮里的验证点并行跑，宽度不写死：由 provider 槽池当场决定——派发前先向池子要槽，要不到就不派（backend/verification_agent.py:12566）。",
       "facts": [],
       "file": "backend/verification_agent.py",
       "id": "ver-agents",
       "label": "并行 VP Agent",
-      "line": 22128,
+      "line": 22517,
       "stage": "verification"
     },
     {
-      "desc": "验证点只能给出 7 个裁决之一：PASSED / FAILED / SKIPPED / BLOCKED / DEFERRED / UNKNOWN / INCONCLUSIVE（backend/verification_executor.py:242）。其中 DEFERRED 不是结论，只是「这一轮还没跑」。",
+      "desc": "验证点只能给出 7 个裁决之一：PASSED / FAILED / SKIPPED / BLOCKED / DEFERRED / UNKNOWN / INCONCLUSIVE（backend/verification_executor.py:243）。其中 DEFERRED 不是结论，只是「这一轮还没跑」。",
       "facts": [
         {
           "label": "裁决闭集大小",

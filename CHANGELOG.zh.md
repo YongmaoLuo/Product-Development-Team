@@ -11,6 +11,48 @@
 
 ### 新增
 
+- **固定规则先行，模型只接固定代码判不了的那部分 —— 命令审计与合并审计两处。**
+  依据是 2027-01-02 定下的那条：「写死固定的东西应该能解决 80% 甚至 90% 的问题
+  ……最后再用 Agent 去做固定代码解决不了的审计问题」。两个审计步骤现在都先跑一层
+  **确定性层**，只把剩下的交给模型。LLM 通道**原样保留**当兜底；而且**每一条新规则
+  出错都静默回落** —— 一条规则出错绝不能变成新的阻断源。
+
+  **P1-1 —— 命令审计（`backend/verification_agent.py`）。**
+  两种形态现在由代码在语义审计之前判掉：*`exit_status_always_zero`* ——
+  命令的退出码恒为 0（链尾落在 `|| echo` / `|| true` 这类恒成功的程序上），
+  它永远报不出失败；*`scan_target_missing`* —— `grep` 扫的是树里不存在的
+  路径，等于什么都没扫。现场就是 VP-017 的 `grep … frontend/ || echo CLEAN`：
+  目录不存在，`||` 又把退出码吞掉了。命中的走**已有**的 `command_guard` 落法，
+  **不进 LLM**。`bash -c "…"` 的外壳会先被剥掉 —— 外壳的退出码就是脚本的。
+
+  **P1-2 —— 合并审计（`backend/merge_audit.py`、
+  `backend/verification_agent.py`）。**
+  三方比对本来就算出了每个文件的四个 blob，现在这四个 blob **也能判**它们判得了
+  的那些文件：*`dropped_to_base`*（结果与 base **逐字节相同**，而两侧之一改了它
+  —— 那一侧的改动一个字节都不在）与 *`dropped_by_deletion`*（路径在树上没了，
+  而两侧都留着它）是 **fail**；*`explained_by_merge`*（结果**恰好**等于
+  `git merge-file` 从两侧合出来的内容 —— 两边的改动都在，没有第三份内容）是
+  **pass**。模型只被问**三个 blob 解释不了**的那些路径，它的裁决与固定判定合进
+  **同一个结构**。记录里带上来源（`verdict_source`、`mechanical_findings`），
+  轮次日志多一条 `merge_audit_agent_skipped_mechanical` 事件 —— 一次没花模型时间
+  的合并，不能看起来像花过的。**判定方向没有变**：证明了的失败，正是模型本来
+  就会判的失败；判不出来的审计照样阻断。
+
+- **失败分诊只把 tier A 判不出来的失败交给模型（P1-3）。**
+  读它的那一层是 `backend/verification/failure_triage.py`，判官是
+  `backend/verification/triage_agent.py`。
+  tier A 多了一批**纯规则**（只读已记录的失败文本）：provider 自己的配额 / 计费
+  文案（402 / `insufficient_quota` / `exceeded your current quota`）、**自己报出
+  名字**的超时（`deadline exceeded`、`ETIMEDOUT`、`timed out after 3600s`）、
+  机器自己的话（`No space left on device`、外壳的 `<tool>: command not found`
+  且那个 tool **不是路径**）、什么都没收集到的检查，以及框架自己的「越界」文案。
+  规则判不出来时，判官才去问模型。这批「决定性规则」**另立一张表**是有道理的：
+  通用文本表判的是**词**（`timeout` / `429` / `invalid json`），而一段**测试输出**
+  里到处都是这些词 —— 一个叫 `test_timeout` 的用例、一条断言 `invalid json` 的
+  测试。决定性规则必须**锚在环境自己写的那一行上**，测试自己的话永远不会被读成
+  这次失败的性质。`criterion_defect` **故意**仍然交给模型：那份让回路继续走下去
+  的替换判据，只有模型提得出来。
+||||||| 461dcfad
 - **一条把存量 `code_review` 判据改写成 `repo_check` 判据的转换通道
   （`backend/verification_mechanical_conversion.py`），外加一份对存量计划只读的
   dry-run 报告（`scripts/verification_mechanical_conversion_report.py`）。**
