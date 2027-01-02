@@ -862,8 +862,8 @@ def _covers_missing_reason(api_env: Dict[str, Any]) -> Optional[str]:
     from verification_round_scope import covers_missing_reason, may_reuse
 
     changed = ("backend/verification/worker.py",)
-    assert may_reuse("PASSED", [], changed, False) is False
-    return covers_missing_reason("PASSED", [], changed, False)
+    assert may_reuse("PASSED", [], changed) is False
+    return covers_missing_reason("PASSED", [], changed)
 
 
 # ---------------------------------------------------------------------------
@@ -1018,17 +1018,17 @@ def test_covers_paths_count_matrix(
         if declared is None:
             # 没声明范围的验证点：键**不在**（不是空列表）。
             assert "covers_paths" not in point, point
-            assert covers_missing_reason("PASSED", [], _CHANGED, False) == (
+            assert covers_missing_reason("PASSED", [], _CHANGED) == (
                 "covers_missing"
             ), "缺范围的理由必须读得出来"
-            assert may_reuse("PASSED", [], _CHANGED, False) is False
+            assert may_reuse("PASSED", [], _CHANGED) is False
             continue
         with_covers += 1
         assert declared == list(_COVERS), point
-        assert covers_missing_reason("PASSED", declared, _CHANGED, False) is None, (
+        assert covers_missing_reason("PASSED", declared, _CHANGED) is None, (
             "声明了范围的验证点不该被说成缺范围"
         )
-        assert may_reuse("PASSED", declared, _CHANGED, False) is True, (
+        assert may_reuse("PASSED", declared, _CHANGED) is True, (
             "范围与变更集不相交时，这条验证点必须可复用"
         )
 

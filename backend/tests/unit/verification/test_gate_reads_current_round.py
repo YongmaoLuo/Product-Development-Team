@@ -359,7 +359,7 @@ def test_missing_vp_not_backfilled_from_history(tmp_path: Path) -> None:
 def test_reused_counts_as_current(tmp_path: Path) -> None:
     """本轮复用的结论按 PASSED 计入 —— 它在本轮视图里。
 
-    复用是例外（凭四条判据），但它仍然是**本轮**的结论：这一轮不用再跑它，
+    复用是例外（凭三条判据），但它仍然是**本轮**的结论：这一轮不用再跑它，
     于是这一轮的账本里就有它，状态是上一轮挣来的那个 PASSED。
     """
     plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
@@ -373,7 +373,7 @@ def test_reused_counts_as_current(tmp_path: Path) -> None:
         # 执行顺序上紧挨着当前轮的那一个。没有它就**没有**上一轮，复用不会
         # 发生，本轮视图里也就没有这条结论。
         _write_scope(plan_dir, 1)
-        # 变更集与该验证点的范围不相交 → 四条判据全真 → 复用。
+        # 变更集与该验证点的范围不相交 → 三条判据全真 → 复用。
         _write_scope(plan_dir, 2, DISJOINT_CHANGES)
         ex = _executor(plan_dir, plan, repo=repo)
 

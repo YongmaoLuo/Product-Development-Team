@@ -87,7 +87,7 @@ PLAN_ID = "verdict-instance-persist"
 #: The scope the conclusions are responsible for.
 COVERS = ("backend/verification/module.py",)
 
-#: A change outside that scope and outside the shared surface — so the
+#: A change outside that scope — so the
 #: conclusion may be reused.
 DISJOINT = ("backend/server.py",)
 

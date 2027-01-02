@@ -20,7 +20,7 @@ This file is the **executor side** of that seam.  The executor has to:
   the current round number **and** ``reused_from_round`` so the ledger can
   tell "ran this round" from "reused from round N";
 * refuse to reuse whenever the judgement says so
-  (:func:`verification_round_scope.may_reuse` — shared surface / missing
+  (:func:`verification_round_scope.may_reuse` — missing
   covers), and never reuse because "there is no counterexample";
 * make the reuse **countable**: the reused verdict reaches the ledger with
   a non-zero ``reused_from_round``, and the executor exposes a readable
@@ -84,11 +84,11 @@ PREV_ROUND = 1
 #: 上一轮那条结论负责的范围（目录前缀）。
 COVERS = ("backend/verification/",)
 
-#: 本轮改到的文件 —— 与 :data:`COVERS` **不相交**，也不命中共享面。
+#: 本轮改到的文件 —— 与 :data:`COVERS` **不相交**。
 DISJOINT_CHANGES = ("backend/server.py",)
 
-#: 共享面上的一份改动 —— 命中它就一律全量重跑。
-SHARED_SURFACE_CHANGE = ("backend/prompts.py",)
+#: 范围**之外**的一份改动 —— 2027-01-02 起它不再有特殊待遇。
+OUTSIDE_SCOPE_CHANGE = ("backend/prompts.py",)
 
 
 # ---------------------------------------------------------------------------
@@ -484,18 +484,38 @@ def test_a_this_round_conclusion_is_not_overwritten_by_a_reused_one(
 
 
 # ---------------------------------------------------------------------------
-# 4. 共享面 → 不复用
+# 4. 范围之外 → 复用（2027-01-02：没有"共享面"了）
 # ---------------------------------------------------------------------------
 
 
-def test_shared_surface_overlap_not_reused(tmp_path: Path) -> None:
-    """变更集命中共享面 → **一条都不复用**。
+def test_a_change_outside_the_scope_is_reused_even_on_a_prompt_file(tmp_path: Path) -> None:
+    """变更集落在范围**之外** → 复用。
 
-    范围不相交也救不了它：共享面一改，几乎所有验证点的结论都可能失效。
+    2027-01-02：原来 ``backend/prompts.py`` 命中"共享面" → 一条都不复用。
+    那条一刀切与范围口径分叉（改到的文件与这条验证点判的东西无关，它凭什么
+    失效？）。现在只按范围判：``backend/prompts.py`` 不在
+    ``backend/verification/`` 里 → 复用。
     """
     plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
     plan_dir = _plan_dir(tmp_path)
-    _write_scope(plan_dir, CURRENT_ROUND, SHARED_SURFACE_CHANGE)
+    _write_scope(plan_dir, CURRENT_ROUND, OUTSIDE_SCOPE_CHANGE)
+    repo, _context = _worker_repo(
+        plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
+    )
+    ex = _executor(plan_dir, plan, repo=repo)
+
+    assert ex._seed_reused_verdicts(PREV_ROUND) == {"VP-001"}
+    assert ex._seed_reused_verdicts_for_current_round() == {"VP-001"}
+    # 本轮视图里它带着复用来源。
+    current = ex._current_round_verdicts()
+    assert current.get("VP-001", {}).get(REUSED_FROM_ROUND_FIELD) == PREV_ROUND
+
+
+def test_a_change_inside_the_scope_is_still_not_reused(tmp_path: Path) -> None:
+    """变更集落在范围**之内** → 仍然一条都不复用（这一条没变）。"""
+    plan = _plan("VP-001", covers={"VP-001": list(COVERS)})
+    plan_dir = _plan_dir(tmp_path)
+    _write_scope(plan_dir, CURRENT_ROUND, ("backend/verification/worker.py",))
     repo, _context = _worker_repo(
         plan_dir, [_verdict("VP-001", "PASSED", round_no=PREV_ROUND)],
     )

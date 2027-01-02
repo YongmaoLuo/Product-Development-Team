@@ -1337,6 +1337,29 @@
   计划详情页与只读端点照样看得到，库里没有决策行、没有消息、也没有答案可给。
 
 ### 判定语义变更
+- **跨轮复用判据不再有「共享面」这一层
+  （`backend/verification_round_scope.py`、`backend/verification_executor.py`）。**
+  改到 `backend/prompts.py`、`backend/state_machine/`、CI 工作流或跑测试的脚本，
+  以前会让**这一轮所有**结论都不复用 —— 不管那条结论判的是什么。那是范围判据
+  **之外**另加的一条判据，而两套判据对「这条结论还成立吗」可能给出两个答案。
+  一条与 `prompts.py` 毫无关系的验证点，凭什么被它作废？
+  **现在判据只有范围这一份**：上一轮 PASSED、范围非空、变更集与那个范围不相交
+  → 复用。共享面清单与 `shared_surface` 这个理由词全部删掉，替它传参的那一个入参
+  也删了；`may_reuse` 与 `covers_missing_reason` 跟着少了这一个参数。
+- **一条验证点的范围 = 它声明的 ∪ 它证据里点名的
+  （`backend/verification_executor.py`）。**
+  复用判据读的是**声明**的范围（`covers_paths`），而「这条结论还成立吗」那条判据
+  读的是**并集**（声明 ∪ 证据引用到的路径）。一条结论，两种读法。现在两处都读
+  `_verdict_scope_paths`，两个答案不会再分叉。
+- **目录重新是合法范围，并且按这条验证点**点名**的文件收窄
+  （`backend/verification_round_scope.py`、`backend/verification_agent.py`）。**
+  2026-12-28 起 `covers_paths` 只接受具体文件：目录条目被读侧直接拒掉
+  （`covers_missing:not_a_file`），生成端也判非法。于是目录范围**根本没法用** ——
+  而「这条验证点管的是某个目录里的一部分」正是计划里最常见的那种范围。
+  现在目录合法：它匹配它自己加上它下面的一切；新增的 `narrow_covers_paths` 会用
+  这条验证点**自己写的文本**（`expected_result` / `title` / `description` /
+  `evidence` / `reasons`）里**点名**的具体文件替换这条目录范围 —— 点得出就换，
+  点不出说明它确实覆盖整个目录，目录条目原样保留。生成侧在落盘前先做这一次收窄。
 - **验证子代理现在从更窄的一份阅读里作判定
   （`backend/verification_subagent.py`、`backend/verification_split_llm.py`、
   `backend/verification_plan_translator.py`）。**

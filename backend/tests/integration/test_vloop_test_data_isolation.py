@@ -719,10 +719,10 @@ def test_readonly_invariant_fixture_pins_plan_hashes(tmp_path):
         assert vp is not None, f"{vp_id} should be readable from the plan"
         covers = vp.get("covers_paths")
         assert (
-            covers_missing_reason("PASSED", covers, CHANGED, False)
+            covers_missing_reason("PASSED", covers, CHANGED)
             == COVERS_MISSING_REASON
         )
-        assert may_reuse("PASSED", covers, CHANGED, False) is False
+        assert may_reuse("PASSED", covers, CHANGED) is False
 
     # Read the scope snapshot the way the product reads it.
     entry = load_round_scope(plan_dir, PREV_ROUND)

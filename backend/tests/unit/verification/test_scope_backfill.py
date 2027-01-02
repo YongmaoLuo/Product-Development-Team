@@ -14,7 +14,7 @@
 3. 已有 ``covers_paths`` 的 VP 一律不动；只新增 ``covers_paths`` 一个字段；
    幂等。
 4. 填上 covers 之后 ``may_reuse`` 对给定 changed 的真假：
-   可复用 / 相交重跑 / 共享面重跑；缺 covers 的 VP 恒为 False。
+   可复用 / 相交重跑；缺 covers 的 VP 恒为 False。
 5. CLI 可复跑：``--covers-out`` 产出带 ``basis`` 的 JSON，默认不碰计划，
    ``--apply`` 才原子写回。
 
@@ -38,7 +38,7 @@ for _entry in (_BACKEND_DIR, _REPO_ROOT):
     if str(_entry) not in sys.path:
         sys.path.insert(0, str(_entry))
 
-from verification_round_scope import is_shared_surface, may_reuse  # noqa: E402
+from verification_round_scope import may_reuse  # noqa: E402
 from verification_scope_backfill import (  # noqa: E402
     backfill_plan_covers,
     discover_repo_paths,
@@ -270,32 +270,34 @@ def test_may_reuse_true_when_changed_disjoint_from_backfilled_covers():
     covers = _covers_after_backfill()
     changed = ("backend/routes/verification.py", "CHANGELOG.md")
 
-    shared_hit = any(is_shared_surface(path) for path in changed)
-    assert shared_hit is False
-    assert may_reuse("PASSED", covers, changed, shared_hit) is True
+    assert may_reuse("PASSED", covers, changed) is True
 
 
 def test_may_reuse_false_when_changed_intersects_backfilled_covers():
     covers = _covers_after_backfill()
     changed = ("backend/harness/mcode.py",)
 
-    assert may_reuse("PASSED", covers, changed, False) is False
+    assert may_reuse("PASSED", covers, changed) is False
 
 
-def test_may_reuse_false_on_shared_surface():
+def test_may_reuse_true_when_only_a_prompt_file_changed():
+    """2027-01-02：没有"共享面"了 —— 改 ``prompts.py`` 不再全量重跑。
+
+    范围之外 → 复用；范围之内 → 仍然重跑。
+    """
     covers = _covers_after_backfill()
-    changed = ("backend/prompts.py",)
 
-    # 调用方预算是 True → False；就算调用方传错 False，判据自己也会复核共享面。
-    assert may_reuse("PASSED", covers, changed, True) is False
-    assert may_reuse("PASSED", covers, changed, False) is False
+    # 范围之外（以前会因"共享面"被拒）→ 复用。
+    assert may_reuse("PASSED", covers, ("backend/prompts.py",)) is True
+    # 范围之内 → 重跑。
+    assert may_reuse("PASSED", covers, ("backend/harness/mcode.py",)) is False
 
 
 def test_may_reuse_false_without_covers():
     """对照：缺 covers 的 VP 恒 False（哪怕本轮没有任何变更）。"""
     changed = ("backend/routes/verification.py",)
-    assert may_reuse("PASSED", [], changed, False) is False
-    assert may_reuse("PASSED", [], (), False) is False
+    assert may_reuse("PASSED", [], changed) is False
+    assert may_reuse("PASSED", [], ()) is False
 
 
 # ---------------------------------------------------------------------------
