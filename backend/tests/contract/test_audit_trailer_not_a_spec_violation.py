@@ -145,7 +145,12 @@ def test_audit_prompt_never_contains_the_framework_trailer(tmp_path: Path):
 
     answer = (
         "扩展陈旧是根因：venv1 重建过、.venv 没重建。\n"
+        "证据在 src/expansion.py:12。\n"
         "PYTEST_EXIT=1 有原文证据。\n"
+        "```\n"
+        "$ pytest -q tests/test_expansion.py\n"
+        "1 failed in 0.31s\n"
+        "```\n"
         "TEST_RESULT: PASSED"
     )
     passed, _reason = agent._audit_task_second_pass(
