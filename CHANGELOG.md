@@ -12,6 +12,49 @@ and this project adheres to
 
 ### Added
 
+- **A task's work is kept until the run proves it worthless
+  (`backend/agent.py`, `backend/task_workspace.py`).**
+  PR #431 gave the executor one work-in-progress mechanism: a hard
+  timeout committed the attempt's private copy, and the next attempt
+  of the same task continued in it. Every other exit threw the copy
+  away — and one of those exits was a test failure with another
+  attempt still to come, which is the case where the work is worth
+  the most.
+  **The judgement is now the owner's.** Work is kept unless the run
+  has PROVEN it worthless. A test failure with another attempt to
+  make keeps the copy; a test failure with no attempt left discards
+  it — the next step is a repair task, and the context of an answer
+  that failed its own tests is worth nothing to anybody. A quota
+  wait, a crash, a timeout, an API error and an inline-review block
+  prove nothing at all: they say the attempt was INTERRUPTED, not
+  that the work was wrong. Those copies are committed and kept.
+  **A continued copy stays continuable.** The old code cleared the
+  `resumable` flag when it continued a copy, so a copy could be
+  continued exactly once. The attempt that found it continued and
+  produced nothing new had no commit of its own to re-establish the
+  flag, so the next attempt started from the project's HEAD again and
+  the first attempt's hour of work was gone. A retry chain is a chain.
+  **The plan's sidecar names the copy, so a restart can find it.** The
+  handle that knows about a copy lives in the process, and the
+  process is what a stop or a crash takes away. The sidecar —
+  `<plan>/.pdt-workspaces.json`, beside the plan's other runtime
+  state, never in the plan's database — records where the copy is,
+  which commit it started from and which attempt made it, so the next
+  process claims it (`task_workspace_reclaimed`) instead of leaving
+  it behind and starting over. The record is written when the copy is
+  made, so a process killed mid-attempt still leaves a pointer to the
+  work it was doing.
+  **A split child inherits its parent's copy.** When the refiner
+  splits a task, the first child to be dispatched continues in the
+  copy the parent left behind — the same directory, the same
+  baseline — and is told what the parent last said. The record is
+  MOVED to the child, not copied: two tasks working in one directory
+  would be two attempts writing into the same tree.
+  **The cleanup follows the judgement.** A copy whose work was landed
+  is debris and is deleted; a copy the run could not disprove is
+  committed, recorded and kept; and the plan's sidecar is swept for
+  the copies of tasks that can never run again.
+
 - **One shared `pkill` / `killall` guard, wired into every agent surface that
   can run Bash (`backend/coding_tool_hooks/shell_guard.py`,
   `backend/shell_guard.py`).**

@@ -119,17 +119,17 @@
     "exec-taskgraph": {
       "label": "任务图分层",
       "stage": "execution",
-      "desc": "任务集先按依赖做拓扑分层（Kahn，BFS 变体）：外层 N 的任务只依赖外层 0..N-1。缺依赖、自依赖、环三类非法形状在载入时 fail-fast——`_validate_dependencies` 第一个违规就抛错，畸形计划到不了执行器（backend/agent.py:2561）。",
+      "desc": "任务集先按依赖做拓扑分层（Kahn，BFS 变体）：外层 N 的任务只依赖外层 0..N-1。缺依赖、自依赖、环三类非法形状在载入时 fail-fast——`_validate_dependencies` 第一个违规就抛错，畸形计划到不了执行器（backend/agent.py:2586）。",
       "file": "backend/agent.py",
-      "line": 1305,
+      "line": 1330,
       "anchor": "def _build_layers"
     },
     "exec-micro": {
       "label": "文件冲突微层",
       "stage": "execution",
-      "desc": "同一外层里再切微层：按 `files_to_modify` 建无向冲突图（backend/agent.py:2316），连通分量串行、不冲突的任务并到同一微层并发跑。声明了未知文件哨兵的任务各拿一个唯一合成键（backend/agent.py:2302），因此哨兵任务之间不冲突，可以并行。冲突图只对还没终态的任务建——已终态的任务不会再被调度，它的声明却会把整层连成一个连通分量，把本可并行的任务串成一条链；外层的依赖拓扑仍然按全量任务解析，所以指向已完成任务的 `depends_on` 不会悬空。",
+      "desc": "同一外层里再切微层：按 `files_to_modify` 建无向冲突图（backend/agent.py:2341），连通分量串行、不冲突的任务并到同一微层并发跑。声明了未知文件哨兵的任务各拿一个唯一合成键（backend/agent.py:2327），因此哨兵任务之间不冲突，可以并行。冲突图只对还没终态的任务建——已终态的任务不会再被调度，它的声明却会把整层连成一个连通分量，把本可并行的任务串成一条链；外层的依赖拓扑仍然按全量任务解析，所以指向已完成任务的 `depends_on` 不会悬空。",
       "file": "backend/agent.py",
-      "line": 2185,
+      "line": 2210,
       "anchor": "def _build_micro_layers"
     },
     "exec-agents": {
@@ -143,15 +143,15 @@
     "exec-completion": {
       "label": "完成判据",
       "stage": "execution",
-      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:12436）。",
+      "desc": "任务完成要过两关：AI 报告里的 TEST_RESULT，和对 `test_command` 的交叉验证。交叉验证以真实 pytest 退出码为权威结论，AI 说 PASSED 也不例外（backend/agent.py:12652）。",
       "file": "backend/agent.py",
-      "line": 12436,
+      "line": 12652,
       "anchor": "def _cross_verify_test_result"
     },
     "exec-split": {
       "label": "任务拆分",
       "stage": "execution",
-      "desc": "执行期把一个过大的父任务拆成子任务：refiner 让 LLM 拆（backend/refiner.py:1094），拆出的子任务连同 depends_on 的重写一起写回 tasks.json（backend/refiner.py:130、backend/refiner.py:1105），`_load_tasks` 再把它们 reconcile 进 DAG，所以它们能进任务图参与依赖分层（backend/agent.py:1132）。修复期另有一套拆分：过大的验证点被拆成子 VP，在下一轮验证里跑（backend/vp_split.py:69）。",
+      "desc": "执行期把一个过大的父任务拆成子任务：refiner 让 LLM 拆（backend/refiner.py:1094），拆出的子任务连同 depends_on 的重写一起写回 tasks.json（backend/refiner.py:130、backend/refiner.py:1105），`_load_tasks` 再把它们 reconcile 进 DAG，所以它们能进任务图参与依赖分层（backend/agent.py:1157）。修复期另有一套拆分：过大的验证点被拆成子 VP，在下一轮验证里跑（backend/vp_split.py:69）。",
       "file": "backend/refiner.py",
       "line": 1094,
       "anchor": "splits a parent task into children"
@@ -228,7 +228,7 @@
       "source": "exec-split",
       "target": "exec-taskgraph",
       "label": "入图",
-      "desc": "拆出的子任务回到任务图：refiner 拆出的子任务写进 tasks.json（backend/refiner.py:130），由 `_load_tasks` reconcile 进 DAG 后参与依赖分层（backend/agent.py:1132）。"
+      "desc": "拆出的子任务回到任务图：refiner 拆出的子任务写进 tasks.json（backend/refiner.py:130），由 `_load_tasks` reconcile 进 DAG 后参与依赖分层（backend/agent.py:1157）。"
     },
     {
       "source": "verification_running",

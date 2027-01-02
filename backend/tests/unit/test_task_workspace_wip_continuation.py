@@ -96,6 +96,25 @@ def _workspace_on(monkeypatch):
     monkeypatch.setenv("PDT_TASK_WORKSPACE", "on")
 
 
+@pytest.fixture(autouse=True)
+def _fresh_attempt_state():
+    """The per-thread attempt handle starts empty for every test.
+
+    ``_ATTEMPT_STATE`` is a ``threading.local`` and pytest runs the
+    tests of a file in ONE thread, so a copy one test left in it would
+    be found by the next one.  The executor clears it at the end of
+    every task (``_end_attempt_workspace``); a test that calls the
+    workspace methods directly has to do the same.
+    """
+    import agent as agent_module
+
+    agent_module._ATTEMPT_STATE.workspace = None
+    agent_module._ATTEMPT_STATE.workspace_landed = False
+    yield
+    agent_module._ATTEMPT_STATE.workspace = None
+    agent_module._ATTEMPT_STATE.workspace_landed = False
+
+
 @pytest.fixture()
 def repo(tmp_path: Path) -> Path:
     """A tiny git repository with one committed file."""
@@ -504,8 +523,14 @@ def test_a_resumable_copy_is_continued_and_keeps_its_baseline(
     assert second.head == first.head, (
         "the baseline must stay the one the first attempt started from"
     )
-    assert second.resumable is False, (
-        "a continued copy has to earn the right to be continued again"
+    # 2027-01-02 — the copy STAYS resumable.  It used to be cleared
+    # here, and the clearing was the bug: a copy that had been
+    # continued once could not be continued again, so the second
+    # attempt's failure threw away the work the first two attempts
+    # had done.  A retry chain is a chain — every link of it is worth
+    # keeping until the run proves otherwise.
+    assert second.resumable is True, (
+        "a continued copy must stay continuable for the whole chain"
     )
     continued = agent.logger.events_named("task_workspace_continued")
     assert len(continued) == 1
