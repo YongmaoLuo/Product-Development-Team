@@ -22,18 +22,22 @@ The one thing the record must not do
 Re-open a conversation that has already **answered**.  A retry exists
 because the last answer was no good; continuing that conversation would
 re-read the answer that was no good.  So the record is cleared when the
-attempt ends (a verdict, a parse failure that exhausted the budget, a
-transport failure) and what survives into the next process is only an
-attempt that never finished.
+attempt produced a verdict, and what survives into the next process is
+only an attempt that never answered.
+
+2027-01-02（B3）：the same distinction was applied to the attempts that
+did not answer at all — a garbled verdict, a watchdog kill, a transport
+error, a stuck agent.  Those keep their record: there is no answer to
+replace, only half a conversation worth continuing.
 
 What is pinned here
 -------------------
 * an **interrupted** attempt leaves its session behind, and the next
   dispatch **resumes** it (the same id, ``stage="resumed"``);
-* a **finished** attempt leaves **nothing** behind, and the next
-  attempt starts a **new** session;
-* an in-process **retry** (the garbled-answer retry) starts a new
-  session too — it does not continue the failed attempt;
+* a **finished** attempt (one that produced a verdict) leaves
+  **nothing** behind, and the next attempt starts a **new** session;
+* an in-process **retry** after a garbled answer continues the same
+  conversation — that attempt did not answer either;
 * a **missing or corrupt** sidecar costs the record, never the
   verification point: a fresh session, no exception;
 * the key separates the verification points of one round from each
@@ -366,14 +370,15 @@ async def test_the_attempt_after_a_finished_one_starts_a_new_session(
 
 
 @pytest.mark.asyncio
-async def test_a_retry_does_not_continue_the_failed_attempt(
+async def test_a_retry_continues_the_garbled_attempt(
     plan_dir: Path,
 ) -> None:
-    """The garbled-answer retry starts a new conversation.
+    """The garbled-answer retry continues the same conversation.
 
-    The retry exists because the first answer was no good.  Continuing
-    that conversation would re-read the answer that was no good — which
-    is exactly what the session design has always refused to do.
+    2027-01-02（B3）：判据换了 —— 只有"**答案被证明不能用**"（出了判决）
+    才另开一段。判决 JSON 解析不了是"**没答上来**"：那一轮已经把测试跑
+    过、把该读的读了，重新开一段等于把这些再付一遍。记录因此留着，
+    重试续同一段对话。
     """
     tool = _RecordingCodingTool([MALFORMED_PAYLOAD, _payload()])
 
@@ -385,13 +390,9 @@ async def test_a_retry_does_not_continue_the_failed_attempt(
         f"{len(tool.sessions)} times"
     )
     assert tool.sessions[0][0] == "pinned", tool.sessions
-    assert tool.sessions[1][0] == "pinned", (
-        "the retry must start a new session, not continue the failed "
-        f"attempt's; got {tool.sessions!r}"
-    )
-    assert tool.sessions[1][2] != tool.sessions[0][2], (
-        "the retry must carry a new session id; got "
-        f"{tool.sessions[1][2]!r} and {tool.sessions[0][2]!r}"
+    assert tool.sessions[1] == ("resumed", tool.sessions[0][2], None), (
+        "the retry must continue the garbled attempt's conversation; got "
+        f"{tool.sessions!r}"
     )
 
 

@@ -465,8 +465,13 @@ def _new_attempt_session(vp_node: Dict[str, Any]) -> JsonSession:
     在判什么。
 
     不复用、不共享：同一验证点的第 2 次 attempt 也不复用第 1 次的会话
-    —— 重试存在的理由就是上一份答案不能用，让它接着上一份不能用的话
-    继续，等于把不能用的话又读了一遍。
+    —— 除非上一次 attempt **被中断**（没跑完 / 没答上来），那时侧车里
+    留着它的会话 id，下一次续上同一段对话（见
+    :meth:`VerificationSubAgent._attempt_session`）。
+
+    2027-01-02（B3）："答案被证明不能用"和"没答上来"是两件事。只有
+    前者才另开一段（重试要的是一份**新的**答案，不是接着上一份不能用
+    的话再说一遍）；后者留着，让下一次 attempt 接着这半段对话往下走。
 
     2026-12-25（VP attempt 续跑）：这个函数是**没有侧车可查**时的那一
     档（没有计划目录，或者侧车坏了）。有侧车的时候走
@@ -2350,11 +2355,14 @@ class VerificationSubAgent:
     #   * the record is written under ``vp:{round}:{vp_id}``, so the
     #     same round's other verification points cannot be mistaken for
     #     this one;
-    #   * the record is **cleared when the attempt ends** (a verdict, a
-    #     parse failure that exhausted the budget, a transport failure),
-    #     so what survives into the next process is only an attempt that
-    #     never finished.  A retry of an answer that was no good
-    #     therefore starts a new conversation, as it always did.
+    #   * the record is **cleared when the attempt produced a verdict**
+    #     (and kept when it did not), so what survives into the next
+    #     process is only an attempt that never finished.
+    #
+    # 2027-01-02（B1/B3）："结束"的判据换了。原来只有"这一轮答了"算结束，
+    # 解析失败、传输失败、watchdog 杀掉都算"这一轮废了"→ 清记录。现在
+    # 只有**答案被证明不能用**（出了判决）才清；**没跑完 / 没答上来**的
+    # 那些留着，下一次 attempt 续同一段对话。
 
     def _attempt_session(
         self,
@@ -2367,9 +2375,10 @@ class VerificationSubAgent:
         Three stages, in the order they are consulted:
 
         1. **the plan's sidecar** — a session id an earlier attempt at
-           this verification point recorded.  That attempt never ended
-           (nothing cleared the record), so its conversation is
-           re-opened (``stage="resumed"``) instead of paid for twice;
+           this verification point recorded.  That attempt was
+           **interrupted** (nothing cleared the record), so its
+           conversation is re-opened (``stage="resumed"``) instead of
+           paid for twice;
         2. **no plan directory** — there is nowhere to record anything,
            so the handle is the plain fresh one
            (:func:`_new_attempt_session`);
@@ -2424,13 +2433,16 @@ class VerificationSubAgent:
     def _clear_attempt_session(
         self, plan_dir: Optional[Path], key: str,
     ) -> None:
-        """Forget the record of an attempt that **ended**.
+        """Forget the record of an attempt that **produced a verdict**.
 
-        The attempt is over — it produced a verdict, or it ran out of
-        budget, or it failed — so the next attempt must not re-open its
-        conversation.  A retry exists because the last answer was no
-        good; continuing that conversation would re-read the answer that
-        was no good.
+        2027-01-02（B3）：清记录的判据是"**答案被证明不能用**"——出了
+        判决（PASSED / FAILED / BLOCKED）之后，这段对话没有可续的东西：
+        下一次 attempt 要的是一份**新的**答案，不是接着上一份已经答过
+        的话再说一遍。
+
+        **没跑完 / 没答上来**的那些（进程被杀、被硬上限杀掉、work-clock
+        杀掉、判决 JSON 解析不了、watchdog 杀掉、传输层炸了）走的是
+        :meth:`_persist_attempt_session`，记录**留着**。
 
         Never raises: a sidecar that cannot be written costs the record,
         never the verification point.
@@ -2577,8 +2589,13 @@ class VerificationSubAgent:
             #
             # 2026-12-25（VP attempt 续跑）：句柄有两档。上一次 attempt
             # **被中断**（进程被杀，没跑完）时，侧车里留着它的会话 id，
-            # 这一次续上同一段对话；没有记录时才是全新会话。重试上一份
-            # 不好用的答案**不续** —— 记录在 attempt 结束时就被清掉了。
+            # 这一次续上同一段对话；没有记录时才是全新会话。
+            #
+            # 2027-01-02（B1/B3）："被中断"的范围变宽了 —— 卡死
+            # （``StuckAgentError``）、判决 JSON 解析不了
+            # （``VerdictParseError``）、watchdog 杀掉、传输层炸了，
+            # 这些都**没答上来**，记录都留着。只有出了判决的那次 attempt
+            # 才清记录（``_clear_attempt_session``）。
             session = self._attempt_session(vp_node, plan_dir, round_no)
             session_key = _vp_session_key(vp_node, round_no)
             self._write_log(log_path, "attempt_started", {
@@ -2601,12 +2618,18 @@ class VerificationSubAgent:
             # 一个后果：结束 → 侧车记录清掉（下一个 attempt 不许续它）；
             # 中断 → 记录留着（下一个进程据此续上同一段对话）。
             #
-            # 中断在这里有两种形态，都是"这次 attempt 没跑完"：
+            # 中断在这里有五种形态，都是"这次 attempt **没答上来**"：
             # 进程被杀 / 这一轮被取消（``asyncio.CancelledError``，是
             # ``BaseException``，下面那条 ``except Exception`` 抓不到
-            # 它，它会一路走到这里），以及 dispatch 被硬上限杀掉
+            # 它，它会一路走到这里）；dispatch 被硬上限杀掉
             # （``HardTimeoutError``，2027-01-02 加的，走下面那条
-            # ``except Exception`` 臂里专门认它的那几行）。
+            # ``except Exception`` 臂里专门认它的那几行）；work-clock /
+            # 墙钟上限杀掉（``StuckAgentError``，2027-01-02 加的）；
+            # 判决 JSON 解析不了（``VerdictParseError``）；watchdog 杀掉
+            # 或传输层炸了（下面两条臂）。
+            #
+            # 2027-01-02（B1/B3）：判据是"**答案被证明不能用**"才清会话，
+            # "**没答上来**"一律留着。
             attempt_interrupted = False
             try:
                 verdict = await self._execute_attempt(
@@ -2665,6 +2688,10 @@ class VerificationSubAgent:
                 last_parse_raw_output = str(
                     getattr(e, "raw_output", "") or ""
                 )
+                # 2027-01-02（B3）：答案**没答上来**，不是"答错了"。
+                # 重试要续的是同一段对话 —— 上一轮已经把测试跑过、把该读的
+                # 都读了，重新开一段等于把这些再付一遍。
+                attempt_interrupted = True
                 self._write_log(log_path, "verdict_parse_error", {
                     "attempt": attempt_no,
                     "error": f"VerdictParseError: {e}",
@@ -2720,6 +2747,9 @@ class VerificationSubAgent:
                 # instead of FAILED (naming this kill).
                 last_error = str(e)
                 last_error_is_parse_error = False
+                # 2027-01-02（B3）：进程被杀 = 这一轮**没跑完**，不是"答案
+                # 不好用"。侧车记录留着，下一次 attempt 续同一段对话。
+                attempt_interrupted = True
                 self._write_log(log_path, "sub_agent_kill_retry", {
                     "vp_id": vp_node.get("id", "unknown"),
                     "attempt": attempt_no,
@@ -2727,18 +2757,48 @@ class VerificationSubAgent:
                 })
                 continue
             except StuckAgentError as e:
-                # The original sub-agent ran the test_command (perhaps
-                # re-running it; that's allowed) but never returned
-                # verdict JSON by the time the outer cap fired. Route
-                # to a fresh-LLM-call summarizer that has no tools and
-                # just returns verdict JSON based on the tee'd log.
-                # This avoids the previous behaviour where
-                # the entire round budget was burned by a stuck LLM.
+                # 2027-01-02（B1）：卡死算**中断**，不算"这份答案不能用"。
+                #
+                # ``StuckAgentError`` 是墙钟上限 / work-clock 把子 agent
+                # 杀掉时抛的信号：它跑了 test_command（重跑也允许），却在
+                # 上限到了的时候**没有交出判决 JSON**。它**没跑完**，因此
+                # **没有答案** —— 和 ``HardTimeoutError``（dispatch 被硬上限
+                # 杀掉）是同一类：话没说完。
+                #
+                # 所以侧车记录必须**留着**：``attempt_interrupted`` 让
+                # ``finally`` 走 ``_persist_attempt_session`` 而不是
+                # ``_clear_attempt_session``，下一个 attempt 因此续同一段
+                # 对话（``stage="resumed"``），而不是从头重跑整个 VP。
+                #
+                # 预算够 → 重试（``_self_heal`` + ``continue``）；预算用完
+                # → 保持原有退路：交给汇总器给结论 —— 而汇总器现在**继承
+                # 这次 attempt 自己的会话**（D1），不再新起一个 LLM 去
+                # 重读一遍日志。
                 #
                 # Note: the watchdog handle was already unregistered
                 # in ``_execute_attempt``'s ``finally`` clause before
                 # the exception bubbled up here — we don't need to
                 # touch it again.
+                attempt_interrupted = True
+                self._write_log(log_path, "attempt_interrupted_by_work_clock", {
+                    "vp_id": e.vp_id,
+                    "attempt": attempt_no,
+                    "elapsed": e.elapsed,
+                    "threshold": e.threshold,
+                    # 2026-11-10: whether the in-flight dispatch was
+                    # actually ended when the outer cap fired.
+                    "killed": bool(getattr(e, "killed", False)),
+                })
+                if attempt_no < self.max_retries:
+                    await self._self_heal(
+                        vp_node=vp_node,
+                        last_verdict=None,
+                        last_error=str(e),
+                        log_path=log_path,
+                        attempt=attempt_no,
+                    )
+                    continue
+                # 预算用完 —— 汇总器真的被调用了，这条事件才记。
                 self._write_log(log_path, "stuck_sub_agent_routed_to_summarizer", {
                     "vp_id": e.vp_id,
                     "attempt": attempt_no,
@@ -2766,10 +2826,13 @@ class VerificationSubAgent:
                     # 跑，`cwd` 缺省会跑在后台服务自己的工作目录（另一份检出）。
                     # 两个参数互不相干，都留下。
                     project_dir=project_dir,
+                    # 2027-01-02（D1）：把这次 attempt 自己的会话交给
+                    # 汇总器 —— 它继承这段对话，而不是新起一个 LLM 去
+                    # 重读日志。
+                    session=session,
                 )
                 # Whatever the summarizer returns is treated as the
-                # final verdict — the stuck agent's retry would just
-                # loop again. Don't burn more rounds on this VP.
+                # final verdict.
                 return summarizer_verdict
             except Exception as e:
                 # 2026-12-12: the typed quota signal is NOT an attempt
@@ -2808,29 +2871,37 @@ class VerificationSubAgent:
                     "attempt": attempt_no,
                     "error": last_error,
                 })
-                # 2027-01-02（VP attempt · wall cap 续跑）：被 cap 杀掉的
-                # attempt 算**中断**，不算"这份答案不能用"。
+                # 2027-01-02（B3）：走到这条臂的异常是"这一轮**没答上来**"
+                # （传输层炸了、被外力打断），不是"答案被证明不能用"。
+                # 所以侧车记录留着，下一次 attempt 续同一段对话。
                 #
-                # ``HardTimeoutError`` 是"dispatch 被硬上限杀掉"的信号 ——
-                # wall cap（``for_wall_cap``）、work budget、stdout 静默上限
-                # 三种口味都是这一类。它**没跑完**，因此**没有答案**。
-                # 重试存在的理由是"上一份答案不好用"，而这个理由在这里
-                # 不成立：压根没有上一份答案。和"服务被杀"
-                # （``asyncio.CancelledError``）是同一类 —— 派发被外力
-                # 打断，话没说完。
-                #
-                # 所以侧车记录必须**留着**：``attempt_interrupted`` 让
-                # ``finally`` 走 ``_persist_attempt_session`` 而不是
-                # ``_clear_attempt_session``，下一个 attempt 因此续同一段
-                # 对话（``stage="resumed"``），而不是从头重跑整个 VP ——
-                # 从零重跑要再付一整份 VP 执行的 token（实测同轮重复执行
-                # 占 VP 执行 token 的 33.2%）。
-                #
-                # 重试的**行为**一点没变：仍然走 ``_self_heal`` +
-                # ``continue``，预算照旧消耗、判决照旧合成。改的只有
-                # "下一个 attempt 用哪个会话"。
+                # 只有上面两条会 ``raise`` 出去的臂不在这里管：它们不是
+                # "重试"（``QuotaWaitExhausted`` 是配额的信号，
+                # ``BlockedPathError`` / ``ProviderSlotWaitExpired`` 是
+                # 各自上层要接的信号），本单的口径是"重试的那些"。
+                attempt_interrupted = True
                 if isinstance(e, HardTimeoutError):
-                    attempt_interrupted = True
+                    # 2027-01-02（VP attempt · wall cap 续跑）：被 cap 杀掉的
+                    # attempt 算**中断**，不算"这份答案不能用"。
+                    #
+                    # ``HardTimeoutError`` 是"dispatch 被硬上限杀掉"的信号 ——
+                    # wall cap（``for_wall_cap``）、work budget、stdout 静默上限
+                    # 三种口味都是这一类。它**没跑完**，因此**没有答案**。
+                    # 重试存在的理由是"上一份答案不好用"，而这个理由在这里
+                    # 不成立：压根没有上一份答案。和"服务被杀"
+                    # （``asyncio.CancelledError``）是同一类 —— 派发被外力
+                    # 打断，话没说完。
+                    #
+                    # 所以侧车记录必须**留着**：``attempt_interrupted`` 让
+                    # ``finally`` 走 ``_persist_attempt_session`` 而不是
+                    # ``_clear_attempt_session``，下一个 attempt 因此续同一段
+                    # 对话（``stage="resumed"``），而不是从头重跑整个 VP ——
+                    # 从零重跑要再付一整份 VP 执行的 token（实测同轮重复执行
+                    # 占 VP 执行 token 的 33.2%）。
+                    #
+                    # 重试的**行为**一点没变：仍然走 ``_self_heal`` +
+                    # ``continue``，预算照旧消耗、判决照旧合成。改的只有
+                    # "下一个 attempt 用哪个会话"。
                     self._write_log(log_path, "attempt_interrupted_by_cap", {
                         "attempt": attempt_no,
                         "error": last_error[:200],
@@ -2846,15 +2917,29 @@ class VerificationSubAgent:
                 continue
             finally:
                 # 2026-12-25（VP attempt 续跑）：attempt **结束**了 —— 出了
-                # 判决、解析失败耗尽了预算、或者失败了。侧车记录必须清掉：
-                # 下一个 attempt 不许再续这段对话。重试存在的理由就是上一份
-                # 答案不能用，接上它等于把不能用的话又读了一遍。
+                # 判决、或者预算耗尽后合成的判决。侧车记录必须清掉。
                 #
-                # 只有**被中断**的 attempt 留下记录（上面那条
-                # ``except asyncio.CancelledError``，以及 2027-01-02 加的
-                # 那条"被硬上限杀掉"的 ``except Exception`` 臂）。进程被杀
-                # 的时候这段代码根本跑不到，记录因此留着 —— 那正是下一个
-                # 进程要接的那一份。
+                # 2027-01-02（B1/B3）：清不清的判据换了。原来是"上一份答案
+                # 不好用"，所以重试要另开一段；现在是**只有"答案被证明不能
+                # 用"才清**：
+                #
+                #   * **清**：出了判决（PASSED / FAILED / BLOCKED），或者
+                #     这一轮以"信号"结束（配额等待耗尽、安全网拦截、provider
+                #     槽位等待超时 —— 那三条臂是 ``raise`` 出去的，它们是给
+                #     上层接的信号，不是"这一轮没答上来"）—— 下一段对话没有
+                #     可续的东西；
+                #   * **留**：**没跑完 / 没答上来**的那些 —— 进程被杀
+                #     （``asyncio.CancelledError``）、dispatch 被硬上限杀掉
+                #     （``HardTimeoutError``）、work-clock 杀掉
+                #     （``StuckAgentError``）、判决 JSON 解析不了
+                #     （``VerdictParseError``）、watchdog 杀掉、传输层炸了。
+                #     它们没有答案，只有半段对话 —— 下一段对话接着这半段
+                #     往下说，比从头再跑一遍便宜得多（实测同轮重复执行占
+                #     VP 执行 token 的 33.2%）。
+                #
+                # 只有**被中断**的 attempt 留下记录（上面那几条臂）。
+                # 进程被杀的时候这段代码根本跑不到，记录因此留着 —— 那正是
+                # 下一个进程要接的那一份。
                 if attempt_interrupted:
                     # 中断：记录留着，但 id 换成**真正在跑**的那一个 ——
                     # provider 切换可能换过 id。
@@ -4336,6 +4421,172 @@ class VerificationSubAgent:
             failure_class_source=DETERMINISTIC_FAILURE_CLASS_SOURCE,
         )
 
+    async def _summarize_vp_result_in_session(
+        self,
+        vp_node: Dict[str, Any],
+        session: Optional[JsonSession],
+        coding_tool: Optional[Any],
+        log_path: Path,
+        artifact_dir: Optional[Path] = None,
+        project_dir: Optional[Path] = None,
+        terminated: bool = False,
+    ) -> Optional["Verdict"]:
+        """Summarize THIS attempt's own conversation.  ``None`` when it cannot.
+
+        2027-01-02（D1）。汇总器是**汇总结论**的，不是审核的：审核要的
+        是独立而干净的上下文，汇总结论不用 —— 这次 attempt 读过什么、
+        跑过什么、看到什么，都在那段对话里。owner 的原话：「汇总器如果
+        只是汇总结论的话，那你继承上下文不也是应该的吗，还省去了读的
+        步骤啊。」
+
+        So the summarizer asks **that** conversation for the JSON verdict,
+        instead of starting a fresh tool-less LLM that re-reads the tail of
+        the progress log.  No new conversation is built: the prompt is one
+        sentence, and the tools stay off (``allowed_tools=[]``) — the
+        summarizer only has to say what it already saw.
+
+        Returns:
+            The verdict the inherited conversation produced, or ``None``
+            when there is no resumable session or the inherited call
+            failed — the caller then falls back to the old route (read
+            the progress log, ask a fresh LLM), unchanged.
+        """
+        live = getattr(session, "session_id", None) if session else None
+        if not live:
+            # 没有一段"已经存在的对话"可续。句柄上只有申请时钉下的 id
+            # （pinned），那次派发到底有没有把这个会话建起来没人知道
+            # —— 旧退路接上去。
+            return None
+
+        vp_id = str(vp_node.get("id", "unknown"))
+
+        if coding_tool is None:
+            from coding_tool import ClaudeCodingTool
+            # 2026-10-31: the summarizer's tool names the tree it runs
+            # in, like every other tool in the codebase: ``cwd`` is a
+            # required keyword, and an unnamed root would run the child
+            # in the backend server's working directory — a different
+            # checkout than the tree the log came from.  The refusal
+            # when ``cwd`` is missing is ``ClaudeCodingTool``'s own:
+            # "explicit cwd required".
+            root = project_dir or getattr(self, "plan_dir", None)
+            coding_tool = ClaudeCodingTool(
+                scene="summarizer", cwd=str(root) if root else None,
+            )
+
+        # 2027-01-02（D1）：**不**重建一遍「你是 verdict summarizer…」
+        # 的大段对话 —— 那段对话正是答案的来源，再造一遍只会把它顶掉。
+        # 一句话的请求就够。
+        prompt = (
+            f"用你上一轮的对话汇总：给出 "
+            f'{{"verdict": "PASSED|FAILED", "reasons": [...], '
+            f'"evidence": [...]}} 的 JSON 对象。\n\n'
+            f"VP id: {vp_id}\n"
+            f"只输出这个 JSON 对象，不要解释，不要调用任何工具。"
+        )
+        system_instruction = apply_efficiency_requirements(
+            "You are a verdict summarizer. Use ONLY the conversation you "
+            "already have to produce the verdict JSON. Do NOT call any "
+            "tools. Do NOT re-run any tests. Output is the JSON object "
+            "and nothing else."
+        )
+
+        self._write_log(log_path, "summarizer_started", {
+            "vp_id": vp_id,
+            # 2027-01-02（D1）：``"inherited"`` = 这次结论是从 attempt
+            # 自己的会话里汇总出来的；旧退路记 ``"fresh"``。
+            "session": "inherited",
+            "session_id": str(live),
+            "terminated": bool(terminated),
+        })
+
+        try:
+            # ``query_json_in_session`` binds the handle to THIS call: the
+            # tool re-opens the session instead of picking one of its own,
+            # and writes the id that answered back onto the handle.
+            response_dict = query_json_in_session(
+                coding_tool,
+                session,
+                prompt=prompt,
+                system_instruction=system_instruction,
+                # 2026-11-05: the summarizer's own budget is the same
+                # per-method wall clock the attempt that got stuck was
+                # given (``wall_clock_cap()``) — not the flat hour.
+                timeout=self.wall_clock_cap(),
+                allowed_tools=[],  # summarizer has no tools
+            )
+        except Exception as e:
+            self._write_log(log_path, "summarizer_inherited_session_failed", {
+                "vp_id": vp_id,
+                "session_id": str(live),
+                "error": str(e)[:300],
+            })
+            # 继承调用失败 → 旧退路（读日志 + 新的 LLM 调用）。行为与
+            # 失败分类都不变。
+            return None
+
+        raw = json.dumps(response_dict) if not isinstance(
+            response_dict, str
+        ) else response_dict
+        try:
+            verdict = parse_verdict_to_dataclass(raw)
+        except VerdictParseError as e:
+            self._write_log(log_path, "summarizer_verdict_parse_error", {
+                "vp_id": vp_id,
+                "session": "inherited",
+                "error": str(e)[:300],
+                "raw_head": raw[:400],
+            })
+            # 2026-11-06（层三）：框架自己造的判决 —— 分类必须是 infra。
+            reasons = [
+                f"stuck sub-agent: summarizer returned unparseable "
+                f"verdict ({type(e).__name__}: {str(e)[:200]})"
+            ]
+            if terminated:
+                # 2026-11-10（VP-032）：终止事实必须在**每一条**会返回
+                # 判决的分支上被披露。
+                reasons.append(self._termination_disclosure(
+                    "the failure above is the framework's own parse "
+                    "failure, not the deliverable's behaviour"
+                ))
+            return Verdict(
+                verdict="FAILED",
+                reasons=reasons,
+                evidence=[raw[:500]],
+                model_complexity=self.model_complexity,
+                failure_class=INFRA_FAILURE_CLASS,
+                failure_class_source=DETERMINISTIC_FAILURE_CLASS_SOURCE,
+            )
+
+        self._write_log(log_path, "summarizer_returned_verdict", {
+            "vp_id": vp_id,
+            "session": "inherited",
+            "session_id": str(live),
+            "verdict": verdict.verdict,
+            "reasons_count": len(verdict.reasons or []),
+            "evidence_count": len(verdict.evidence or []),
+        })
+
+        # The attempt's own evidence listing rides along with the verdict
+        # — same shape as the old route's verdict.
+        evidence_files = self._list_evidence_dir(artifact_dir)
+        if evidence_files:
+            verdict.evidence = list(verdict.evidence or []) + list(
+                evidence_files
+            )
+        if terminated:
+            # 2026-11-10（VP-032）：终止事实必须在**每一条**会返回判决的
+            # 分支上被披露 —— 这一条是模型读的日志尾，框架仍然得说清楚
+            # 是**它**收掉了这次尝试。
+            verdict.reasons = list(verdict.reasons or []) + [
+                self._termination_disclosure(
+                    "this verdict is the framework's reading of the "
+                    "attempt's own conversation, not of a walk that ran "
+                    "to completion"
+                )
+            ]
+        return verdict
+
     async def _summarize_vp_result(
         self,
         vp_node: Dict[str, Any],
@@ -4349,6 +4600,10 @@ class VerificationSubAgent:
         # （新鲜度判据），`project_dir` 是 base 的「被测树在哪」。两个都留下。
         attempt_started_at: Optional[float] = None,
         project_dir: Optional[Path] = None,
+        # 2027-01-02（D1）：本次 attempt 自己的会话句柄。汇总器**继承**它
+        # 时不读 progress.log，也不走 stale 判据 —— 见函数体里那段分支
+        # 注释。传 ``None``（调用方没有会话）时行为与从前逐字一致。
+        session: Optional[JsonSession] = None,
     ) -> "Verdict":
         """Decide a stuck attempt's verdict — from its artifact first.
 
@@ -4394,12 +4649,51 @@ class VerificationSubAgent:
         Read other files to "understand context" and get sidetracked.
         Stripping the tool belt is the simplest way to ensure the
         summarizer produces one JSON object and exits.
+
+        2027-01-02（D1）：**继承本次 attempt 的会话**。owner 的口径 ——
+        「汇总器是用于汇总结论，而不是审核。如果是审核，上下文肯定是要
+        独立而干净的。但汇总器如果只是汇总结论的话，那你继承上下文不也是
+        应该的吗，还省去了读的步骤啊。」
+
+        所以当这次 attempt 的会话**可续**（句柄上有一个已经存在的会话 id）
+        时，汇总器**用这段对话**给结论，而不是新起一个无工具的 LLM 去读
+        progress.log 的尾 200 行 —— 那段对话里已经有了这次验证读过的东西、
+        跑过的测试、看到的输出。
+
+        这条继承路径**不读 progress.log**，因此**不走 stale 判据**（VP-045
+        的 ``_stale_recovery_inputs`` / ``_stale_input_verdict``）：那份
+        判据回答的是"读到的日志是不是**本次 attempt** 写的"，继承会话时
+        压根没有读日志，就没有陈旧输入可判。**陈旧守卫只管下面那条「读
+        日志的旧退路」**（以及旧退路里的产物读取）。
+
+        继承路径放在产物分支**之前**：会话里的那段对话正是写出那些
+        checkpoints 的那段对话（浏览器腿也是它写的），让它自己总结自己
+        刚写下的观测，比让框架去读一遍产物再让一个新模型猜一遍更准。
+        旧退路（无会话可继承 / 继承调用失败）的行为**逐字不变**：产物
+        优先、证据清单、失败分类（``failure_class=infra``）都照旧。
         """
         vp_id = str(vp_node.get("id", "unknown"))
+
+        # 2027-01-02（D1）：先问"这次 attempt 自己的会话可不可续"。
+        # 可续 → 继承；不可续（没有会话 id）或继承调用失败 → 旧退路。
+        inherited = await self._summarize_vp_result_in_session(
+            vp_node=vp_node,
+            session=session,
+            coding_tool=coding_tool,
+            log_path=log_path,
+            project_dir=project_dir,
+            terminated=terminated,
+        )
+        if inherited is not None:
+            return inherited
 
         # 2026-11-19 (VP-045)：恢复输入是**跨轮复用**的 —— 进度日志与
         # 产物目录每轮都写同一个位置。先判新鲜度：早于本次 attempt 的
         # 输入不是本次尝试的输出，读它就是在替别人作答。
+        #
+        # 2027-01-02（D1）：这一段只管**旧退路**（读 progress.log 的那条）。
+        # 继承会话的那条路在上面就返回了 —— 它不读日志，因此没有陈旧
+        # 输入可判，也不会判成 UNKNOWN。
         stale_inputs = self._stale_recovery_inputs(
             output_file=output_file,
             artifact_dir=artifact_dir,
@@ -4555,6 +4849,10 @@ class VerificationSubAgent:
 
         self._write_log(log_path, "summarizer_started", {
             "vp_id": vp_id,
+            # 2027-01-02（D1）：这次汇总是**新起一个会话**（没有可继承的
+            # attempt 会话，或者继承失败退回旧退路）。继承的那条路记
+            # ``"inherited"`` —— 两条路的日志字段一样，读者不用猜。
+            "session": "fresh",
             "output_file": output_file,
             "log_size_bytes": log_size,
             "tail_lines": log_tail.count("\n"),
@@ -4656,6 +4954,9 @@ class VerificationSubAgent:
 
         self._write_log(log_path, "summarizer_returned_verdict", {
             "vp_id": vp_id,
+            # 2027-01-02（D1）：``"inherited"`` = 这次结论是从 attempt
+            # 自己的会话里汇总出来的；``"fresh"`` = 旧退路（新起的会话）。
+            "session": "fresh",
             "verdict": verdict.verdict,
             "reasons_count": len(verdict.reasons or []),
             "evidence_count": len(verdict.evidence or []),

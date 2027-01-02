@@ -18,22 +18,24 @@ the whole verification point a second time.  Across one round, repeated
 VP executions cost 33.2% of the VP execution tokens — 48 of 176
 conversations re-ran the same VP.
 
-Why the wall cap counted as "interrupted"
------------------------------------------
-The sidecar is cleared when an attempt **ends** — because a retry
-exists to replace an answer that is no good, and continuing that
-conversation would re-read the answer that is no good.  A dispatch the
-wall cap killed never produced an answer at all, so that reason does
-not apply: it is the same class of event as the service being killed
-(``asyncio.CancelledError``), which has always left the record behind.
+The sidecar is cleared when an attempt **produced a verdict** — because
+that conversation has answered, and continuing it would re-read the
+answer.  A dispatch the wall cap killed never produced an answer at
+all, so that reason does not apply: it is the same class of event as
+the service being killed (``asyncio.CancelledError``), which has
+always left the record behind.
+
+2027-01-02（B3）：the same reasoning was extended to every attempt that
+**did not answer** — a garbled verdict, a watchdog kill, a transport
+error.  Only "the answer was proven unusable" clears the record now.
 
 What is pinned here
 -------------------
 * a wall-cap kill leaves the session behind, and the **next attempt in
   the same run** resumes it (the same id, ``stage="resumed"``);
 * the next **run** (the one a later boot makes) resumes it too;
-* an ordinary transport failure still clears the record — the old
-  behaviour is untouched;
+* an ordinary transport failure keeps the record as well — it did not
+  answer either;
 * a ``CancelledError`` still leaves the record behind — that branch is
   untouched;
 * the kill is recorded in the attempt log under its own event, next to
@@ -360,14 +362,14 @@ async def test_the_run_after_a_wall_cap_kill_continues_the_same_conversation(
 
 
 @pytest.mark.asyncio
-async def test_a_plain_exception_still_clears_the_session(
+async def test_a_plain_failure_keeps_the_session_and_the_retry_resumes_it(
     plan_dir: Path,
 ) -> None:
-    """A plain failure is not an interruption: the record is cleared.
+    """A plain failure did not answer either: the record stays.
 
-    The retry exists because the last attempt malfunctioned, and the
-    old behaviour — a fresh conversation for the retry — is what this
-    change must not disturb.
+    2027-01-02（B3）：判据换了 —— 只有"**答案被证明不能用**"（出了判决）
+    才清会话；传输层炸了是"**没答上来**"，它没有答案，只有半段对话。
+    记录因此留着，下一次 attempt 续同一段对话，而不是从头再跑一遍。
     """
     verdict, sub = await _run_failing(RuntimeError("the transport broke"), plan_dir)
 
@@ -376,17 +378,13 @@ async def test_a_plain_exception_still_clears_the_session(
         f"the failed attempt must be retried once; it ran {len(sub.sessions)} times"
     )
     assert sub.sessions[0][0] == "pinned", sub.sessions
-    assert sub.sessions[1][0] == "pinned", (
-        "the attempt after a plain failure must start a new session, not "
-        f"continue the failed one; got {sub.sessions!r}"
+    assert sub.sessions[1] == ("resumed", sub.sessions[0][2], None), (
+        "the attempt after a plain failure must continue the failed "
+        f"attempt's conversation; got {sub.sessions!r}"
     )
-    assert sub.sessions[1][2] != sub.sessions[0][2], (
-        "the new attempt must carry a new session id; got "
-        f"{sub.sessions[1][2]!r} and {sub.sessions[0][2]!r}"
-    )
-    assert load_session_id(plan_dir, KEY) is None, (
-        "a plain failure must leave no record behind; the next attempt "
-        "would otherwise continue that conversation"
+    assert load_session_id(plan_dir, KEY), (
+        "a plain failure must leave the record behind; the next attempt "
+        "has nothing else to continue from"
     )
 
 
@@ -481,20 +479,23 @@ async def test_the_wall_cap_kill_is_logged_as_an_interruption(
 
 
 @pytest.mark.asyncio
-async def test_a_plain_failure_is_not_logged_as_an_interruption(
+async def test_a_plain_failure_is_not_logged_as_a_cap_interruption(
     plan_dir: Path,
 ) -> None:
-    """Only the cap kill gets the interruption event.
+    """Only the cap kill gets the cap event.
 
-    A plain failure is not an interruption — logging it as one would
-    make the event mean two different things.
+    The event is named after the cap for a reason: an operator reading
+    the log needs to tell "the dispatch was killed by the cap" from
+    "the transport broke".  A plain failure is an interruption too
+    (the record is kept), but it is not the cap, and logging it as one
+    would make the event mean two different things.
     """
     await _run_failing(RuntimeError("the transport broke"), plan_dir)
 
     names = [e["event"] for e in _events(plan_dir)]
     assert "attempt_exception" in names, names
     assert "attempt_interrupted_by_cap" not in names, (
-        "a plain failure must not be logged as an interruption; got "
+        "a plain failure must not be logged as a cap interruption; got "
         f"{names!r}"
     )
 
