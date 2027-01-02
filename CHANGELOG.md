@@ -1602,6 +1602,26 @@ and this project adheres to
   nothing to answer.
 
 ### 判定语义变更
+- **A hard timeout no longer throws the attempt's work away
+  (`backend/agent.py`, `backend/task_workspace.py`).**
+  Every attempt works in a **private copy** of the project tree, and that copy was
+  destroyed when the attempt ended. A task that hit the executor's one-hour hard
+  wall-clock timeout therefore lost the whole hour: the next attempt of the same
+  task started from the project's HEAD again and did the same work a second time.
+  Two days of production runs hit that timeout 35 times, and not one of them had
+  landed anything before it fired.
+  **The copy is now committed before the retry, and the next attempt CONTINUES
+  from it.** The commit lands in the copy — an independent repository of its own —
+  so the project's history is never touched, and the copy is still destroyed when
+  the task ends. The copy's baseline stays the one the *first* attempt started
+  from, so the change set the continued attempt exports covers the first attempt's
+  work and the second's: the hour the timed-out attempt spent reaches the project
+  tree instead of being thrown away.
+  A copy with nothing in it is not committed — an empty commit carries nothing —
+  and it is not continued either: the next attempt gets a fresh copy of the
+  project as it is NOW, which is a better baseline than a stale one. A copy that
+  could not be committed but still holds the attempt's changes IS continued, and
+  the run says so.
 - **The executor no longer writes a line-numbered excerpt `FILE:` block back
   as if it were the whole file (`backend/agent.py`).**
   `parse_files_from_response`'s regex treats any `FILE: <path>` fenced block

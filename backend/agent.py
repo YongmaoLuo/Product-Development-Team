@@ -92,11 +92,13 @@ from attempt_rollback import (
 from task_workspace import (
     TaskWorkspace,
     WorkspacePatchError,
+    checkpoint_workspace,
     create_task_workspace,
     default_workspace_root,
     land_workspace_patch,
     landing_scope,
     revert_workspace_patch,
+    workspace_has_changes,
     workspace_patch,
 )
 from base_drift import is_base_merge_task_description
@@ -10074,6 +10076,10 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                 task_id=task.id,
                                 data={"attempt": attempt + 1, "error": str(e)[:200]},
                             )
+                        # The attempt's hour of work must not be thrown
+                        # away: the copy is committed, and the next
+                        # attempt continues from it.
+                        self._checkpoint_attempt_workspace(task, attempt + 1)
                         continue
 
                     print("Max retries exhausted on hard timeout; delegating split to refiner...")
@@ -10148,6 +10154,10 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
                                     "occurrence": occurrence,
                                 },
                             )
+                        # The extra attempt continues from the copy the
+                        # timed-out attempt left behind, rather than
+                        # from the project's HEAD again.
+                        self._checkpoint_attempt_workspace(task, attempt + 1)
                         continue
                     # 2026-12-04: ``True`` when the refiner escalated the
                     # task to a human instead of splitting it. The task
@@ -14952,6 +14962,84 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
             return Path(tasks_file).parent
         return None
 
+    def _checkpoint_attempt_workspace(self, task, attempt: int) -> str:
+        """Commit the attempt's private copy, so the next attempt keeps it.
+
+        A hard timeout used to throw the attempt's work away: the copy
+        was destroyed when the attempt ended, and the next attempt of
+        the same task started from the project's HEAD again — the same
+        work, done twice, and an hour of it wasted.  The copy is
+        committed instead, and the next attempt continues from it.
+
+        The commit lands in the COPY, which is an independent
+        repository of its own, so the project's history is not touched
+        at all.  The copy is still destroyed when the TASK ends; this
+        only buys the next attempt of the same task a head start.
+
+        Returns the commit's sha, or ``""`` when there was nothing to
+        commit.  Never raises — a checkpoint that fails must not break
+        the retry it was meant to protect.
+        """
+        workspace = self._active_workspace()
+        if workspace is None or not workspace.enabled or not workspace.path:
+            return ""
+        # The attempt's child is still running: a timed-out sub-agent
+        # keeps writing, and the checkpoint has to be a snapshot of
+        # what the attempt produced — not of whatever the abandoned
+        # child happens to write while the commit is being made.
+        # Stopping it here is what the next attempt does anyway
+        # (``_stop_attempt_process`` at the top of the loop); it is
+        # done earlier so the copy is still when it is committed.
+        self._stop_attempt_process()
+        sha = checkpoint_workspace(
+            workspace,
+            task_id=getattr(task, "id", "") or "",
+            attempt=attempt,
+        )
+        if sha:
+            workspace.resumable = True
+            if self.logger:
+                self.logger.info(
+                    "task_workspace_wip_committed",
+                    (
+                        f"Task [{getattr(task, 'id', '')}] attempt "
+                        f"{attempt}: the attempt's private copy was "
+                        f"committed as a work in progress, so the next "
+                        f"attempt can continue from it"
+                    ),
+                    task_id=getattr(task, "id", ""),
+                    data={"attempt": attempt, "commit": sha},
+                )
+            log.info(
+                "task_workspace_wip_committed: task=%s attempt=%s commit=%s",
+                getattr(task, "id", ""), attempt, sha,
+            )
+            return sha
+        # No commit.  The copy may still hold the attempt's changes —
+        # the commit can fail where the staging succeeded — and a copy
+        # that holds them is worth keeping, because the next attempt
+        # can continue from them.
+        if workspace_has_changes(workspace):
+            workspace.resumable = True
+            if self.logger:
+                self.logger.warning(
+                    "task_workspace_wip_failed",
+                    (
+                        f"Task [{getattr(task, 'id', '')}] attempt "
+                        f"{attempt}: the attempt's private copy could "
+                        f"not be committed, but it still holds the "
+                        f"attempt's changes; the next attempt will "
+                        f"continue from it"
+                    ),
+                    task_id=getattr(task, "id", ""),
+                    data={"attempt": attempt},
+                )
+            log.warning(
+                "task_workspace_wip_failed: task=%s attempt=%s",
+                getattr(task, "id", ""), attempt,
+            )
+        return ""
+
     def _begin_attempt_workspace(
         self, task, attempt: int,
     ) -> TaskWorkspace:
@@ -14961,8 +15049,50 @@ the system will assume the tests failed. Do not claim PASSED without pasted comm
         its purpose (its change set was landed, or it was thrown away),
         and leaving it on disk would fill the workspace root with the
         debris of a long run.
+
+        The EXCEPTION is a copy that holds work worth keeping — one
+        that a hard timeout committed as a work in progress.  That copy
+        is CONTINUED rather than destroyed: the next attempt of the
+        same task picks up where the timed-out attempt left off,
+        instead of doing the same work again from the project's HEAD.
         """
         previous = self._active_workspace()
+        if (
+            previous is not None
+            and previous.enabled
+            and previous.path
+            and getattr(previous, "resumable", False)
+            and str(getattr(previous, "task_id", ""))
+            == str(getattr(task, "id", "") or "")
+            and Path(previous.path).is_dir()
+        ):
+            # Continue the copy.  Its baseline (``head``) stays the
+            # one the FIRST attempt started from, so that the change
+            # set exported at the end covers the first attempt's work
+            # and this one's.
+            previous.attempt = attempt
+            previous.resumable = False
+            if self.logger:
+                self.logger.info(
+                    "task_workspace_continued",
+                    (
+                        f"Task [{getattr(task, 'id', '')}] attempt "
+                        f"{attempt} continues in the private copy the "
+                        f"previous attempt left behind"
+                    ),
+                    task_id=getattr(task, "id", ""),
+                    data={
+                        "attempt": attempt,
+                        "path": str(previous.path),
+                        "head": previous.head,
+                    },
+                )
+            log.info(
+                "task_workspace_continued: task=%s attempt=%s path=%s",
+                getattr(task, "id", ""), attempt, previous.path,
+            )
+            _ATTEMPT_STATE.workspace = previous
+            return previous
         if previous is not None:
             previous.destroy()
         # A base merge is not a set of edited files: its deliverable is a

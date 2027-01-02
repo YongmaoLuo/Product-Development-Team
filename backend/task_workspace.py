@@ -83,6 +83,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import logging
 import os
 import re
 import shutil
@@ -93,6 +94,8 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+log = logging.getLogger(__name__)
 
 #: Environment variable that overrides the ``git-cow`` binary.
 GIT_COW_BIN_ENV = "PDT_GIT_COW_BIN"
@@ -126,6 +129,23 @@ GIT_COW_COPY_TIMEOUT_SEC = 300
 #: How long the landing (applying a patch into the project tree) may
 #: take.
 LANDING_TIMEOUT_SEC = 120
+
+#: The prefix a work-in-progress commit carries.  It is FIXED, because
+#: the reader of the copy — the next attempt, and the test suite — has
+#: to be able to recognise such a commit without parsing its message.
+WIP_COMMIT_PREFIX = "[task-{task_id}-wip]"
+
+#: The message body that follows the prefix.
+WIP_COMMIT_SUBJECT = "attempt {attempt}: checkpoint after hard timeout"
+
+#: The identity a work-in-progress commit is written under when the
+#: copy has none of its own.  A copy made from a LINKED WORKTREE is
+#: built by cloning, and a clone does not carry the source's local
+#: config — so ``user.email`` can be missing there even though the
+#: project commits fine.  A work-in-progress commit is a framework
+#: artefact in a throwaway copy, so it gets a framework identity.
+WIP_COMMIT_NAME = "PDT Task Workspace"
+WIP_COMMIT_EMAIL = "pdt-workspace@localhost"
 
 #: In-process lock that serialises landings.  The layer dispatcher runs
 #: its tasks in threads of ONE process, so this is what keeps two
@@ -180,6 +200,19 @@ class TaskWorkspace:
     #: that should have recorded the landing is refused, the project
     #: tree has to go back to what it was before.
     patch: str = ""
+    #: Whether this copy is worth CONTINUING rather than throwing
+    #: away.
+    #:
+    #: It is set when the copy holds work that a hard timeout would
+    #: otherwise have destroyed — a work-in-progress commit, or an
+    #: uncommitted change set that could not be committed.  The next
+    #: attempt of the same task then continues from this copy instead
+    #: of starting from the project's HEAD again.
+    #:
+    #: It is cleared as soon as the copy is picked up, so a copy that
+    #: is continued and then times out again has to earn the right to
+    #: be continued a second time.
+    resumable: bool = False
 
     def destroy(self) -> None:
         """Delete the copy.  Never raises."""
@@ -800,6 +833,99 @@ def workspace_patch(
     workspace.changed_paths = paths
     workspace.patch = patch
     return patch, paths
+
+
+def workspace_has_changes(workspace: TaskWorkspace) -> bool:
+    """Whether the copy holds changes that are not committed.
+
+    This is what tells a copy worth CONTINUING from a copy worth
+    throwing away: a copy with nothing in it carries nothing forward,
+    and a fresh copy of the project *as it is now* is a better
+    baseline than a stale one.
+
+    Never raises — a copy that cannot be read is a copy whose state
+    is unknown, and "unknown" is not "has changes".
+    """
+    if not workspace.enabled or not workspace.path:
+        return False
+    code, out = _run_git(["status", "--porcelain"], Path(workspace.path))
+    if code != 0:
+        return False
+    return bool(out.strip())
+
+
+def checkpoint_workspace(
+    workspace: TaskWorkspace, *, task_id: str, attempt: int
+) -> str:
+    """Commit the copy's current state, so the next attempt can keep it.
+
+    A hard timeout used to throw away an hour of work.  The copy was
+    destroyed when the attempt ended, and the next attempt started from
+    the project's HEAD again — the same work, done twice.  This commits
+    the copy's current state instead, so that the next attempt of the
+    SAME task can continue from it.
+
+    The commit lands in the COPY, which is an independent repository of
+    its own, so the project's history is not touched at all.
+
+    Returns the commit's sha, or ``""`` when there was nothing to
+    commit and when the commit could not be written.  Never raises: a
+    checkpoint that fails must not break the retry it was meant to
+    protect.
+    """
+    if not workspace.enabled or not workspace.path:
+        return ""
+    repo = Path(workspace.path)
+    # Stage everything first, so that a file the attempt CREATED is in
+    # the commit — ``git diff`` does not mention untracked files.
+    code, out = _run_git(["add", "-A"], repo)
+    if code != 0:
+        log.warning(
+            "task_workspace_wip_stage_failed: %s",
+            _last_line(out, f"git add exited {code}"),
+        )
+        return ""
+    # Nothing staged means nothing to commit.  An empty commit is not
+    # a checkpoint: it would only make the copy's history longer.
+    code, names = _run_git(["diff", "--cached", "--name-only"], repo)
+    if code != 0:
+        log.warning(
+            "task_workspace_wip_inspect_failed: %s",
+            _last_line(names, f"git diff exited {code}"),
+        )
+        return ""
+    if not names.strip():
+        return ""
+    message = (
+        WIP_COMMIT_PREFIX.format(task_id=task_id)
+        + " "
+        + WIP_COMMIT_SUBJECT.format(attempt=attempt)
+    )
+    args = ["commit", "-m", message]
+    # The copy may have no identity of its own — see WIP_COMMIT_NAME.
+    # ``git var`` answers the question without touching anything.
+    code, _out = _run_git(["var", "GIT_COMMITTER_IDENT"], repo)
+    if code != 0:
+        args = [
+            "-c", f"user.name={WIP_COMMIT_NAME}",
+            "-c", f"user.email={WIP_COMMIT_EMAIL}",
+            *args,
+        ]
+    code, out = _run_git(args, repo)
+    if code != 0:
+        log.warning(
+            "task_workspace_wip_commit_failed: %s",
+            _last_line(out, f"git commit exited {code}"),
+        )
+        return ""
+    code, out = _run_git(["rev-parse", "HEAD"], repo)
+    if code != 0:
+        log.warning(
+            "task_workspace_wip_rev_parse_failed: %s",
+            _last_line(out, f"git rev-parse exited {code}"),
+        )
+        return ""
+    return out.strip()
 
 
 @contextlib.contextmanager
