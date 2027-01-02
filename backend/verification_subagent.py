@@ -2589,10 +2589,12 @@ class VerificationSubAgent:
             # 一个后果：结束 → 侧车记录清掉（下一个 attempt 不许续它）；
             # 中断 → 记录留着（下一个进程据此续上同一段对话）。
             #
-            # 中断在这里只有一种形态：这次 attempt 没跑完 —— 进程被杀了，
-            # 或者这一轮被取消了。``asyncio.CancelledError`` 是
-            # ``BaseException``（不是 ``Exception``），所以下面那条
-            # ``except Exception`` 抓不到它，它会一路走到这里。
+            # 中断在这里有两种形态，都是"这次 attempt 没跑完"：
+            # 进程被杀 / 这一轮被取消（``asyncio.CancelledError``，是
+            # ``BaseException``，下面那条 ``except Exception`` 抓不到
+            # 它，它会一路走到这里），以及 dispatch 被硬上限杀掉
+            # （``HardTimeoutError``，2027-01-02 加的，走下面那条
+            # ``except Exception`` 臂里专门认它的那几行）。
             attempt_interrupted = False
             try:
                 verdict = await self._execute_attempt(
@@ -2794,6 +2796,33 @@ class VerificationSubAgent:
                     "attempt": attempt_no,
                     "error": last_error,
                 })
+                # 2027-01-02（VP attempt · wall cap 续跑）：被 cap 杀掉的
+                # attempt 算**中断**，不算"这份答案不能用"。
+                #
+                # ``HardTimeoutError`` 是"dispatch 被硬上限杀掉"的信号 ——
+                # wall cap（``for_wall_cap``）、work budget、stdout 静默上限
+                # 三种口味都是这一类。它**没跑完**，因此**没有答案**。
+                # 重试存在的理由是"上一份答案不好用"，而这个理由在这里
+                # 不成立：压根没有上一份答案。和"服务被杀"
+                # （``asyncio.CancelledError``）是同一类 —— 派发被外力
+                # 打断，话没说完。
+                #
+                # 所以侧车记录必须**留着**：``attempt_interrupted`` 让
+                # ``finally`` 走 ``_persist_attempt_session`` 而不是
+                # ``_clear_attempt_session``，下一个 attempt 因此续同一段
+                # 对话（``stage="resumed"``），而不是从头重跑整个 VP ——
+                # 从零重跑要再付一整份 VP 执行的 token（实测同轮重复执行
+                # 占 VP 执行 token 的 33.2%）。
+                #
+                # 重试的**行为**一点没变：仍然走 ``_self_heal`` +
+                # ``continue``，预算照旧消耗、判决照旧合成。改的只有
+                # "下一个 attempt 用哪个会话"。
+                if isinstance(e, HardTimeoutError):
+                    attempt_interrupted = True
+                    self._write_log(log_path, "attempt_interrupted_by_cap", {
+                        "attempt": attempt_no,
+                        "error": last_error[:200],
+                    })
                 if attempt_no < self.max_retries:
                     await self._self_heal(
                         vp_node=vp_node,
@@ -2810,9 +2839,10 @@ class VerificationSubAgent:
                 # 答案不能用，接上它等于把不能用的话又读了一遍。
                 #
                 # 只有**被中断**的 attempt 留下记录（上面那条
-                # ``except asyncio.CancelledError``）。进程被杀的时候这段
-                # 代码根本跑不到，记录因此留着 —— 那正是下一个进程要接的
-                # 那一份。
+                # ``except asyncio.CancelledError``，以及 2027-01-02 加的
+                # 那条"被硬上限杀掉"的 ``except Exception`` 臂）。进程被杀
+                # 的时候这段代码根本跑不到，记录因此留着 —— 那正是下一个
+                # 进程要接的那一份。
                 if attempt_interrupted:
                     # 中断：记录留着，但 id 换成**真正在跑**的那一个 ——
                     # provider 切换可能换过 id。
