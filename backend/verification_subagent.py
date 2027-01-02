@@ -273,6 +273,43 @@ def _scoped_plan_mode(plan_dir: Optional[Path]) -> Optional[str]:
     return read_plan_mode(Path(plan_dir))
 
 
+def _test_outcome_ledger_env(
+    plan_dir: Optional[Path],
+    project_dir: Optional[Path],
+    vp_id: Optional[str] = None,
+) -> Dict[str, str]:
+    """The environment that lets a verification point reuse this plan's passes.
+
+    A verification plan runs the same tests more than once: one point
+    checks a slice, another checks the whole module, and the
+    whole-module run contains the slice.  The plan's ledger remembers
+    what passed, and the next point that selects a test the ledger
+    already covers does not run it again.
+
+    The ledger lives under the plan directory and never inside the tree
+    under test — the tree being verified is the thing whose state the
+    verification is a statement about.  The pytest plugin that reads and
+    writes it is copied into the plan directory as well and reached
+    through ``PYTHONPATH``; nothing is installed into the tree.
+
+    Empty when the ledger cannot be armed — no plan, no tree, a tree
+    that is not a git checkout, or a plugin copy that could not be
+    written.  An empty environment means the sub-agent's pytest runs
+    behave exactly as they did before the ledger existed.
+
+    The import is inside the function on purpose: the ledger is a
+    seam, and a sub-agent that cannot arm it must still run.
+    """
+    if plan_dir is None or project_dir is None:
+        return {}
+    try:
+        from verification_test_outcome_ledger import ledger_env
+
+        return ledger_env(plan_dir, project_dir, source=vp_id)
+    except Exception:  # noqa: BLE001 - the ledger never fails a verification
+        return {}
+
+
 def _marshal_safe_on_worker_thread(func: Any) -> Any:
     """Wrap ``func`` so every failure it can have can cross back to the loop.
 
@@ -3268,6 +3305,19 @@ class VerificationSubAgent:
                 # real while the cost gate believes the plan is only
                 # being rehearsed.
                 plan_mode=_scoped_plan_mode(self.plan_dir),
+                # 2027-01-02: the plan's test-outcome ledger.  A
+                # verification point that runs pytest records what
+                # passed, and the next point that runs the same tests
+                # reuses it instead of running them again.  It rides the
+                # scoped tool's own environment because that is what
+                # reaches the sub-agent's shell — the ledger is read and
+                # written by a pytest process the sub-agent starts, not
+                # by the framework.
+                extra_env=_test_outcome_ledger_env(
+                    self.plan_dir,
+                    project_dir,
+                    str(vp_node.get("id", "")) or None,
+                ),
             )
 
         # 2026-08-25: register scoped_tool with the HB watchdog so a

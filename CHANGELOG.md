@@ -12,6 +12,42 @@ and this project adheres to
 
 ### Added
 
+- **A ledger of the test outcomes a verification plan already knows
+  (`backend/verification_test_outcome_ledger.py`,
+  `backend/pdt_test_outcome_plugin.py`).**
+  A verification plan runs the same tests more than once: one verification
+  point checks a slice, another checks the whole module, and the whole-module
+  run contains the slice. Every one of those runs paid again for a test that
+  had already passed.
+  **The ledger remembers, and the next run reuses.** It lives under the plan
+  directory (`<plan>/verification_test_outcomes/`) — never inside the tree
+  under test, because the tree is the thing whose state the verification is a
+  statement about. One append-only JSONL file; each record names the node, the
+  tree it passed on, the outcome and the moment. The pytest plugin that reads
+  and writes it is copied into the same plan directory and reached through
+  `PYTHONPATH`; **nothing is installed into the tree**, and the command is
+  never rewritten — the tests that are left are exactly the tests that had not
+  been run yet.
+  **The tree is part of the key.** A record counts only for the tree it was
+  made on: the key is the HEAD commit plus a digest of everything uncommitted
+  (the status, the diff against HEAD, and the content of every untracked
+  file). A new commit, an edited file, or a new untracked file all produce a
+  different key, and a different key means no reuse. A tree that cannot be
+  keyed — not a git checkout, no commit yet, a git command that failed — has
+  no key at all, and a run on such a tree reuses nothing.
+  **Only a passing `call` is a pass.** A test that failed in setup, was
+  skipped, or failed in teardown never counts as passing, and a failure or a
+  skip removes an earlier pass. Tests marked `time_sensitive`, `perf`,
+  `observational`, `needs_real_process` or `real_model` are never recorded
+  and never reused: their conclusion is about the host they ran on, not about
+  the tree.
+  **It is local only.** The two places a local pytest run happens — the
+  verification sub-agent's own shell, and the gate the local runner starts —
+  are the two places that receive the ledger's variables. The remote gate
+  (`scripts/ci_gate.sh` → `scripts/ci_gha.sh`) is untouched: it pushes to the
+  cloud, where there is no local pytest process and no ledger to read.
+
+||||||| 37d7de7f
 - **A task's work is kept until the run proves it worthless
   (`backend/agent.py`, `backend/task_workspace.py`).**
   PR #431 gave the executor one work-in-progress mechanism: a hard
@@ -1905,6 +1941,21 @@ and this project adheres to
   nothing to answer.
 
 ### 判定语义变更
+- **A gate in which every selected test had already passed is now a success,
+  not a failure (`backend/pdt_test_outcome_plugin.py`,
+  `backend/verification_ci_runner.py`).**
+  pytest reports "no tests collected" with exit code 5 when a run collects
+  nothing. That is still the right answer when the run really collected
+  nothing — a selection that matches no test is a mistake, and it keeps
+  being a mistake. **But a run in which every selected test had already
+  passed on this tree did decide something**: the tests passed, on this tree,
+  earlier, and the plan's ledger says so. Such a run now exits 0 and reads as
+  PASSED instead of failing on a code that means "the gate decided nothing".
+  **Only that code is rewritten.** A run that failed keeps its failure, a
+  collection error keeps its error, and a run that selected nothing at all
+  still exits 5 — so a gate cannot go green by selecting less, and a red gate
+  stays red.
+||||||| 307b493a
 - **The cross-round reuse judgement no longer has a "shared surface"
   (`backend/verification_round_scope.py`, `backend/verification_executor.py`).**
   A change to `backend/prompts.py`, `backend/state_machine/`, the CI workflows
