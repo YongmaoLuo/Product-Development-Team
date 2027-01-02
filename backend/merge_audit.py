@@ -133,6 +133,8 @@ import hashlib
 import json
 import logging
 import os
+import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -142,7 +144,6 @@ from utils.atomic_io import atomic_write_json
 # 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
 # ``agent_efficiency_rules`` 里定义一次。
 from agent_efficiency_rules import apply as apply_efficiency_requirements
-
 logger = logging.getLogger(__name__)
 
 
@@ -203,6 +204,15 @@ REVIEW_CATEGORIES = frozenset({CATEGORY_SYNTHESIZED, CATEGORY_DROPPED})
 
 #: The categories that are trivially correct.
 TRIVIAL_CATEGORIES = frozenset({CATEGORY_OURS, CATEGORY_THEIRS, CATEGORY_BOTH})
+
+#: The verdict came from the fixed code alone — no model was asked.
+VERDICT_SOURCE_MECHANICAL = "mechanical"
+
+#: The verdict came from the agent alone.
+VERDICT_SOURCE_AGENT = "agent"
+
+#: Both: the fixed code decided some of the paths, the agent the rest.
+VERDICT_SOURCE_MIXED = "mixed"
 
 #: How many times the auditor is asked.  The first ask plus **one**
 #: re-ask — the re-ask carries the reason the previous answer was
@@ -653,6 +663,264 @@ def audit_merge(
     return audit
 
 
+# ── the mechanical layer (2027-01-02) ─────────────────────────────────────
+#
+# 「固定代码能判的就别起 LLM，判不了的才升给 LLM」—— 这一段是那条原则在
+# **合并审计**上的落法。
+#
+# 分类（:func:`classify_blobs`）已经算出了四个 blob，但「结果既不是这一侧
+# 也不是那一侧」只是一个**形状**，不是结论：形状要变成结论需要读 diff、
+# 需要判断哪一行归谁 —— 那是模型的事。
+#
+# 而有些形状**不需要**模型：三个 blob 本身就能把话说死。
+#
+# * ``dropped_to_base`` —— 结果与 base **逐字节相同**，而两侧之一改了它。
+#   那一侧的改动在结果里**一个字节都不在**：这不是判断，是事实。
+# * ``dropped_by_deletion`` —— 路径在 HEAD 上没了，而两侧都留着它。
+#   内容整体消失，同理是事实。
+# * ``explained_by_merge`` —— 结果**恰好**等于 git 自己的三方合并
+#   （``git merge-file`` 无冲突地合并出来的那个内容）。两侧的改动都在、
+#   没有第三份内容：这也是事实，不是判断。
+#
+# 三条都只**复用**已有的信息，不改判定方向：被判 ``fail`` 的两条正是
+# 模型本来就会判 fail 的那两条（「某一侧的改动在 result 里消失了 → fail」），
+# 被判 ``pass`` 的那一条正是模型本来就会判 pass 的那一条。
+#
+# 判不了的路径**照旧**升给 agent，而且 agent 的裁决与机械裁决**落同一结构**
+# （:func:`merge_verdicts`），记录里也标明来源（``mechanical_findings``）。
+
+#: The result fell back to the base: the side's edit is byte-for-byte absent.
+MECHANICAL_DROPPED_TO_BASE = "dropped_to_base"
+
+#: The path is gone from HEAD while both sides still had it.
+MECHANICAL_DROPPED_BY_DELETION = "dropped_by_deletion"
+
+#: The result is exactly what git's own three-way merge produces.
+MECHANICAL_EXPLAINED_BY_MERGE = "explained_by_merge"
+
+
+@dataclass
+class MechanicalFinding:
+    """One path the three blobs already decide — no agent needed.
+
+    ``verdict`` is ``"pass"`` or ``"fail"``, in the same vocabulary the
+    agent's answer uses, so the two can be merged into one conclusion.
+    """
+
+    path: str
+    kind: str
+    verdict: str
+    summary: str
+    problems: List[str] = field(default_factory=list)
+    evidence: str = ""
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "path": self.path,
+            "kind": self.kind,
+            "verdict": self.verdict,
+            "summary": self.summary,
+            "problems": list(self.problems),
+            "evidence": self.evidence,
+        }
+
+    def to_file_entry(self) -> Dict[str, Any]:
+        """The shape the agent's answer uses for one file."""
+        return {
+            "path": self.path,
+            "verdict": self.verdict,
+            "problems": list(self.problems),
+            "evidence": self.evidence,
+        }
+
+
+def _blob_bytes(project_dir: Any, sha: Optional[str]) -> Optional[bytes]:
+    """The blob's bytes, or ``None`` when git cannot hand them over.
+
+    **Bytes, not text**: ``base_drift.run_git`` decodes with the locale
+    encoding, and a binary blob would raise out of it.  This call reads
+    raw bytes and never raises — a blob it cannot read is a blob the
+    mechanical layer has no opinion about.
+    """
+    if not sha:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(project_dir), "cat-file", "blob", str(sha)],
+            shell=False,
+            capture_output=True,
+            timeout=base_drift.DEFAULT_TIMEOUT_SEC,
+        )
+    except Exception:  # noqa: BLE001 — a git call never raises here
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _merge_file_output(
+    project_dir: Any,
+    ours: bytes,
+    base: bytes,
+    theirs: bytes,
+) -> Optional[bytes]:
+    """What git's own three-way merge makes of the three blobs.
+
+    ``git merge-file`` merges *theirs* into *ours* over *base* and exits
+    with the number of conflicts.  A **clean** merge (exit 0) is the
+    content the two sides asked for; a conflict (exit > 0) is not, and
+    the agent is the one who has to say what to do with it.
+
+    ``None`` means "the tool could not answer" — a binary blob, a blob
+    git would not read, a git that is not there.
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="merge-audit-") as folder:
+            root = Path(folder)
+            ours_path = root / "ours"
+            base_path = root / "base"
+            theirs_path = root / "theirs"
+            ours_path.write_bytes(ours)
+            base_path.write_bytes(base)
+            theirs_path.write_bytes(theirs)
+            proc = subprocess.run(
+                [
+                    "git", "-C", str(project_dir), "merge-file", "-p",
+                    str(ours_path), str(base_path), str(theirs_path),
+                ],
+                shell=False,
+                capture_output=True,
+                timeout=base_drift.DEFAULT_TIMEOUT_SEC,
+            )
+    except Exception:  # noqa: BLE001 — a git call never raises here
+        return None
+    if proc.returncode != 0:
+        # A conflict (or a tool that could not do it): not explainable.
+        return None
+    return proc.stdout
+
+
+def _explained_by_merge(entry: PathAudit, project_dir: Any) -> bool:
+    """Is the result exactly what git's own three-way merge produces?
+
+    The four blobs have to be there: a path one side **added** has no
+    base to merge over, and a path that is gone has no result to compare.
+    Binary content is skipped as well — ``git merge-file`` is a text
+    tool, and a binary blob is not what it merges.
+
+    Every "cannot tell" answers ``False``, and ``False`` means the agent
+    is asked.  The mechanical layer abstains; it never guesses.
+    """
+    if not entry.ours or not entry.base or not entry.theirs or not entry.result:
+        return False
+    ours = _blob_bytes(project_dir, entry.ours)
+    base = _blob_bytes(project_dir, entry.base)
+    theirs = _blob_bytes(project_dir, entry.theirs)
+    result = _blob_bytes(project_dir, entry.result)
+    if ours is None or base is None or theirs is None or result is None:
+        return False
+    if b"\0" in ours or b"\0" in base or b"\0" in theirs:
+        return False
+    merged = _merge_file_output(project_dir, ours, base, theirs)
+    if merged is None:
+        return False
+    return merged == result
+
+
+def _mechanical_finding(
+    entry: PathAudit, project_dir: Any,
+) -> Optional[MechanicalFinding]:
+    """The verdict the three blobs already reach, or ``None``.
+
+    ``None`` means "the blobs do not decide this" — and then the agent
+    is asked, exactly as before.
+    """
+    # --- the result fell back to the base -----------------------------
+    if entry.result == entry.base and (
+        entry.ours != entry.base or entry.theirs != entry.base
+    ):
+        if entry.base is None:
+            evidence = (
+                "the path does not exist in the result, exactly as it did "
+                "not exist in the base — the side that added it lost it"
+            )
+        else:
+            evidence = (
+                "the result blob equals the base blob ({}) — the change is "
+                "byte-for-byte absent from the result".format(entry.base)
+            )
+        return MechanicalFinding(
+            path=entry.path,
+            kind=MECHANICAL_DROPPED_TO_BASE,
+            verdict="fail",
+            summary=(
+                "the result fell back to the base — one side's change is "
+                "not in it at all"
+            ),
+            problems=[
+                "某一侧的改动在 result 里消失了（result 与 base 逐字节相同）",
+            ],
+            evidence=evidence,
+        )
+
+    # --- the path is gone from the result -----------------------------
+    if entry.result is None and entry.base is not None:
+        return MechanicalFinding(
+            path=entry.path,
+            kind=MECHANICAL_DROPPED_BY_DELETION,
+            verdict="fail",
+            summary=(
+                "the path is gone from the tree that is about to be "
+                "verified — both sides' content is not in it"
+            ),
+            problems=[
+                "两侧都留着的文件在 result 里整个不见了（result 上没有这个路径）",
+            ],
+            evidence=(
+                "the path exists in the base ({}) and on both sides, and "
+                "does not exist in the result".format(entry.base)
+            ),
+        )
+
+    # --- the result is what git's own merge makes ----------------------
+    if _explained_by_merge(entry, project_dir):
+        return MechanicalFinding(
+            path=entry.path,
+            kind=MECHANICAL_EXPLAINED_BY_MERGE,
+            verdict="pass",
+            summary=(
+                "the result is exactly what git's own three-way merge of "
+                "the two sides produces — both sides' changes are in it"
+            ),
+            problems=[],
+            evidence=(
+                "git merge-file (no conflict) over base/ours/theirs "
+                "reproduces the result blob byte-for-byte"
+            ),
+        )
+
+    return None
+
+
+def mechanical_review(
+    audit: MergeAudit, project_dir: Any,
+) -> List[MechanicalFinding]:
+    """The flagged paths the three blobs already decide.
+
+    Only the **flagged** paths are looked at: the other categories are
+    trivially right and never reach a judgement.
+
+    The result is additive — a path the blobs do not decide is simply
+    absent from the list, and the agent is asked about it as before.
+    """
+    findings: List[MechanicalFinding] = []
+    for entry in audit.flagged:
+        finding = _mechanical_finding(entry, project_dir)
+        if finding is not None:
+            findings.append(finding)
+    return findings
+
+
 def review_digest(flagged: Iterable[PathAudit]) -> str:
     """The fingerprint of a set of flagged paths.
 
@@ -807,6 +1075,7 @@ def build_review_prompt(
     *,
     max_prompt_chars: int = MAX_PROMPT_CHARS,
     max_diff_chars: int = MAX_FILE_DIFF_CHARS,
+    flagged: Optional[Sequence[PathAudit]] = None,
 ) -> str:
     """The question the auditor is asked about one merge.
 
@@ -814,6 +1083,11 @@ def build_review_prompt(
     its parents, the merge base, the current HEAD, the repository, and
     — per flagged file — the classification, the four blobs, and the
     five diffs that show what each side did.
+
+    ``flagged`` names the files the auditor is asked about.  It defaults
+    to every flagged path; the mechanical layer passes the **rest** —
+    the paths the three blobs did not decide — so the auditor is never
+    asked about a path the framework has already answered.
 
     The prompt is **bounded**.  A file's diff is cut at
     ``max_diff_chars`` and the whole prompt at ``max_prompt_chars``;
@@ -828,7 +1102,7 @@ def build_review_prompt(
     ``MAX_SIDE_DIFF_CHARS`` each — a diffstat said only how many
     lines moved, which left the auditor to run git for every file.
     """
-    flagged = audit.flagged
+    flagged = list(audit.flagged if flagged is None else flagged)
     header = [
         "# 合并结果审计请求",
         "",
@@ -969,6 +1243,75 @@ class ReviewVerdict:
             "summary": self.summary,
             "files": [dict(entry) for entry in self.files],
         }
+
+
+def mechanical_verdict(findings: Sequence[MechanicalFinding]) -> ReviewVerdict:
+    """The conclusion the fixed code reached, in the agent's own shape.
+
+    The **same** structure the agent's answer is stored in — so the
+    record, the blocked report and the round log cannot tell the two
+    apart by shape, only by the source that is written next to them.
+
+    The direction is the agent's: a failure the blobs prove is a
+    failure, and the class that counts.  ``fail`` wins over ``pass``,
+    because the audit is **fail-closed** — an uncertain audit blocks
+    the round, and a proven failure certainly does.
+    """
+    files = [item.to_file_entry() for item in findings]
+    failed = [item for item in findings if item.verdict == "fail"]
+    if failed:
+        summary = (
+            "the three-way comparison decided {} of {} flagged path(s): "
+            "{} — {}".format(
+                len(failed), len(findings),
+                ", ".join(item.path for item in failed[:5]),
+                failed[0].summary,
+            )
+        )
+    else:
+        summary = (
+            "the three-way comparison explains all {} flagged path(s) — "
+            "no agent was needed".format(len(findings))
+        )
+    return ReviewVerdict(
+        verdict="fail" if failed else "pass",
+        summary=summary,
+        files=files,
+    )
+
+
+def merge_verdicts(
+    mechanical: Sequence[MechanicalFinding],
+    agent_verdict: Optional[ReviewVerdict],
+) -> ReviewVerdict:
+    """One conclusion out of the fixed code's and the agent's.
+
+    The agent is asked only about the paths the blobs do **not** decide,
+    so its answer and the mechanical findings cover **different** paths.
+    The two are put back together here, and the conclusion is the strict
+    one of the two: a proven failure is a failure even when the agent
+    passed the paths it was asked about.
+    """
+    files = [item.to_file_entry() for item in mechanical]
+    summary = ""
+    verdict = "pass"
+    problems: List[str] = []
+    for item in mechanical:
+        if item.verdict == "fail":
+            verdict = "fail"
+            problems.extend(item.problems)
+    if agent_verdict is not None:
+        files.extend(dict(entry) for entry in agent_verdict.files)
+        if agent_verdict.verdict == "fail":
+            verdict = "fail"
+        summary = agent_verdict.summary
+    if not summary:
+        summary = mechanical_verdict(mechanical).summary
+    return ReviewVerdict(
+        verdict=verdict,
+        summary=summary,
+        files=files,
+    )
 
 
 def validate_review_response(
@@ -1148,6 +1491,8 @@ def merge_entry(
     reason: str = "",
     head_sha: str = "",
     summary: str = "",
+    mechanical: Optional[Sequence[MechanicalFinding]] = None,
+    verdict_source: str = "",
 ) -> Dict[str, Any]:
     """One merge's entry in the record."""
     flagged_paths = list(flagged if flagged is not None else audit.flagged)
@@ -1176,6 +1521,14 @@ def merge_entry(
         entry["verdict"] = verdict.verdict
         entry["llm_summary"] = verdict.summary
         entry["files"] = [dict(item) for item in verdict.files]
+    # 2027-01-02: the paths the **fixed code** decided, and the source
+    # of the verdict.  A record that says only "pass" cannot be told
+    # apart from one a model produced — and the whole point of the
+    # mechanical layer is that the two cost different amounts.
+    if mechanical:
+        entry["mechanical_findings"] = [item.to_dict() for item in mechanical]
+    if verdict_source:
+        entry["verdict_source"] = verdict_source
     return entry
 
 

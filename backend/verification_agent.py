@@ -10870,6 +10870,375 @@ class Orchestrator:
     #: 语义审计一次最多送多少个 VP 进去（防止单次 prompt 过长）。
     _SEMANTIC_AUDIT_BATCH = 12
 
+    # ------------------------------------------------------------------
+    # The static command layer (2027-01-02, P1-1)
+    # ------------------------------------------------------------------
+    #
+    # 「固定代码能判的就别起 LLM，判不了的才升给 LLM」—— 这一段就是那条
+    # 原则在**命令审计**上的落法。
+    #
+    # 语义审计（:meth:`_llm_audit_commands`）只在静态层**判不了**的时候才起
+    # 模型，而静态层判不了的形态就两类，而且**两类都能用纯字符串/结构判出来**：
+    #
+    # * **退出码恒为 0** —— 链尾落在 ``|| echo`` / ``|| true`` 这类恒成功的
+    #   程序上，整条命令无论发生了什么都退出 0，VP 假通过且无人追查
+    #   （现场：``grep -rn 'EXAMPLE' frontend/ || echo CLEAN``）；
+    # * **扫描了一个不存在的路径** —— ``grep`` 的路径参数在树里不存在，
+    #   扫的是空气（同一个现场：``frontend/`` 这个目录本身就不存在）。
+    #
+    # 两条规则都**不重复** ``verification_command_guard`` 已有的规则：管道吞
+    # 退出码（``exit_code_swallowed_by_pipe`` / ``upstream_failure_masked_by_filter``）
+    # 与 ``;`` 链吞退出码（``exit_code_swallowed_by_semicolon``）各有归属，
+    # 这里只补它们**没有**覆盖的形态；而且本层**只处理不含管道**的命令 ——
+    # 管道的退出码由**最后一段**决定，那条规则已经有了。
+    #
+    # 命中走**已有**的 ``command_guard`` 落法（与 :func:`annotate_plan` 同形状），
+    # **不进 LLM**。而任何一条规则出错都静默回落（照旧走语义审计）——
+    # 一条新规则出错绝不能变成新的阻断源。
+
+    #: 程序只要跑起来就退出 0。链尾落在它们上面，退出码就恒为 0。
+    _ALWAYS_SUCCEEDS = frozenset({"true", ":", "echo", "printf"})
+
+    #: 扫描类命令：它们的**路径参数**要能在树里找到。
+    _SCAN_COMMANDS = frozenset({"grep", "egrep", "fgrep", "rg", "ag"})
+
+    #: ``grep`` 的这两个开关会吃掉下一个 token 当值 —— 那个 token 是**模式**，
+    #: 不是路径。
+    _SCAN_VALUE_FLAGS = frozenset({"-e", "--regexp", "-f", "--file"})
+
+    #: 命令里出现这些程序时，路径**可能**是这条命令自己建出来的，存在性检查
+    #: 不作数（``mkdir build && grep x build/``）。宁可漏判，不误判。
+    _PATH_CREATORS = re.compile(
+        r"(^|[\s;&|(])(mkdir|touch|install|cp|mv|rsync|"
+        r"git\s+clone|git\s+checkout|pip\s+install|"
+        r"python3?\s+-m\s+pip|curl|wget)\b",
+    )
+
+    #: ``bash -c "<script>"`` —— 外壳的退出码就是脚本的退出码，所以**脚本**
+    #: 才是要被判的那条命令。脚本被拼回原位（尾上的 ``&& …`` 保持原意）。
+    _SHELL_WRAPPER_RE = re.compile(
+        r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
+        r"(?:ba|da|k|z)?sh\s+-[A-Za-z]*c[A-Za-z]*\s+"
+        r"(?P<quote>[\"'])(?P<script>(?:[^\\]|\\.)*?)(?P=quote)",
+    )
+
+    @staticmethod
+    def _quotes_balanced(text: str) -> bool:
+        """Whether the quote characters in the text pair up.
+
+        A script whose quotes do not pair up was cut short — the shell
+        would not have run it as written, so the rules have no business
+        judging it.
+        """
+        for quote in ('"', "'"):
+            count = 0
+            index = 0
+            while index < len(text):
+                char = text[index]
+                if char == "\\":
+                    index += 2
+                    continue
+                if char == quote:
+                    count += 1
+                index += 1
+            if count % 2:
+                return False
+        return True
+
+    @classmethod
+    def _unwrap_shell_script(cls, command: str) -> str:
+        """The command with a ``bash -c "…"`` wrapper taken off.
+
+        The wrapper's exit status **is** the script's, so the script is
+        what has to be judged — and the script is where the ``||`` and
+        the missing directory live.  The script is spliced back in place
+        of the wrapper, so a trailing ``&& …`` keeps its meaning.
+
+        A wrapper whose script does not pair up its quotes is left
+        alone: the shell would not have run it as written.
+        """
+        match = cls._SHELL_WRAPPER_RE.match(command)
+        if match is None:
+            return command
+        script = match.group("script")
+        if not cls._quotes_balanced(script):
+            return command
+        return script + command[match.end():]
+
+    @staticmethod
+    def _command_links(command: str) -> List[Tuple[str, str]]:
+        """The command as ``(operator, text)`` links.
+
+        The operators are the three that decide **which** link's exit
+        status the command reports: ``;`` (always runs the next link),
+        ``&&`` (runs it only when the previous exited 0) and ``||``
+        (runs it only when the previous exited non-zero).
+
+        A pipeline's ``|`` is deliberately **not** an operator here: a
+        pipeline reports the status of its **last stage**, and that rule
+        already has its own guard (see
+        :func:`test_command_quality.find_pipeline_exit_issue`).
+
+        Quoted text is data, not syntax: a ``;`` inside a string does not
+        split the command.
+        """
+        links: List[Tuple[str, str]] = []
+        current: List[str] = []
+        quote: Optional[str] = None
+        operator = ";"
+        index = 0
+        length = len(command)
+        while index < length:
+            char = command[index]
+            if quote is not None:
+                current.append(char)
+                if char == "\\" and quote == '"' and index + 1 < length:
+                    index += 1
+                    current.append(command[index])
+                elif char == quote:
+                    quote = None
+                index += 1
+                continue
+            if char in ("'", '"'):
+                quote = char
+                current.append(char)
+                index += 1
+                continue
+            if char == ";":
+                links.append((operator, "".join(current).strip()))
+                current = []
+                operator = ";"
+                index += 1
+                continue
+            if command.startswith("&&", index):
+                links.append((operator, "".join(current).strip()))
+                current = []
+                operator = "&&"
+                index += 2
+                continue
+            if command.startswith("||", index):
+                links.append((operator, "".join(current).strip()))
+                current = []
+                operator = "||"
+                index += 2
+                continue
+            current.append(char)
+            index += 1
+        links.append((operator, "".join(current).strip()))
+        return [(op, text) for op, text in links if text]
+
+    @classmethod
+    def _command_word(cls, text: str) -> str:
+        """The first shell word of a command fragment.
+
+        Environment assignments (``FOO=1 pytest``) are skipped: the
+        word that decides is the command itself.
+        """
+        for token in text.strip().split():
+            if "=" in token and not token.startswith("-"):
+                continue
+            return token
+        return ""
+
+    @classmethod
+    def _always_succeeds(cls, text: str) -> bool:
+        """Whether this link exits 0 whenever it runs at all."""
+        word = cls._command_word(text)
+        if not word:
+            return False
+        name = word.rsplit("/", 1)[-1]
+        if name in cls._ALWAYS_SUCCEEDS:
+            return True
+        if name == "exit":
+            # ``exit 0`` swallows the failure; ``exit 1`` (and
+            # ``exit $?``) propagates it.
+            return text.strip().split()[1:2] == ["0"]
+        return False
+
+    @classmethod
+    def _exit_status_always_zero(cls, command: str) -> bool:
+        """Whether the command's exit status is 0 whatever happens.
+
+        The shell evaluates ``;`` / ``&&`` / ``||`` left to right, and the
+        status of the whole command is the status of the **last link that
+        ran**.  The analysis here is an **over-approximation**: a link is
+        assumed to be able to fail unless it provably cannot, so the
+        answer is "always 0" only when no reading of the command can end
+        on a non-zero status.
+
+        A command that ends in a **pipeline** is left to the pipeline rule
+        (that one is about "the last stage hides the status", which is a
+        different question).
+        """
+        links = cls._command_links(cls._unwrap_shell_script(command))
+        if not links:
+            return False
+        if "|" in links[-1][1]:
+            return False
+        may_be_nonzero = False
+        for position, (operator, text) in enumerate(links):
+            fails = not cls._always_succeeds(text)
+            if position == 0:
+                may_be_nonzero = fails
+                continue
+            if operator == ";":
+                # The next link always runs; the previous status is gone.
+                may_be_nonzero = fails
+            elif operator == "&&":
+                # The link runs only when the previous exited 0.  When the
+                # previous may have failed, the link does not run and the
+                # non-zero status stands.
+                if not may_be_nonzero:
+                    may_be_nonzero = fails
+            else:  # "||"
+                # The link runs only when the previous exited non-zero.
+                # When it ran and always succeeds, the status is 0 again.
+                if may_be_nonzero:
+                    may_be_nonzero = fails
+        return not may_be_nonzero
+
+    @staticmethod
+    def _scan_targets(link: str) -> List[str]:
+        """The path arguments of a scan command in one link.
+
+        For ``grep`` the first operand is the **pattern**, not a path —
+        unless the pattern came in through ``-e`` / ``--regexp``, in which
+        case every operand is a path.
+        """
+        tokens = link.split()
+        if not tokens:
+            return []
+        if tokens[0].rsplit("/", 1)[-1] not in Orchestrator._SCAN_COMMANDS:
+            return []
+        operands: List[str] = []
+        skip_next = False
+        pattern_given = False
+        for token in tokens[1:]:
+            if skip_next:
+                skip_next = False
+                continue
+            if token in Orchestrator._SCAN_VALUE_FLAGS:
+                skip_next = True
+                if token in ("-e", "--regexp"):
+                    pattern_given = True
+                continue
+            if token.startswith("-"):
+                continue
+            operands.append(token)
+        if not pattern_given and operands:
+            operands = operands[1:]
+        return operands
+
+    @staticmethod
+    def _path_can_be_checked(target: str) -> bool:
+        """Whether the path argument is one the tree can answer for.
+
+        A path the shell expands (``$BUILD``), a glob (``src/*``) and an
+        absolute path outside the project are all things the **tree** has
+        no opinion about, so they are not the rule's business.
+        """
+        if not target or target.startswith("-"):
+            return False
+        if target.startswith(("/", "~")):
+            return False
+        if any(char in target for char in "$`*?["):
+            return False
+        return True
+
+    @staticmethod
+    def _exists_under(target: str, roots: Tuple[Optional[Path], ...]) -> bool:
+        """Whether the path exists under **any** of the roots.
+
+        Both roots are checked on purpose: the ``cd`` tracking can be
+        wrong (a nested ``bash -c``, a quoted path), and a **false
+        alarm** — calling a good command bad and making the LLM spin
+        until the check passes — costs far more than a missed one.
+        """
+        for base in roots:
+            if base is None:
+                continue
+            try:
+                if (base / target).exists():
+                    return True
+            except OSError:
+                continue
+        return False
+
+    @classmethod
+    def _static_command_violations(
+        cls, command: Any, project_dir: Any = None,
+    ) -> List[Dict[str, Any]]:
+        """The command shapes fixed code can already call invalid.
+
+        Two rules, each with the **现场** it covers:
+
+        ``exit_status_always_zero``
+            The command's exit status is 0 whatever happens, so it can
+            never report a failure.  现场: ``grep -rn 'EXAMPLE'
+            frontend/ || echo CLEAN`` — the ``||`` branch always
+            succeeds, so a grep that died (missing directory, exit 2)
+            looks exactly like a clean scan.
+
+        ``scan_target_missing``
+            A ``grep`` scans a path that does not exist in the tree, so
+            it scans nothing.  现场: the same command — ``frontend/``
+            is not a directory in the repository at all.
+
+        The rule needs a project directory to answer "does this path
+        exist"; without one it answers nothing (the guard stays usable
+        without a checkout, the same way ``verification_command_guard``
+        keeps its filesystem checks optional).
+        """
+        if not isinstance(command, str) or not command.strip():
+            return []
+        violations: List[Dict[str, Any]] = []
+        command = cls._unwrap_shell_script(command)
+
+        if cls._exit_status_always_zero(command):
+            violations.append({
+                "code": "exit_status_always_zero",
+                "detail": (
+                    "这条命令的退出码恒为 0：链尾落在一个恒成功的程序上"
+                    "（`|| echo` / `|| true` 一类），无论被检查的东西"
+                    "成不成立，命令都退出 0 —— 它证明不了任何东西。"
+                    "请改成一条失败时会让退出码非 0 的命令。"
+                ),
+            })
+
+        if project_dir is None:
+            return violations
+        base = Path(project_dir)
+        try:
+            if not base.is_dir():
+                return violations
+        except OSError:
+            return violations
+        if cls._PATH_CREATORS.search(command):
+            # The command may have created the path itself.
+            return violations
+
+        root: Optional[Path] = base
+        for _operator, text in cls._command_links(command):
+            tokens = text.split()
+            if tokens and tokens[0] == "cd" and len(tokens) > 1:
+                if not tokens[1].startswith("-"):
+                    root = (root / tokens[1]) if root else None
+                continue
+            for target in cls._scan_targets(text):
+                if not cls._path_can_be_checked(target):
+                    continue
+                if cls._exists_under(target, (root, base)):
+                    continue
+                violations.append({
+                    "code": "scan_target_missing",
+                    "detail": (
+                        f"`{target}` 在项目里不存在 —— 这条命令扫的是"
+                        "一个不存在的路径，等于什么都没扫。请改指向真实"
+                        "存在的目录。"
+                    ),
+                })
+        return violations
+
     def _llm_audit_commands(self, plan_data: dict) -> List[Dict[str, Any]]:
         """LLM semantic audit of VP acceptance commands.
 
@@ -10913,16 +11282,46 @@ class Orchestrator:
         # 会把合法的全量命令判成无效，与提示词要求直接冲突。
         from verification_phases import is_final_gate
 
-        candidates = [
-            vp for vp in points
-            if isinstance(vp, dict)
-            and not is_final_gate(vp)
-            and _needs_semantic_review(vp.get("test_command"))
-        ]
-        if not candidates:
-            return []
-
+        # 2027-01-02 (P1-1): **静态层先判一遍**。
+        #
+        # 「固定代码能判的就别起 LLM」—— 退出码恒为 0、扫描了不存在的路径，
+        # 这两种形态固定代码判得了，就不必花钱请模型读语义。命中的走**已有**
+        # 的 ``command_guard`` 落法（与 :func:`annotate_plan` 同形状），
+        # **不进 LLM**；判不了的照旧进语义审计。
+        #
+        # 规则出错**静默回落**：抛异常就当它没命中，这条 VP 照旧走 LLM ——
+        # 一条新规则出错绝不能变成新的阻断源。
+        candidates: List[Dict[str, Any]] = []
         findings: List[Dict[str, Any]] = []
+        for vp in points:
+            if not isinstance(vp, dict) or is_final_gate(vp):
+                continue
+            command = vp.get("test_command")
+            try:
+                violations = self._static_command_violations(
+                    command, self.project_dir,
+                )
+            except Exception as exc:  # noqa: BLE001 — a broken rule is no verdict
+                logger.warning(
+                    "[Verification] the static command rules raised for %s "
+                    "(%s: %s); the command goes to the semantic audit",
+                    vp.get("id"), type(exc).__name__, exc,
+                )
+                violations = []
+            if violations:
+                vp["command_guard"] = {"violations": violations}
+                findings.append({
+                    "id": vp.get("id"),
+                    "title": vp.get("title"),
+                    "test_command": vp.get("test_command"),
+                    "violations": [item["code"] for item in violations],
+                })
+                continue
+            if _needs_semantic_review(command):
+                candidates.append(vp)
+        if not candidates:
+            return findings
+
         for start in range(0, len(candidates), self._SEMANTIC_AUDIT_BATCH):
             findings.extend(
                 self._audit_command_batch(
@@ -25390,6 +25789,9 @@ class Orchestrator:
                             files=list(entry.get("files") or []),
                         ),
                         head_sha=head,
+                        verdict_source=str(
+                            entry.get("verdict_source") or ""
+                        ) or merge_audit.VERDICT_SOURCE_AGENT,
                     )
                     # 2026-12-27: same reason as the auto-pass branch —
                     # a conclusion that is only written when the whole
@@ -25412,6 +25814,9 @@ class Orchestrator:
                         ),
                         reason=merge_audit.REASON_REVIEW_FAILED,
                         head_sha=head,
+                        verdict_source=str(
+                            entry.get("verdict_source") or ""
+                        ) or merge_audit.VERDICT_SOURCE_AGENT,
                     )
                     merge_audit.save_record(plan_dir, {"merges": entries})
                     blocked = self._merge_audit_block_from_entry(
@@ -25420,6 +25825,94 @@ class Orchestrator:
                     if blocked is not None:
                         return blocked
                     continue
+
+            # 2027-01-02 (P1-2): **固定代码先判一遍**。
+            #
+            # 「固定代码能判的就别起 LLM，判不了的才升给 LLM」—— 三个 blob
+            # 已经能说死的情形（结果回退成 base、路径整个没了、结果恰好就是
+            # git 自己的三方合并）不必再问模型；问不到的才问。
+            #
+            # 规则出错**静默回落**：抛异常就当它一条都没判出来，全部照旧问
+            # 模型 —— 一条新规则出错绝不能变成新的阻断源。
+            try:
+                mechanical = merge_audit.mechanical_review(audit, project_dir)
+            except Exception as exc:  # noqa: BLE001 — a broken rule is no verdict
+                logger.warning(
+                    "[merge_audit] the mechanical review raised for %s "
+                    "(%s: %s); every flagged path goes to the agent",
+                    merge_sha, type(exc).__name__, exc,
+                )
+                mechanical = []
+            decided_paths = {item.path for item in mechanical}
+            remaining = [
+                item for item in flagged if item.path not in decided_paths
+            ]
+
+            if not remaining:
+                # Every flagged path is decided by fixed code: **no model
+                # is asked at all**, and the event says so — a merge that
+                # costs no model time must not look like one that did.
+                verdict = merge_audit.mechanical_verdict(mechanical)
+                self._merge_audit_log(
+                    "merge_audit_agent_skipped_mechanical",
+                    {
+                        "merge_sha": merge_sha,
+                        "head": head,
+                        "paths": [item.path for item in mechanical],
+                        "verdict": verdict.verdict,
+                        "summary": verdict.summary,
+                    },
+                )
+                if verdict.passed:
+                    entries[merge_sha] = merge_audit.merge_entry(
+                        audit,
+                        merge_audit.STATUS_REVIEW_PASSED,
+                        flagged=flagged,
+                        verdict=verdict,
+                        head_sha=head,
+                        mechanical=mechanical,
+                        verdict_source=merge_audit.VERDICT_SOURCE_MECHANICAL,
+                    )
+                    self._merge_audit_log(
+                        "merge_audit_passed",
+                        {
+                            "merge_sha": merge_sha,
+                            "base": audit.base,
+                            "head": head,
+                            "files": [item.path for item in flagged],
+                            "summary": verdict.summary,
+                        },
+                    )
+                    merge_audit.save_record(plan_dir, {"merges": entries})
+                    continue
+
+                entries[merge_sha] = merge_audit.merge_entry(
+                    audit,
+                    merge_audit.STATUS_REVIEW_FAILED,
+                    flagged=flagged,
+                    verdict=verdict,
+                    reason=merge_audit.REASON_REVIEW_FAILED,
+                    head_sha=head,
+                    mechanical=mechanical,
+                    verdict_source=merge_audit.VERDICT_SOURCE_MECHANICAL,
+                )
+                merge_audit.save_record(plan_dir, {"merges": entries})
+                self._merge_audit_log(
+                    "merge_audit_failed",
+                    {
+                        "merge_sha": merge_sha,
+                        "base": audit.base,
+                        "head": head,
+                        "files": [item.path for item in flagged],
+                        "summary": verdict.summary,
+                    },
+                )
+                blocked = self._merge_audit_block_from_entry(
+                    entries[merge_sha], project_dir, plan_dir, head,
+                )
+                if blocked is not None:
+                    return blocked
+                continue
 
             # 2026-12-27: the audit says it STARTED before it asks the
             # model.  The asking is the slow part — a round spent
@@ -25443,11 +25936,14 @@ class Orchestrator:
                 {
                     "merge_sha": merge_sha,
                     "head": head,
-                    "flagged_count": len(flagged),
+                    "flagged_count": len(remaining),
+                    "mechanical_count": len(mechanical),
                 },
             )
 
-            verdict, error = self._merge_audit_ask(audit, project_dir)
+            verdict, error = self._merge_audit_ask(
+                audit, project_dir, flagged=remaining,
+            )
             if verdict is None:
                 # The auditor could not be reached, or never answered in
                 # the shape the contract demands.  Fail closed.
@@ -25466,6 +25962,7 @@ class Orchestrator:
                     flagged=flagged,
                     reason=merge_audit.REASON_AUDITOR_UNAVAILABLE,
                     head_sha=head,
+                    mechanical=mechanical,
                 )
                 merge_audit.save_record(plan_dir, {"merges": entries})
                 return self._build_merge_audit_blocked_report(
@@ -25477,6 +25974,15 @@ class Orchestrator:
                     flagged_paths=[item.path for item in flagged],
                 )
 
+            # 2027-01-02: the fixed code's findings and the agent's answer
+            # are put back together — they cover **different** paths, and
+            # the conclusion is the strict one of the two (fail-closed).
+            verdict = merge_audit.merge_verdicts(mechanical, verdict)
+            verdict_source = (
+                merge_audit.VERDICT_SOURCE_MIXED if mechanical
+                else merge_audit.VERDICT_SOURCE_AGENT
+            )
+
             if verdict.passed:
                 entries[merge_sha] = merge_audit.merge_entry(
                     audit,
@@ -25484,6 +25990,8 @@ class Orchestrator:
                     flagged=flagged,
                     verdict=verdict,
                     head_sha=head,
+                    mechanical=mechanical,
+                    verdict_source=verdict_source,
                 )
                 self._merge_audit_log(
                     "merge_audit_passed",
@@ -25514,6 +26022,8 @@ class Orchestrator:
                 verdict=verdict,
                 reason=merge_audit.REASON_REVIEW_FAILED,
                 head_sha=head,
+                mechanical=mechanical,
+                verdict_source=verdict_source,
             )
             merge_audit.save_record(plan_dir, {"merges": entries})
             self._merge_audit_log(
@@ -25540,7 +26050,7 @@ class Orchestrator:
         return None
 
     def _merge_audit_ask(
-        self, audit: Any, project_dir: Any,
+        self, audit: Any, project_dir: Any, flagged: Any = None,
     ) -> Tuple[Optional[Any], str]:
         """Ask the auditor about one merge; return ``(verdict, error)``.
 
@@ -25549,13 +26059,25 @@ class Orchestrator:
         ``error`` says which.  The re-ask carries the reason the last
         answer was rejected: a model told *what* was wrong fixes it; a
         model asked again with no explanation repeats it.
+
+        ``flagged`` names the paths the auditor is asked about — the
+        paths the fixed code did **not** already decide (2027-01-02).  It
+        defaults to every flagged path, and the contract the answer is
+        checked against is the contract of **these** paths: the auditor
+        is never asked about a path the framework has already answered,
+        and it is never expected to answer about one.
         """
+        review_paths = list(
+            getattr(audit, "flagged", []) if flagged is None else flagged
+        )
         try:
-            prompt = merge_audit.build_review_prompt(audit, project_dir)
+            prompt = merge_audit.build_review_prompt(
+                audit, project_dir, flagged=review_paths,
+            )
         except Exception as exc:  # noqa: BLE001 — a broken prompt is no verdict
             return None, f"the review prompt could not be built: {exc}"
 
-        flagged_paths = [item.path for item in audit.flagged]
+        flagged_paths = [item.path for item in review_paths]
         last_error = ""
         # 2026-12-29: the auditor now runs in a session that is pinned
         # and recorded **before** the dispatch goes out, and the audit is
