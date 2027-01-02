@@ -77,6 +77,16 @@ class SubagentConfig:
                           user's existing Claude Code configuration is
                           already the answer, and anything written here
                           would outrank it. Hooks are unaffected.
+        bash_guard_command:
+                          The command of a ``PreToolUse`` hook that
+                          matches **Bash** and refuses ``pkill`` /
+                          ``killall`` — the shared shell guard (see
+                          :mod:`shell_guard`). Set when the caller wants
+                          that refusal in front of this sub-agent; the
+                          entry is emitted **before** the ``hook_scripts``
+                          entries, because a refusal is worth more than
+                          the instrumentation that runs beside it.
+                          ``None`` (the default) writes no such entry.
         defer_provider_config:
                           When True, this file carries hooks (and the
                           hook-correlation key) but no provider endpoint
@@ -107,6 +117,7 @@ class SubagentConfig:
     task_summary: str = ''
     inherit_env: bool = False
     defer_provider_config: bool = False
+    bash_guard_command: Optional[str] = None
 
     def __post_init__(self) -> None:
         # Defensive: callers may pass None for model_env; treat as an
@@ -283,23 +294,50 @@ class SubagentConfig:
         ``stdin_extra`` so the hook can read them off its stdin payload
         (decision 4 pass-through contract).
 
+        ``bash_guard_command``, when set, becomes an extra ``PreToolUse``
+        entry whose matcher is ``Bash`` — the shared shell guard. It is
+        written before the ``hook_scripts`` entries.
+
         Returns:
             dict suitable for the ``hooks`` key of a Claude Code
             ``settings.json``. Empty ``{}`` when ``hook_scripts`` is
-            empty.
+            empty and no guard command is set.
         """
         hooks: Dict[str, list] = {}
         pre_cmds = [str(p) for p in self.hook_scripts if 'pre' in p.name]
         post_cmds = [str(p) for p in self.hook_scripts if 'post' in p.name]
 
-        if pre_cmds:
+        # The Bash guard comes FIRST, before the activity-log hooks.
+        #
+        # It is a refusal, not instrumentation: the other entries record
+        # what the sub-agent did, and a command the guard turns away never
+        # happened. Putting the refusal first means the guard's decision
+        # is not behind an entry whose own failure could swallow it.
+        #
+        # It is a separate field rather than another entry in
+        # ``hook_scripts`` because that list is routed by FILENAME
+        # (``'pre' in p.name`` -> PreToolUse, ``'post' in p.name`` ->
+        # PostToolUse), and the guard is neither: a script named
+        # ``shell_guard.py`` would match neither branch and be dropped
+        # from the payload without a word. The matcher is ``Bash``, not
+        # ``*``, so the guard is not handed payloads that carry no
+        # ``command`` at all.
+        if self.bash_guard_command:
             hooks['PreToolUse'] = [
+                {
+                    'matcher': 'Bash',
+                    'hooks': [{'type': 'command', 'command': self.bash_guard_command}],
+                }
+            ]
+
+        if pre_cmds:
+            hooks.setdefault('PreToolUse', []).extend(
                 {
                     'matcher': '*',
                     'hooks': [{'type': 'command', 'command': cmd}],
                 }
                 for cmd in pre_cmds
-            ]
+            )
         if post_cmds:
             post_entries = []
             for cmd in post_cmds:

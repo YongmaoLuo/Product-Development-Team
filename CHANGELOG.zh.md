@@ -11,6 +11,32 @@
 
 ### 新增
 
+- **一份共享的 `pkill` / `killall` 守卫，装到每一个能跑 Bash 的 agent 面上
+  （`backend/coding_tool_hooks/shell_guard.py`、`backend/shell_guard.py`）。**
+  `pkill` 与 `killall` 是**按模式 / 按名字**选进程的：它们不问这个进程是谁起的，
+  于是宿主上每个命中的进程都收到信号。最锋利的那一处是**结尾多出来的那个开关** ——
+  `pkill` 接的是**若干个** pattern，所以 `pkill -f "<pattern>" -f` 里第二个 `-f`
+  会被读成**第二个 pattern**，而 pattern `-f` 匹配的是所有命令行里含 "-f" 的东西
+  —— 浏览器 helper、媒体工具，以及机器上别的每一个 CLI worker。
+  **现在这条规则只有一份。** `backend/coding_tool_hooks/shell_guard.py` 装着唯一的
+  拒绝逻辑：一个只依赖标准库的脚本，从 stdin 读钩子 payload，把 `pkill` /
+  `killall` 当**词**匹配，命中就在 stderr 写一句可读的理由并 **exit 2**，不命中
+  **exit 0**。`backend/shell_guard.py` 是唯一说明「这个脚本在哪、用什么命令跑」
+  的地方。
+  **四个面都指向它。** 执行子代理（`backend/agent.py`）—— 它原来**根本没有**
+  守卫：那两个钩子脚本只记录子代理干了什么，不拒绝任何东西。验证子代理
+  （`backend/verification_subagent.py`）—— 它内联的那份规则没有了，行为不变。
+  coding tool 的交互会话（`backend/coding_tool.py`）：planner、refiner 与各类
+  生成器，原来只有 `Edit|Write` 守卫，没有 `Bash` 守卫。还有用户级的
+  `~/.claude/settings.json`，覆盖那些跑在本仓库之外的 Claude Code 会话。
+  **执行子代理的钩子现在在任何目录下都找得到。** 那两个脚本原来用的是**相对**
+  路径，而这个子代理的工作目录是任务自己的私有工作区 —— 于是路径落到一个里面
+  没有 `backend/` 的目录上，钩子以 exit 127 死掉；而 Claude Code 把 exit 127
+  报成**非阻断**错误：子代理接着跑，只是身上一个钩子都没有，而且没有任何东西
+  会说出来。现在两个脚本都由绝对路径指名，从模块自己所在的目录解析，守卫在那个
+  工作区里也照样拒绝 `pkill`。
+  拒绝理由会说明该怎么做：先找出 PID，再 `kill <pid>`。
+
 - **每个 LLM 子 agent 的 system 提示现在都带着同一份「效率要求」，仓库还能在
   它之上声明自己的规矩（`backend/agent_efficiency_rules.py`、
   `backend/pdt_requirements.py`、`docs/development/agent-shared-rules.md`）。**

@@ -54,6 +54,11 @@ import claude_sandbox
 # ``server`` lazily *inside* a function, so a top-level import here carries
 # no cycle risk even though ``server`` imports this module.
 import pdt_requirements
+# 2027-01-02 — the shared shell guard: one implementation of the
+# ``pkill`` / ``killall`` refusal, wired into every agent surface that can
+# run Bash.  Dependency-free (stdlib only), so a top-level import carries
+# no cycle risk.
+import shell_guard
 # Capacity gating for scene-routed dispatch (2026-09-17). This module is
 # dependency-free (stdlib only), so a top-level import carries no cycle
 # risk — unlike ``provider_routing`` / ``provider_order``, which pull in
@@ -6120,6 +6125,25 @@ class ClaudeCodingTool(CodingTool):
                     "matcher": "Edit|Write",
                     "hooks": [guard_hook],
                 })
+            # The shared shell guard — refuses `pkill` / `killall`.
+            #
+            # The Edit|Write guard above refuses a write that leaves the
+            # project's own tree. This one refuses a command that stops
+            # processes **by pattern or by name**: `pkill -f "<pattern>"`
+            # and `killall` signal every process on the host that
+            # matches, not only the one the caller meant. The trailing
+            # flag is the sharp edge — `pkill` takes several patterns,
+            # so `pkill -f "<pattern>" -f` reads the second `-f` as a
+            # second *pattern*, and the pattern `-f` matches every
+            # command line on the host that contains "-f".
+            #
+            # It goes here, next to the Edit|Write guard, because this
+            # is the place the ``--settings`` payload is completed — and
+            # these interactive sessions (planner, refiner, the
+            # generators) write their own payload, so they had no Bash
+            # guard of their own. The command is absolute, so it does
+            # not matter which directory the sub-agent runs in.
+            shell_guard.install_into(settings_data)
 
         # Provider selection — single source of truth (only _run_claude_interactive
         # remains in this codebase). Kept inline rather than extracted because

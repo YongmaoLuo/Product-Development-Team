@@ -12,6 +12,42 @@ and this project adheres to
 
 ### Added
 
+- **One shared `pkill` / `killall` guard, wired into every agent surface that
+  can run Bash (`backend/coding_tool_hooks/shell_guard.py`,
+  `backend/shell_guard.py`).**
+  `pkill` and `killall` select processes **by pattern or by name**. They do
+  not ask who started the process, so every matching process on the host
+  receives the signal. The sharp edge is the trailing flag: `pkill` takes
+  several patterns, so `pkill -f "<pattern>" -f` reads the second `-f` as a
+  **second pattern**, and the pattern `-f` matches every command line that
+  contains "-f" — the browser helpers, the media tools and the CLI workers
+  of every other job on the machine.
+  **The rule now exists once.** `backend/coding_tool_hooks/shell_guard.py`
+  holds the only copy of the refusal: a standard-library script that reads
+  the hook payload from stdin, matches `pkill` / `killall` as a word, exits
+  **2** with a readable reason on stderr, and exits **0** otherwise.
+  `backend/shell_guard.py` is the one place that says where that script
+  lives and what command runs it.
+  **Four surfaces point at it.** The execution sub-agent
+  (`backend/agent.py`) — which had **no** guard at all, because its two hook
+  scripts only record what the sub-agent did and refuse nothing. The
+  verification sub-agent (`backend/verification_subagent.py`) — whose inline
+  copy of the rule is gone, and whose behaviour is unchanged. The coding
+  tool's interactive sessions (`backend/coding_tool.py`): the planner, the
+  refiner and the generators, which carried an `Edit|Write` guard and no
+  `Bash` guard. And the user-level `~/.claude/settings.json`, which covers
+  the Claude Code sessions that run outside this repository.
+  **The execution sub-agent's hooks now resolve from anywhere.** Its two hook
+  scripts were named by **relative** path, and that sub-agent runs with the
+  task's private workspace as its working directory — so the paths resolved
+  against a directory that has no `backend/` in it. The hooks died with exit
+  127, which Claude Code reports as a *non-blocking* error: the sub-agent
+  carried on with no hook at all, and nothing said so. Both scripts are now
+  named by absolute path, resolved from the module's own directory, and the
+  guard refuses `pkill` from that workspace like anywhere else.
+  The refusal says what to do instead: discover the PID first, then
+  `kill <pid>`.
+
 - **Every LLM sub-agent now carries the same 「效率要求」, and the repository
   can declare rules of its own on top of it
   (`backend/agent_efficiency_rules.py`, `backend/pdt_requirements.py`,
