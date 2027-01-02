@@ -168,6 +168,10 @@ from file_lock_protocol import (
     socket_path,
 )
 from task_repository import TaskRepository, ConflictError, ValidationError
+# The shared shell guard — one implementation of the ``pkill`` / ``killall``
+# refusal, wired into every agent surface that can run Bash.  See
+# :mod:`shell_guard`.
+import shell_guard
 from plan_sessions import (
     load_session_id,
     persist_session,
@@ -233,6 +237,23 @@ _capacity_wait_clock = time.monotonic
 #: execution brief and the verification brief would then name different
 #: files and work from different versions of the same facts.
 _context_pack_lock = threading.Lock()
+
+#: The activity-log hook scripts of the execution sub-agent.
+#:
+#: **Absolute**, and that is the whole reason they are not the relative
+#: paths they used to be (``backend/coding_tool_hooks/pre_tool_use.sh``).
+#:
+#: The execution sub-agent runs with the task's own private workspace as
+#: its working directory (``plans/<id>/.pdt/task_ws/<task>-<attempt>``),
+#: so a relative hook path resolved against that working directory names
+#: a file that is not there.  The hook died with exit 127 and Claude Code
+#: reported it as a *non-blocking* error, so the sub-agent carried on with
+#: no hook at all — silently, because a missing hook is not a failure.
+#:
+#: The path is resolved from THIS file's own directory, so it keeps
+#: pointing at the right scripts whichever checkout (or worktree) the
+#: backend runs from.
+_HOOK_SCRIPTS_DIR = Path(__file__).resolve().parent / "coding_tool_hooks"
 
 
 #: The attempt in flight in THIS thread.
@@ -17788,8 +17809,8 @@ def autonomous_coding(
         )
 
         hook_scripts = [
-            Path("backend/coding_tool_hooks/pre_tool_use.sh"),
-            Path("backend/coding_tool_hooks/post_tool_use.sh"),
+            _HOOK_SCRIPTS_DIR / "pre_tool_use.sh",
+            _HOOK_SCRIPTS_DIR / "post_tool_use.sh",
         ]
 
         subagent_cfg = SubagentConfig(
@@ -17800,6 +17821,19 @@ def autonomous_coding(
             # 2026-09-13: no model_map here — model env comes from the
             # CC Switch provider row via the dispatch walk.
             hook_scripts=hook_scripts,
+            # The shared shell guard, in front of the activity-log hooks.
+            #
+            # The execution sub-agent had NO pkill/killall guard at all,
+            # and the two hook scripts above are instrumentation only —
+            # they record what the sub-agent did, they refuse nothing.
+            # So a task could run `pkill -f "<pattern>" -f` and signal
+            # every process on the host whose command line contained
+            # "-f": the trailing "-f" is a second *pattern* to pkill,
+            # not a flag, and the pattern "-f" matches almost anything.
+            #
+            # The command is absolute, so it resolves the same way from
+            # the task workspace as from anywhere else.
+            bash_guard_command=shell_guard.guard_command(),
             task_type=os.environ.get("PDT_TASK_TYPE", "general"),
             task_summary=requirement or "",
             # Inherit mode: the settings file carries hooks and nothing

@@ -81,6 +81,11 @@ from capacity_wait import QuotaWaitExhausted
 # ``agent_efficiency_rules`` 里定义一次。验证子代理的每一份 system 提示
 # （``_TEMPLATES`` 的五个方法 + 卡住后的判决归纳器）都经它挂上这条要求。
 from agent_efficiency_rules import apply as apply_efficiency_requirements
+# 2027-01-02: 全仓共享的 shell 护栏 —— ``pkill`` / ``killall`` 的拒绝逻辑
+# 只有一份实现（``backend/coding_tool_hooks/shell_guard.py``），执行子代理、
+# coding tool、用户级 settings 都指向它。本模块原来内联了一份
+# ``python3 -c`` 表达式；行为不变，定义不再有第二处。
+import shell_guard
 # 2026-12-25（VP attempt 续跑）：一次 attempt 的会话 id 记在计划的侧车
 # ``.pdt-sessions.json`` 里，被中断的 attempt 因此能在下一个进程里接着
 # 自己的上下文跑。跟先例同一个侧车、同一套「降级不报错」规矩
@@ -5457,12 +5462,18 @@ _BASIC_FORCE_PUSH_MAIN_BLOCK = (
     "and re.search(r'\\bmain\\b',c) else 0)\""
 )
 
-_BASIC_PKILL_KILLALL_BLOCK = (
-    "python3 -c "
-    "\"import json,sys,re;d=json.load(sys.stdin);"
-    "c=d.get('tool_input',{}).get('command','');"
-    "sys.exit(2 if re.search(r'\\bpkill\\b|\\bkillall\\b',c) else 0)\""
-)
+#: The command that refuses ``pkill`` / ``killall``.
+#:
+#: One implementation, shared with every other agent surface that can run
+#: Bash: the script is ``backend/coding_tool_hooks/shell_guard.py`` and
+#: its absolute path is resolved from THIS file's own directory, so the
+#: command keeps pointing at the right script whichever checkout (or
+#: worktree) the backend runs from.
+#:
+#: It used to be an inline ``python3 -c`` expression. The behaviour is the
+#: same — the same pattern, the same exit codes — and the definition now
+#: lives in one place instead of one place per surface.
+_PKILL_KILLALL_GUARD_COMMAND = shell_guard.guard_command()
 
 _EXT_PLANS_DELETE_BLOCK = (
     "python3 -c "
@@ -5572,7 +5583,7 @@ _HOOK_RULES: Tuple[Dict[str, str], ...] = (
     {
         "matcher": "Bash",
         "name": "pkill_killall_block",
-        "command": _BASIC_PKILL_KILLALL_BLOCK,
+        "command": _PKILL_KILLALL_GUARD_COMMAND,
     },
     # Extended 3 — this project's own guards
     {

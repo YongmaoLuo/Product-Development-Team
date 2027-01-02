@@ -500,3 +500,120 @@ def test_subagent_config_task_type_set(
         )
     finally:
         _cleanup_captured(captured)
+
+
+# ---------------------------------------------------------------------------
+# The shell guard — the execution sub-agent's share of it
+# ---------------------------------------------------------------------------
+
+
+def test_hook_script_paths_are_absolute(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The hook scripts are named by ABSOLUTE path.
+
+    The execution sub-agent runs with the task's private workspace as
+    its working directory (``plans/<id>/.pdt/task_ws/<task>-<attempt>``),
+    so a relative hook path resolves against that directory and names a
+    file that is not there.  The hook then died with exit 127, which
+    Claude Code reports as a *non-blocking* error: the sub-agent carried
+    on with no hook at all, and nothing said so.
+
+    So this pins the two things that have to hold together: the path is
+    absolute, AND the file it names really exists.
+    """
+    captured: List[Dict[str, Any]] = []
+    try:
+        captured = _run_autonomous_coding(monkeypatch, tmp_path)
+        assert len(captured) == 1
+        hook_scripts = captured[0]["kwargs"].get("hook_scripts", [])
+        assert hook_scripts, "no hook scripts were passed at all"
+        for script in hook_scripts:
+            path = Path(str(script))
+            assert path.is_absolute(), (
+                f"hook script {str(script)!r} is not absolute — it would be "
+                f"resolved against the sub-agent's working directory"
+            )
+            assert path.is_file(), (
+                f"hook script {str(script)!r} does not exist on disk"
+            )
+    finally:
+        _cleanup_captured(captured)
+
+
+def test_subagent_config_carries_the_shell_guard(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The execution sub-agent's settings carry the Bash guard.
+
+    It used to carry none: the two hook scripts are instrumentation
+    (they record what the sub-agent did), and neither of them refuses
+    anything.  So a task could run ``pkill -f "<pattern>" -f`` and
+    signal every process on the host whose command line contained
+    "-f".
+
+    The guard is asserted through the settings payload the sub-agent
+    actually runs with, and the command is asserted to name the shared
+    script by absolute path — a relative one would resolve against the
+    task workspace and find nothing.
+    """
+    from shell_guard import guard_script_path
+
+    captured: List[Dict[str, Any]] = []
+    try:
+        captured = _run_autonomous_coding(monkeypatch, tmp_path)
+        assert len(captured) == 1
+        instance = captured[0]["instance"]
+
+        payload = instance.to_settings_dict()
+        pre_tool_use = payload.get("hooks", {}).get("PreToolUse", [])
+        bash_commands = [
+            hook["command"]
+            for entry in pre_tool_use
+            if entry.get("matcher") == "Bash"
+            for hook in entry.get("hooks", [])
+        ]
+        assert bash_commands, (
+            "the execution sub-agent's settings carry no Bash hook: "
+            f"{payload.get('hooks')!r}"
+        )
+        script = str(guard_script_path())
+        assert any(script in command for command in bash_commands), (
+            f"no Bash hook points at the shared guard script {script!r}: "
+            f"{bash_commands!r}"
+        )
+    finally:
+        _cleanup_captured(captured)
+
+
+def test_the_shell_guard_blocks_from_the_task_workspace(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The guard refuses ``pkill`` even when the cwd is the task workspace.
+
+    This is the regression the whole change exists for: the guard has to
+    work from a directory that is not the repository, because that is
+    where the execution sub-agent runs.
+    """
+    import subprocess
+
+    from shell_guard import guard_command
+
+    workspace = tmp_path / "plans" / "a-plan" / ".pdt" / "task_ws" / "task-1"
+    workspace.mkdir(parents=True)
+
+    payload = json.dumps({"tool_input": {"command": 'pkill -f "x" -f'}})
+    completed = subprocess.run(
+        guard_command(),
+        shell=True,
+        input=payload,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=str(workspace),
+    )
+    assert completed.returncode == 2, (
+        f"the guard did not refuse the command from the task workspace: "
+        f"exit={completed.returncode} stderr={completed.stderr!r}"
+    )
+    assert completed.stderr.strip(), "the refusal lost its reason"
