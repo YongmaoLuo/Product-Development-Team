@@ -11,6 +11,22 @@
 
 ### 新增
 
+- **报告自报复用率
+  （`backend/verification_reuse_preflight.py`、
+  `backend/verification_persistence.py`、`backend/verification_report_md.py`）。**
+  复用预检在每轮开工时判一次：这一轮复用上一轮的哪些结论、哪些重跑、为什么。判定的
+  结果落在账本（`plan_verification.progress_state["reuse"]`）与轮次日志里 —— 但
+  **报告自己一个字都不说**，于是「复用有没有生效」从纸上看不出来：一条都没复用的那一轮，
+  与全都复用的那一轮，长得一模一样。
+  **现在每份报告都带一个顶层 `reuse_preflight` 块** —— 这一轮自己的计数、复用率
+  （`reused / (total - already_concluded)`，三位小数）、前五条理由，以及一个「复用率低于
+  一半」的 `low_reuse` 标志。派生的 Markdown 视图多一节「复用预检」，同样的数，复用率低
+  时**明说**。
+  **一个字都不编。** 这一块就是账本那份判定，原样抄过来：计数照抄，复用率的分母为 0 时
+  是 `null`，这一轮没有判定就**不带这一块** —— 编出来的 0 会被读成「这一轮一条都没复用」，
+  而真相是「不知道」。属于**别的**一轮的判定也不是这一轮的，不报。
+  复用的**语义**一个字都没改：判定还是执行器做的，这里只把**已经判好的**结果抄进报告。
+
 - **两个卡片窗口都显示另一半的状态
   （`backend/notifications/cards.py`、`backend/notifications/feishu_notifier.py`）。**
   验证窗口带着执行侧 —— 任务进度条、最近完成的任务、失败的任务 —— 而执行窗口关于上一

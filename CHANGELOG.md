@@ -12,6 +12,31 @@ and this project adheres to
 
 ### Added
 
+- **The report says its own reuse rate
+  (`backend/verification_reuse_preflight.py`,
+  `backend/verification_persistence.py`, `backend/verification_report_md.py`).**
+  The reuse preflight judges, at the start of every round, which of the
+  previous round's conclusions this round takes and which ones it runs
+  again. The judgement landed in the ledger
+  (`plan_verification.progress_state["reuse"]`) and in the round log — but
+  the **report itself said nothing**, so a report could not tell whether
+  reuse had worked: a round that reused nothing and a round that reused
+  everything looked the same on paper.
+  **Every report now carries a top-level `reuse_preflight` block** — the
+  round's own counts, the reuse rate
+  (`reused / (total - already_concluded)`, three decimals), the top five
+  reasons, and a `low_reuse` flag for a rate below one half. The derived
+  Markdown view grows a 「复用预检」 section with the same numbers, and says
+  so in words when the rate is low.
+  **Nothing is invented.** The block is the ledger's judgement, copied: the
+  counts are copied as they are, the rate is `null` when its denominator is
+  zero, and a round with no judgement carries no block at all — a made-up
+  zero reads as "this round reused nothing" when the truth is "nobody
+  knows". A judgement that belongs to another round is not this round's, so
+  it is not reported either.
+  The reuse **semantics** are untouched: the judgement is still the
+  executor's, and only the already-made result is copied into the report.
+
 - **The card shows the other half's state in both card windows
   (`backend/notifications/cards.py`, `backend/notifications/feishu_notifier.py`).**
   The verification window carried the execution side — the task bar, the

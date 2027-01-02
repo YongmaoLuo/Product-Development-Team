@@ -58,6 +58,11 @@ from verification_report_md import (
     is_test_mode_cost_skip,
     render as render_markdown,
 )
+from verification_reuse_preflight import (
+    REUSE_PREFLIGHT_FIELD,
+    build_reuse_preflight_block,
+    reuse_preflight_for_round,
+)
 
 
 def _repair_record_contradiction(status: Any, commit_sha: Any) -> str:
@@ -576,6 +581,20 @@ class VerificationPersistenceManager:
         report_data["repair_records"] = self._build_repair_records(report_data)
         self._surface_repair_contradictions(report_data)
 
+        # 2027-01-02（token-opt-2 第 4 步）：这一轮的**复用预检结果**随报告
+        # 落盘 —— 报告自己就能自检复用率（「这一轮复用了多少、为什么没复用」、
+        # 复用率低不低），不用去翻账本或轮次日志。
+        #
+        # 这一块**只认账本**。报告正文是 LLM 往返的产物，它可以编一个
+        # ``reuse_preflight`` 出来，而读者分不出真假。所以落盘时一律以账本
+        # 为准：账本有就写（覆盖报告自带的那个），账本没有就**不写** ——
+        # 报告自带的那个也删掉，因为不可得时不编造。
+        reuse_preflight = self._reuse_preflight_from_ledger()
+        if reuse_preflight is None:
+            report_data.pop(REUSE_PREFLIGHT_FIELD, None)
+        else:
+            report_data[REUSE_PREFLIGHT_FIELD] = reuse_preflight
+
         # Add metadata about referenced files
         report_data["_metadata"] = {
             "current_round": self._current_round,
@@ -871,6 +890,55 @@ class VerificationPersistenceManager:
         tasks = self._plan_tasks_from_state_db()
         tasks.extend(self._plan_tasks_from_tasks_json())
         return tasks
+
+    def _reuse_preflight_from_ledger(self) -> Optional[Dict[str, Any]]:
+        """这一轮的复用预检结果 —— 从**账本**读。
+
+        复用预检的判定由执行器在每轮开工时做出（``VerificationExecutor.
+        _run_reuse_preflight``），落在账本的 ``progress_state["reuse"]`` 里。
+        报告是这一轮结束的产物，读的就是这一轮判出来的那一份。
+
+        **读不出来就不写**：账本里没有判断（这一轮还没判、判定写不进账本、
+        库读不开），报告里就不该有这一块 —— 凭空补出来的 ``0`` 会让读者
+        以为「这一轮一条都没复用」，而真相是「不知道」。
+
+        轮次对不上也不写：判断**写一次就留着**，下一轮判完才被换掉，所以
+        账本里放着上一轮的判断是常态。把它当这一轮的报出去，报告就说了一件
+        假话（读侧早有同一道闸，见 ``routes.verification.
+        _reuse_for_current_round``）。
+
+        :return: 那个块；这一轮没有判断时 ``None``。
+        """
+        try:
+            from state_machine.db.connection import open as open_db
+            from state_machine.repositories.verification_repository import (
+                VerificationRepository,
+            )
+
+            db_path = resolve_state_db_path()
+            if not db_path.exists():
+                return None
+            conn = open_db(db_path)
+            try:
+                row = VerificationRepository(conn).current(self.plan_dir.name)
+            finally:
+                conn.close()
+        except Exception:
+            # Best-effort: a plan whose ledger cannot be read has no reuse
+            # judgement to report, which is not a reason to fail the report
+            # write.
+            return None
+        if not isinstance(row, dict):
+            return None
+        progress = row.get("progress_state")
+        if not isinstance(progress, dict):
+            return None
+        payload = reuse_preflight_for_round(
+            progress.get("reuse"), row.get("round"),
+        )
+        if payload is None:
+            return None
+        return build_reuse_preflight_block(payload)
 
     def _plan_tasks_from_state_db(self) -> List[Dict[str, Any]]:
         """The plan's task rows, read from ``state.db``."""
