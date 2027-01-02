@@ -5191,7 +5191,8 @@ class ClaudeCodingTool(CodingTool):
                  concurrency_tracker=None,
                  plan_mode: Optional[str] = None,
                  *,
-                 cwd: Union[str, Path]):
+                 cwd: Union[str, Path],
+                 extra_env: Optional[Dict[str, str]] = None):
         # Default: inherit from parent process env (no override).
         # Only when explicitly passed do we override the child process.
         self.model = model
@@ -5301,6 +5302,30 @@ class ClaudeCodingTool(CodingTool):
         # is stamped into the payload's ``env`` (see ``_stamp_plan_mode``)
         # so the child process runs in the mode its plan asked for.
         self.plan_mode = plan_mode
+        # extra_env: environment the caller adds to the child's.
+        #
+        # The keys ride the ``--settings`` payload, which is the channel
+        # that cannot be clobbered: at startup the CLI folds its settings
+        # scopes into ``process.env`` in the order userSettings,
+        # flagSettings, policySettings, so a value that only exists in
+        # the process environment is overwritten by whatever this
+        # machine's own ``~/.claude/settings.json`` says, and only the
+        # payload is late enough to win.  They are also put into the
+        # process environment, for the case where no payload is written
+        # at all.
+        #
+        # The values are strings, because the child reads them as
+        # strings: an environment is a mapping of names to text, and a
+        # value that is not text is a value the child cannot read.
+        #
+        # ``None`` — the default — adds nothing, so every existing caller
+        # is unaffected.  This is how the verification path arms the
+        # test-outcome ledger for a sub-agent and nothing else does.
+        self.extra_env: Dict[str, str] = {
+            str(key): str(value)
+            for key, value in (extra_env or {}).items()
+            if str(key)
+        }
         # 2026-11-10 — the wall cap for a verification query is a
         # CONSTRUCT-TIME default, not something a caller has to
         # remember to set.  It used to be applied by a helper in the
@@ -5925,6 +5950,11 @@ class ClaudeCodingTool(CodingTool):
         # settings file, hook, etc). Kept inline here as the single source
         # of truth for both query() and query_json() execution paths.
         env = os.environ.copy()
+        # The caller's own environment rides here as well as in the
+        # settings payload.  The payload is the channel that wins; this
+        # one is the fallback for a dispatch that writes no payload.
+        if self.extra_env:
+            env.update(self.extra_env)
         env["PDT_SUBAGENT_UUID"] = subagent_uuid
         env["PDT_SUBAGENT_LOG_FILE"] = subagent_log_file
         # 2026-10-29 — the working root travels with the child process.
@@ -6113,6 +6143,10 @@ class ClaudeCodingTool(CodingTool):
             # a mode its plan did not ask for.  A tool with no mode
             # writes no key at all.
             _stamp_plan_mode(settings_data, self.plan_mode)
+            # The caller's own environment rides last, so nothing stamped
+            # above can take one of its keys away.
+            if self.extra_env:
+                settings_data["env"].update(self.extra_env)
             settings_data.setdefault("hooks", {})
             settings_data["hooks"].setdefault("PreToolUse", [])
             guard_hook = _build_guard_hook()

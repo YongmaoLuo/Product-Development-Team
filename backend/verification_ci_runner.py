@@ -2104,6 +2104,40 @@ def ci_subprocess_env() -> Dict[str, str]:
     return env
 
 
+def test_outcome_ledger_env(
+    plan_dir: Optional[Path], project_dir: Optional[Path]
+) -> Dict[str, str]:
+    """The environment that lets a gate that runs here reuse this plan's passes.
+
+    A verification plan runs the same tests more than once.  When the
+    gate runs on this machine, the plan's ledger remembers what passed
+    on this tree, and the gate skips those tests instead of running
+    them again — and records what it runs, so the next gate does not
+    have to run it either.
+
+    The ledger lives under the plan directory and never inside the tree
+    under test, and the pytest plugin that reads it is copied into the
+    plan directory as well and reached through ``PYTHONPATH``.  The
+    remote gate is not affected: it pushes to the cloud, where there is
+    no local pytest process and no ledger to read.
+
+    Empty when the ledger cannot be armed — no plan, no tree, a tree
+    that is not a git checkout.  An empty environment means the gate
+    behaves exactly as it did before the ledger existed.
+
+    The import is inside the function on purpose: the ledger is a
+    seam, and a runner that cannot arm it must still run its gate.
+    """
+    if plan_dir is None or project_dir is None:
+        return {}
+    try:
+        from verification_test_outcome_ledger import ledger_env
+
+        return ledger_env(plan_dir, project_dir, source="ci")
+    except Exception:  # noqa: BLE001 - the ledger never fails a gate
+        return {}
+
+
 # ---------------------------------------------------------------------------
 # The host's timing verdict
 # ---------------------------------------------------------------------------
@@ -3354,6 +3388,20 @@ def run_ci_verification(
     # gate is gone.
     registry_dir, registry = _spawn_registry()
     gate_env = ci_subprocess_env()
+    # 2027-01-02: the plan's test-outcome ledger.  A gate that runs
+    # pytest locally can skip the tests this plan already ran and
+    # passed on this tree, and it records what it runs so the next
+    # gate does not have to run it again.  The variables ride the
+    # gate's environment, which is where the pytest process the gate
+    # starts reads them from.
+    #
+    # The gate that runs on the machine is not the only gate: the remote
+    # one pushes to the cloud, where there is no local pytest process
+    # and no ledger to read, and the extra variables are simply
+    # ignored there.  Nothing about the remote gate is changed.
+    ledger_env = test_outcome_ledger_env(plan_dir, project_dir)
+    if ledger_env:
+        gate_env.update(ledger_env)
     gate_env["PDT_SPAWN_REGISTRY"] = str(registry)
     # 2026-11-05: the gate entry used to have to create the venv
     # itself, and the way it did that was a ``ln -sfn`` shell hack
