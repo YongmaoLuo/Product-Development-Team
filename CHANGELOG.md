@@ -12,6 +12,49 @@ and this project adheres to
 
 ### Added
 
+- **Every LLM sub-agent now carries the same 「效率要求」, and the repository
+  can declare rules of its own on top of it
+  (`backend/agent_efficiency_rules.py`, `backend/pdt_requirements.py`,
+  `docs/development/agent-shared-rules.md`).**
+  The rules were written into each sub-agent's system prompt separately: the
+  verification sub-agent (`backend/verification_subagent.py`), the plan
+  translator (`backend/verification_plan_translator.py`), the split planner
+  (`backend/verification_split_llm.py`), the PRD / architecture / test-design
+  generators, the repair generator, the merge audit, the preflight review, the
+  interviewer, and the coding tool's planner / executor / refiner prompts.
+  Written N times they drift — a rule changed in one place leaves the others
+  saying something else, and a model that reads two versions of a rule behaves
+  in two ways.
+  **The text now exists once, and one place assembles it.**
+  `backend/agent_efficiency_rules.py` holds the only copy
+  (`EFFICIENCY_REQUIREMENTS`) and the only assembly point (`apply`); the
+  fourteen modules call the assembly point and write no text of their own —
+  25 call sites in all. The requirement is appended at the **end** of the
+  system prompt, because the instructions a model reads last weigh more (the
+  same reason the JSON output contract sits last in `backend/llm_prompts.py`),
+  and the assembly is idempotent: a prompt that already carries the heading
+  comes back unchanged, so assembling twice does not carry the rules twice.
+  An empty prompt stays empty — the rule has nowhere to hang, and the assembly
+  point does not invent a system prompt to hold it.
+  **The repository can now declare its own rules, and they sit at the bottom
+  of the ladder.** `backend/pdt_requirements.py` grew a fourth file layer —
+  the **repo shared layer**, the in-repo
+  `docs/development/agent-shared-rules.md`, read from the deployment root and
+  injected at the **front of the system prompt** — the same place the
+  deployment's three layers are injected, one layer earlier in the block. The
+  order is now
+
+      framework defaults < repo shared layer < deployment PDT.md <
+      PDT.<stage>.md < PDT.<scene>.md
+
+  The shared layer is the **lowest** priority: it holds the rules that apply to
+  every sub-agent, while the deployment's three layers can override them for
+  one deployment. **A missing file is a byte-for-byte no-op** — the layer
+  simply does not exist, and the injection falls back to the deployment's
+  three layers. The declaration and the constant cannot drift apart:
+  `backend/tests/unit/test_agent_efficiency_rules.py` pins the two texts
+  together.
+
 - **The report says its own reuse rate
   (`backend/verification_reuse_preflight.py`,
   `backend/verification_persistence.py`, `backend/verification_report_md.py`).**
@@ -1653,6 +1696,19 @@ and this project adheres to
   nothing to answer.
 
 ### 判定语义变更
+- **The verification sub-agent now judges from a narrower reading of the tree
+  (`backend/verification_subagent.py`, `backend/verification_split_llm.py`,
+  `backend/verification_plan_translator.py`).**
+  The verification sub-agent's five method templates, the plan translator's
+  prompt and the split planner's prompt now carry the same 「效率要求」 as every
+  other sub-agent: read only what the criterion needs, run only the tests the
+  criterion needs, and prefer a deterministic check over a token-burning
+  guess. The rule reaches the modules that produce the **evidence** a verdict
+  rests on, so a verdict can now rest on a narrower slice of the tree than
+  before.
+  **What is judged does not change**: the criteria, the verdict shape, and the
+  functions that decide PASS/FAIL are untouched, and the requirement itself
+  says precision beats saving — the judge still decides.
 - **A hard timeout no longer throws the attempt's work away
   (`backend/agent.py`, `backend/task_workspace.py`).**
   Every attempt works in a **private copy** of the project tree, and that copy was

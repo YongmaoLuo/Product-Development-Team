@@ -51,6 +51,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from coding_tool import CodingTool
+# 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
+# ``agent_efficiency_rules`` 里定义一次。
+from agent_efficiency_rules import apply as apply_efficiency_requirements
 from plan_state import MIGRATION_AUDIT_SCHEMA as _MIGRATION_AUDIT_SCHEMA
 from plan_state import migration_audit as _migration_audit
 
@@ -81,7 +84,7 @@ MIGRATION_AUDIT_SCHEMA = _MIGRATION_AUDIT_SCHEMA
 # pinned by backend/tests/test_plan_state_filename_constant.py.
 PLAN_STATE_FILENAME: str = "plan_state.json"
 
-_SYSTEM_PROMPT = """你是一位资深软件架构评审专家，负责审查 PRD / 架构设计 / 测试设计 三份文档之间的一致性。
+_SYSTEM_PROMPT = apply_efficiency_requirements("""你是一位资深软件架构评审专家，负责审查 PRD / 架构设计 / 测试设计 三份文档之间的一致性。
 
 重要：直接输出 JSON 内容，不要输出任何对话、解释、确认或提问。
 
@@ -125,7 +128,9 @@ _SYSTEM_PROMPT = """你是一位资深软件架构评审专家，负责审查 PR
 - 命名不一致但实质上对应 → "low"（可选，可直接省略）
 - 没有发现问题时输出 {"findings": []}
 
-只输出你找到的实际问题，不要编造。**只检查 prompt 中明确列出的维度，未列出的维度不要输出任何 finding。**"""
+只输出你找到的实际问题，不要编造。**只检查 prompt 中明确列出的维度，未列出的维度不要输出任何 finding。**""")
+# 2027-01-02: 「效率要求」由 ``apply_efficiency_requirements`` 追加在末尾
+# （单一组装点，文案只在 ``agent_efficiency_rules`` 里定义一次）。
 
 
 _MAX_DOC_CHARS = 12_000

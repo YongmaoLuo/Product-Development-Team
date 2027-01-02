@@ -11,21 +11,42 @@
 框架只做两件事：把文本读出来、把文本包成提示块。框架**不解析内容、不按关键词
 特判、不替要求做决定** —— 一条要求该怎么执行，是要求文件自己的事。
 
-## 三层文件与优先级
+## 四层文件与优先级
 
-部署根目录（运行期取 `server._PROJECT_ROOT`，即仓库根）下最多有三个文件生效：
+要求文件来自两处，合起来是四层。部署根目录（运行期取 `server._PROJECT_ROOT`，
+即仓库根）下最多有三个**部署层**；仓库里另有一份**入库**的**repo 共享层**。
 
 | 层级 | 文件名 | 作用范围 |
 | --- | --- | --- |
+| repo 共享层 | `docs/development/agent-shared-rules.md` | 所有 scene 都吃，优先级**最低** |
 | base | `PDT.md` | 所有 scene 都吃 |
 | stage | `PDT.<stage>.md` | 该 stage 下的所有 scene |
 | scene | `PDT.<scene>.md` | 只对该 scene 生效 |
 
-拼接顺序固定为 **base → stage → scene**，冲突时**后者覆盖前者**。三层各自独立
-可缺：缺哪层都不报错，只是不生效；三层都不存在时机制整体不生效（见下文
-no-op）。
+拼接顺序固定为 **repo 共享层 → base → stage → scene**，冲突时**后者覆盖前者**。
+完整优先级是：
 
-本版**没有**计划级（plan-level）文件。四层叠加的合并顺序不可预测，比"少一层"
+    框架默认 < repo 共享层 < 部署 PDT.md < PDT.<stage>.md < PDT.<scene>.md
+
+repo 共享层排在**最前**，因为它是最低优先级的一层：它写的是"所有子 agent 都
+适用"的通则，部署级的三层可以针对这台部署覆盖它。四层各自独立可缺：缺哪层都
+不报错，只是不生效；四层都不存在时机制整体不生效（见下文 no-op）。
+
+### repo 共享层：入库的通则
+
+`docs/development/agent-shared-rules.md` 跟着**仓库**走 —— 换一台机器、换一个
+checkout，它还是同一份。它写的是所有 LLM 子 agent 都适用的通则（当前是
+「效率要求」）。
+
+它与部署三层的区别是**入库与否**：repo 共享层随仓库走，部署三层的真实要求
+文件不入库（见下文「真实要求文件不入库」）。
+
+repo 共享层**不是**替代品：同一份要求在代码侧另有一处保证
+（`backend/agent_efficiency_rules.py`，它把要求挂到每一个子 agent 的 system
+提示末尾），所以即使部署根目录不是本仓、共享声明文件不在，那条要求仍然在场。
+两份文案由一条测试钉住，不会悄悄漂移。
+
+本版**没有**计划级（plan-level）文件。五层叠加的合并顺序不可预测，比"少一层"
 更难排查 —— 少一层只是少一条要求，多一层却可能悄悄改变同一条要求的生效范围。
 
 ### scene 与 stage 的对应关系
@@ -39,8 +60,9 @@ stage 由 scene 查表得到。映射表是全仓**唯一**的一张表
 | `execution` | `execution`、`service_restart` |
 | `verification` | `verification`、`verification_plan_delta`、`verification_command_audit`、`audit_second_pass` |
 
-`summarizer` 故意不在表里：它不属于任何阶段，只吃 base。**未知 scene 同样只吃
-base**（安全回落，不报错）—— 认不出来的 scene 不该让整条链路失败。
+`summarizer` 故意不在表里：它不属于任何阶段，只吃 repo 共享层与 base。**未知
+scene 同样只吃 repo 共享层与 base**（安全回落，不报错）—— 认不出来的 scene
+不该让整条链路失败。
 
 当某个 scene 的名字与它的 stage 同名时，stage 文件与 scene 文件是同一份，只会
 加载一次。
@@ -79,7 +101,7 @@ base**（安全回落，不报错）—— 认不出来的 scene 不该让整条
 
 ## 没有生效文件时是 no-op
 
-三个文件都不存在（或都没有可读内容）时，注入是**逐字节 no-op**：
+四个文件都不存在（或都没有可读内容）时，注入是**逐字节 no-op**：
 
 * system 提示原样返回，一个字符都不改，连一个多余换行都不加；
 * `None` 进、`None` 出；
@@ -93,19 +115,20 @@ base**（安全回落，不报错）—— 认不出来的 scene 不该让整条
 块被放在 system 提示的**最前**（在原始 system 提示之前），因为这些要求是
 "所有阶段都要遵守"的：
 
-    <pdt_user_requirements source="PDT.md,PDT.plan.md">
+    <pdt_user_requirements source="docs/development/agent-shared-rules.md,PDT.md">
     <优先级声明>
     <空行>
     [红线] …
     <空行>
+    --- docs/development/agent-shared-rules.md ---
+    <repo 共享层内容>
     --- PDT.md ---
     <base 层内容>
-    --- PDT.plan.md ---
-    <stage 层内容>
     </pdt_user_requirements>
 
-* 优先级声明是固定的第二句：内容由这台部署的维护者落盘，优先级高于框架默认
-  行为；多层按 base → stage → scene 拼接，后者在冲突时覆盖前者；
+* 优先级声明是固定的第二句：内容由这台部署的维护者与本仓库维护者落盘，优先级
+  高于框架默认行为；多层按 repo 共享层 → base → stage → scene 拼接，后者在冲突
+  时覆盖前者；
 * 注入**幂等**：system 提示里已经有块时原样返回，不叠加第二份；
 * 有生效文件但传入的 system 提示为空或 `None` 时，返回块本身，块后不加多余
   换行 —— 否则不传 system 提示的调用点会静默跳过整个机制；
@@ -118,7 +141,7 @@ base**（安全回落，不报错）—— 认不出来的 scene 不该让整条
 每次 LLM 调用的上下文日志记录两件事：
 
 * `pdt_requirements_files`：本轮生效的文件（相对部署根目录），按
-  base → stage → scene 顺序；
+  repo 共享层 → base → stage → scene 顺序；
 * `pdt_requirements_sha256`：渲染出来的块的 sha256。
 
 两个字段取自**本轮真正注入的那一块**，所以"日志里的哈希"与"注进去的内容"永远
@@ -146,6 +169,9 @@ base**（安全回落，不报错）—— 认不出来的 scene 不该让整条
 入库。`example/` 下的样例带 `.example` 后缀，不会被运行期的文件名规则匹配，
 可以放心留在版本库里。
 
+repo 共享层（`docs/development/agent-shared-rules.md`）是**例外**：它写的是所有
+子 agent 都适用的通则，不是某台部署的私有策略，所以它**入库**，随仓库走。
+
 ## 源码位置
 
 | 关注点 | 位置 |
@@ -153,4 +179,6 @@ base**（安全回落，不报错）—— 认不出来的 scene 不该让整条
 | 加载层：文件名推导、8192 字节截断、mtime 缓存 | `backend/pdt_requirements.py` |
 | 渲染层：块形状、红线、`inject()` / `describe()` | `backend/pdt_requirements.py` |
 | 注入接入点 | `backend/coding_tool.py` |
+| repo 共享层声明 | `docs/development/agent-shared-rules.md` |
+| 代码侧的「效率要求」保证 | `backend/agent_efficiency_rules.py` |
 | 本文档的契约测试 | `backend/tests/unit/test_pdt_requirements_docs.py` |

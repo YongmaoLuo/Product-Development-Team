@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from coding_tool import ClaudeCodingTool, ApiError
 import coding_tool as ct
+import pdt_requirements
 
 #: The checkout these tests run in.  Every coding tool built
 #: in this file names it as its working root — the tool cannot be
@@ -44,6 +45,48 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 #: an endpoint for the dispatch to happen at all.
 _PINNED_BASE_URL = "https://pinned.example/anthropic"
 _PINNED_AUTH_TOKEN = "sk-pinned"
+
+#: The shared-layer block's tag.
+#:
+#: 2027-01-02: the repo shared layer
+#: (``docs/development/agent-shared-rules.md``) is **checked into the
+#: repo**, so it is prepended to the system prompt of *every* dispatch
+#: — including calls that pass no system instruction of their own.
+#: A test that asks "did the caller's own instruction reach the
+#: child?" therefore has to look past the block.
+_SHARED_BLOCK_TAG = "pdt_user_requirements"
+
+#: The shared-layer block's closing tag.
+_SHARED_BLOCK_END = "</{}>".format(_SHARED_BLOCK_TAG)
+
+
+def _split_shared_block(system):
+    """Split a system prompt into ``(shared block, own instruction)``.
+
+    The block is **prepended** to the caller's own instruction, so the
+    caller's own text is what follows the block's closing tag.
+
+    The own instruction is taken **verbatim**: the separator (exactly
+    ``"\\n\\n"``) is consumed and nothing else is stripped, so a caller
+    that passes leading or trailing whitespace still gets compared
+    against exactly what it passed.  Looking past the block must not
+    weaken the question.
+
+    Returns ``(None, system)`` when the prompt carries no shared block
+    (a deployment without the file) and ``(block, own)`` otherwise.
+    """
+    if system is None:
+        return None, ""
+    if not system.startswith("<" + _SHARED_BLOCK_TAG):
+        return None, system
+    end = system.find(_SHARED_BLOCK_END)
+    if end == -1:
+        return None, system
+    end += len(_SHARED_BLOCK_END)
+    own = system[end:]
+    if own.startswith("\n\n"):
+        own = own[2:]
+    return system[:end], own
 
 
 class TestClaudeCodingToolSubprocessInvocation:
@@ -412,7 +455,31 @@ class TestClaudeCodingToolSubprocessInvocation:
         cmd = args[0] if args else kwargs["args"]
         assert "--append-system-prompt" in cmd
         sys_idx = cmd.index("--append-system-prompt")
-        assert cmd[sys_idx + 1] == "be helpful"
+        system = cmd[sys_idx + 1]
+
+        # 2027-01-02: the repo shared layer is checked into the repo, so
+        # it is on **every** dispatch's system prompt — the string the
+        # child receives is the shared block followed by the caller's own
+        # instruction.  What this test asks is "did the caller's own
+        # instruction reach the child?", so compare against the part
+        # that is the caller's own, not against the whole prompt.
+        block, own = _split_shared_block(system)
+        assert own == "be helpful", (
+            "the caller's own system instruction must reach the child "
+            f"verbatim; got {own!r}"
+        )
+
+        # ... and the shared layer really was on this call: the file is
+        # checked into the repo, so a missing block means the layer
+        # stopped reaching the child.
+        assert block is not None, (
+            "the repo shared layer must be part of the system prompt: "
+            "it is checked into the repo, so it is always on"
+        )
+        assert pdt_requirements.REPO_SHARED_RELPATH in block, (
+            "the shared layer on this call must be the repo shared layer; "
+            f"got {block!r}"
+        )
 
     @patch("coding_tool.subprocess.Popen")
     def test_query_json_extracts_json_from_response(self, mock_popen):

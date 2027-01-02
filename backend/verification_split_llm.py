@@ -43,6 +43,9 @@ import logging
 from typing import Any, Dict, List, Mapping, Optional
 
 from coding_tool import HardTimeoutError
+# 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
+# ``agent_efficiency_rules`` 里定义一次。
+from agent_efficiency_rules import apply as apply_efficiency_requirements
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +99,7 @@ def _split_depth(vp_id: str) -> int:
     return depth
 
 
-_LLM_SPLIT_SYSTEM_PROMPT: str = (
+_LLM_SPLIT_SYSTEM_PROMPT: str = apply_efficiency_requirements(
     "You are a verification planner. Decompose a single verification "
     "point (VP) into 2-4 smaller sub-VPs that can each be executed "
     "independently within the time budget. Each sub-VP must:\n\n"
@@ -119,6 +122,8 @@ _LLM_SPLIT_SYSTEM_PROMPT: str = (
     "If the VP cannot be meaningfully decomposed (it IS the smallest "
     'unit), output {"children": []}.'
 )
+# 2027-01-02: 「效率要求」由 ``apply_efficiency_requirements`` 追加在末尾
+# （单一组装点，文案只在 ``agent_efficiency_rules`` 里定义一次）。
 
 
 _LLM_SPLIT_USER_PROMPT: str = (

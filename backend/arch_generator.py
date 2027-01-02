@@ -47,6 +47,9 @@ from repo_fact_check import (
 )
 from self_review import run_doc_self_review, write_self_review_report
 from execution_logger import get_logger
+# 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
+# ``agent_efficiency_rules`` 里定义一次。
+from agent_efficiency_rules import apply as apply_efficiency_requirements
 
 
 log = logging.getLogger("arch_generator")
@@ -61,7 +64,7 @@ ARCH_FACT_DOC_TYPE = "arch"
 SKIP_REASON_NO_REPO_ROOT = "no_repo_root"
 
 
-ARCH_SYSTEM_PROMPT = """你是一位资深系统架构师。根据已批准的 PRD 文档，生成系统架构设计文档。
+ARCH_SYSTEM_PROMPT = apply_efficiency_requirements("""你是一位资深系统架构师。根据已批准的 PRD 文档，生成系统架构设计文档。
 
 重要：直接输出 Markdown 文档内容，不要输出任何对话、解释、确认或提问。只输出文档本身。
 
@@ -134,7 +137,7 @@ ARCH_SYSTEM_PROMPT = """你是一位资深系统架构师。根据已批准的 P
 
 ## 同类扫描
 （每个机制/契约变更对应的同类出现点清单：`文件:行号` + 为什么一起改；范围外的注明「范围外 + 原因」）
-"""
+""")
 
 
 class ArchHardGateError(Exception):

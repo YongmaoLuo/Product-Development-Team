@@ -66,6 +66,11 @@ from verification_api_runner import (  # noqa: E402 - sibling import
     SELF_CONTAINED_SUBJECTS,
     SUBJECT_KEYS,
 )
+# 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
+# ``agent_efficiency_rules`` 里定义一次。``agent_efficiency_rules`` 是叶子
+# 模块（只用标准库），所以在这里 import 不会把重依赖拖进来，本模块仍然是
+# "stdlib-only、无导入副作用"。
+from agent_efficiency_rules import apply as apply_efficiency_requirements
 
 
 #: Per-subject display metadata used by :func:`_api_test_assertion_table`.
@@ -202,7 +207,7 @@ __all__ = [
 #: moving the inline definition out of that module prevents drift
 #: between the caller's :func:`.format` and the actual instruction
 #: text the LLM sees.
-VERIFICATION_PLAN_SYSTEM_PROMPT = """你是一位资深测试架构师。你的任务是基于 PRD、架构设计和测试设计文档，生成全面的验证计划。
+VERIFICATION_PLAN_SYSTEM_PROMPT = apply_efficiency_requirements("""你是一位资深测试架构师。你的任务是基于 PRD、架构设计和测试设计文档，生成全面的验证计划。
 
 请分析以下文档，提取关键验收标准和验证点，生成结构化的验证计划 JSON。
 
@@ -656,7 +661,7 @@ e2e 套件」这类天然覆盖整目录的关卡验证点，也**逐个列出**
     "__API_TEST_SUBJECT_TABLE__", _API_TEST_TABLE,
 ).replace(
     "__API_TEST_COMPARATOR_TABLE__", _API_TEST_COMPARATORS,
-)
+))
 
 
 #: 验收命令的**语义**审计 system prompt（2026-09-15）。
@@ -677,7 +682,7 @@ e2e 套件」这类天然覆盖整目录的关卡验证点，也**逐个列出**
 #:
 #: 触发条件是**静态层 abstain**（命令里没有任何认得出来的测试 runner），
 #: 已经判出违规的不再重复花钱（见 ``needs_semantic_review``）。
-VERIFICATION_COMMAND_AUDIT_SYSTEM_PROMPT = """你是一位严格的验收命令审计员。
+VERIFICATION_COMMAND_AUDIT_SYSTEM_PROMPT = apply_efficiency_requirements("""你是一位严格的验收命令审计员。
 
 下面给你若干条**验证点（VP）**，每条包含它要证明的断言和它准备执行的命令。
 这些命令的共同点是：它们不调用任何标准测试 runner（pytest / cargo / jest
@@ -716,7 +721,7 @@ VERIFICATION_COMMAND_AUDIT_SYSTEM_PROMPT = """你是一位严格的验收命令�
      "reason": "一句话说明这条命令验了什么"}
   ]
 }
-"""
+""")
 
 
 #: ``full_ci`` 判据的**语义**审计 system prompt（2026-12-14）。
@@ -736,7 +741,7 @@ VERIFICATION_COMMAND_AUDIT_SYSTEM_PROMPT = """你是一位严格的验收命令�
 #: 走 **low 档**（scene ``vp_definition_audit``）：这是低风险审计 —— 它
 #: **fail-open**，失败/超时/拿不准都不拦，只有明确判 ``consistent: false``
 #: 且带 ``file:line`` 引用才产出 gap。
-VP_DEFINITION_CI_AUDIT_SYSTEM_PROMPT = """你是一位严格的验收判据审计员。
+VP_DEFINITION_CI_AUDIT_SYSTEM_PROMPT = apply_efficiency_requirements("""你是一位严格的验收判据审计员。
 
 下面给你一条**验证点（VP）**。它要证明的事情写在 ``expected_result`` 里，
 它实际会跑的东西写在 ``ci_entry`` 里；``scripts`` 是**入口脚本的正文**（按
@@ -790,7 +795,9 @@ VP_DEFINITION_CI_AUDIT_SYSTEM_PROMPT = """你是一位严格的验收判据审�
   "reason": "一句话说明这条入口实际验了什么",
   "citations": ["scripts/ci_gate.sh:24"]
 }
-"""
+""")
+# 2027-01-02: 「效率要求」由 ``apply_efficiency_requirements`` 追加在末尾
+# （单一组装点，文案只在 ``agent_efficiency_rules`` 里定义一次）。
 
 
 #: Verification phase-3 system prompt (judgment).
@@ -813,7 +820,7 @@ VP_DEFINITION_CI_AUDIT_SYSTEM_PROMPT = """你是一位严格的验收判据审�
 #: Asking one model for one whole round's report is what put the round
 #: past the output token limit, and the report it came back with was
 #: cut down to an inner object the framework could not read.
-VERIFICATION_JUDGMENT_SYSTEM_PROMPT = """你是一位资深 QA 工程师。你的任务是基于验证执行结果，判定每个验证点的通过状态。整轮的报告由**框架**拼装 —— 你只交逐条判定。
+VERIFICATION_JUDGMENT_SYSTEM_PROMPT = apply_efficiency_requirements("""你是一位资深 QA 工程师。你的任务是基于验证执行结果，判定每个验证点的通过状态。整轮的报告由**框架**拼装 —— 你只交逐条判定。
 
 请分析以下验证计划和执行结果，判定每个验证点是：
 - PASSED: 验证通过，满足预期结果
@@ -910,4 +917,4 @@ VERIFICATION_JUDGMENT_SYSTEM_PROMPT = """你是一位资深 QA 工程师。你�
 糟 —— 它会让一条真实存在的缺陷通过，而报告看上去是绿的。跑不了就判 PARTIAL，
 并在 evidence 里写明缺哪一条命令、为什么跑不了。
 
-只输出 JSON，不要 markdown 代码块标记。"""
+只输出 JSON，不要 markdown 代码块标记。""")

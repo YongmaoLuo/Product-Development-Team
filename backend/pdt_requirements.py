@@ -2,29 +2,44 @@
 
 背景
 ----
-本仓能影响模型行为的通道只有一个：gitignored 的**项目级**指引文件（仓库根
-目录那份 AI 使用说明）。它跟着项目走（换一台机器、换一个 checkout，要求就变
-了），而且没有地方放「这台部署上，所有阶段都要遵守的额外要求」。本模块提供的
-正是那个位置的**唯一数据源**：把部署根目录下的要求文件读出来，渲染成注入到
-system 提示最前的提示块。
+本仓能影响模型行为的通道只有一个：把**指引文件**读出来，渲染成注入到 system
+提示最前的提示块。本模块提供的正是那个位置的**唯一数据源**。
 
-三层文件
+文件分两处：部署根目录（``server._PROJECT_ROOT``）下 gitignored 的**项目级**
+指引文件跟着项目走（换一台机器、换一个 checkout，要求就变了），而且没有地方
+放「这台部署上，所有阶段都要遵守的额外要求」；仓库里**入库**的
+``docs/development/agent-shared-rules.md`` 则跟着仓库走，写的是所有子 agent
+都适用的通则。两处合起来就是下面的四层。
+
+四层文件
 --------
 部署根目录（``server._PROJECT_ROOT``）下：
 
+* ``docs/development/agent-shared-rules.md`` —— **repo 共享层**，跟着仓库走的
+  入库声明，所有 scene 都吃，优先级**最低**；
 * ``PDT.md`` —— base，所有 scene 都吃；
 * ``PDT.<stage>.md`` —— 阶段文件，stage 由 scene 查表得到；
 * ``PDT.<scene>.md`` —— 精确到单个 scene，优先级最高。
 
-本版**不做计划级（plan-level）文件**：四层叠加的合并顺序不可预测，比"少一
+完整优先级（后者在冲突时覆盖前者）::
+
+    框架默认 < repo 共享层 < 部署 PDT.md < PDT.<stage>.md < PDT.<scene>.md
+
+repo 共享层排在部署三层**前面**，因为它是最低优先级：它写的是"所有子 agent
+都适用"的通则，部署级的文件可以针对这台部署覆盖它。它与部署三层的区别是
+**入库与否** —— repo 共享层随仓库走，部署三层的真实要求文件不入库（见
+``docs/development/pdt-requirements.md``）。
+
+本版**不做计划级（plan-level）文件**：五层叠加的合并顺序不可预测，比"少一
 层"更难排查 —— 少一层只是少一条要求，多一层却可能悄悄改变同一条要求的生效
 范围。
 
 stage 映射
 ----------
 :data:`STAGE_BY_SCENE` 是全仓**唯一**的一张 scene→stage 表，只此一处。
-``summarizer`` 故意不在表里：它不属于任何阶段，只吃 base。未知 scene 同样
-只吃 base（安全回落，不报错）—— 认不出来的 scene 不该让整条链路失败。
+``summarizer`` 故意不在表里：它不属于任何阶段，只吃 repo 共享层与 base。未知
+scene 同样只吃 repo 共享层与 base（安全回落，不报错）—— 认不出来的 scene 不该
+让整条链路失败。
 
 为什么框架对内容保持无知
 ------------------------
@@ -63,6 +78,15 @@ MAX_FILE_BYTES = 8192
 #: base 层文件名 —— 所有 scene 都吃它。
 BASE_FILENAME = "PDT.md"
 
+#: **repo 共享层**文件名（相对部署根目录）—— 入库的仓库级声明。
+#:
+#: 它排在 :data:`BASE_FILENAME` **之前**，也就是优先级最低：写的是"所有子
+#: agent 都适用"的通则，部署级的 ``PDT.md`` 家族可以针对这台部署覆盖它。
+#:
+#: 相对路径而不是绝对路径 —— 这一层必须跟着仓库走，换一台机器、换一个 checkout
+#: 就该换一份，而不是永远指着某台机器上的某个目录。
+REPO_SHARED_RELPATH = "docs/development/agent-shared-rules.md"
+
 #: 注入块的标签名。块形如 ``<pdt_user_requirements source="...">…</pdt_user_requirements>``。
 BLOCK_TAG = "pdt_user_requirements"
 
@@ -70,13 +94,14 @@ BLOCK_TAG = "pdt_user_requirements"
 BLOCK_MARK = "<" + BLOCK_TAG
 
 #: 块内第一句固定声明：内容由操作者落盘，优先级高于框架默认行为；多层按
-#: base → stage → scene 顺序拼接，冲突时后者覆盖前者。
+#: repo 共享层 → base → stage → scene 顺序拼接，冲突时后者覆盖前者。
 #:
 #: 两句都是**元层面**的表态（优先级、拼接顺序），不含任何具体策略 —— 框架
 #: 对内容保持无知。
 PRIORITY_DECLARATION = (
-    "以下内容是本部署操作者为 PDT 规定的额外要求，优先级高于框架默认行为。"
-    "各层按 base → stage → scene 顺序拼接，后者在冲突时覆盖前者。"
+    "以下内容是本部署操作者与本仓库维护者为 PDT 规定的额外要求，"
+    "优先级高于框架默认行为。"
+    "各层按 repo 共享层 → base → stage → scene 顺序拼接，后者在冲突时覆盖前者。"
 )
 
 #: 不可覆盖的红线清单 —— **由代码写死**，不来自要求文件。
@@ -158,17 +183,20 @@ def _deployment_root() -> Path:
 
 
 def candidate_files(scene: str) -> list[Path]:
-    """返回该 scene 的候选要求文件，按 base → stage → scene 顺序。
+    """返回该 scene 的候选要求文件，按 repo 共享层 → base → stage → scene 顺序。
 
     只返回**候选**：文件是否存在由 :func:`load_layers` 判断。未知 scene
-    （以及不属于任何阶段的 ``summarizer``）只返回 base —— 认不出来的 scene
-    不该被当成一个可以命名的层级。
+    （以及不属于任何阶段的 ``summarizer``）只返回 repo 共享层与 base —— 认不
+    出来的 scene 不该被当成一个可以命名的层级。
 
     stage 文件与 scene 文件同名时（``scene == stage``）只出现一次，否则同
     一份内容会被加载两遍。
+
+    repo 共享层（:data:`REPO_SHARED_RELPATH`）排在最前，也就是**优先级最低**
+    的一层：它写的是通则，部署级的三层可以针对这台部署覆盖它。
     """
     root = _deployment_root()
-    candidates = [root / BASE_FILENAME]
+    candidates = [root / REPO_SHARED_RELPATH, root / BASE_FILENAME]
 
     stage = STAGE_BY_SCENE.get(scene)
     if stage is None:
@@ -182,9 +210,9 @@ def candidate_files(scene: str) -> list[Path]:
 
 
 def load_layers(scene: str) -> list[tuple[Path, str]]:
-    """返回该 scene 生效的 ``(文件, 内容)``，按 base → stage → scene 顺序。
+    """返回该 scene 生效的 ``(文件, 内容)``，按 repo 共享层 → base → stage → scene。
 
-    三层各自独立可缺：只有存在的文件才出现在结果里；一个都不存在时返回
+    四层各自独立可缺：只有存在的文件才出现在结果里；一个都不存在时返回
     空列表。内容里的冲突由上层按"后者覆盖前者"处理。
     """
     layers: list[tuple[Path, str]] = []
@@ -291,17 +319,19 @@ def _render(scene: str | None) -> tuple[str | None, list[str]]:
 
     块的结构::
 
-        <pdt_user_requirements source="PDT.md">
+        <pdt_user_requirements source="docs/development/agent-shared-rules.md,PDT.md">
         <优先级声明>
         <空行>
         [红线] …
         <空行>
+        --- docs/development/agent-shared-rules.md ---
+        <repo 共享层内容>
         --- PDT.md ---
         <文件内容>
         </pdt_user_requirements>
 
-    文件按 base → stage → scene 顺序拼接，**不做任何内容解析** —— 冲突留给
-    声明去说，框架不替操作者判定谁对。
+    文件按 repo 共享层 → base → stage → scene 顺序拼接，**不做任何内容解析** ——
+    冲突留给声明去说，框架不替操作者判定谁对。
     """
     layers = load_layers(scene or "")
     if not layers:

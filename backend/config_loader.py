@@ -16,6 +16,11 @@ except ImportError:
     YAML_AVAILABLE = False
 
 from config import AgentConfig
+# 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
+# ``agent_efficiency_rules`` 里定义一次。三段 system 提示（planner /
+# executor / refiner）在这里被**组装**，所以组装点挂在这里：YAML 装出来的
+# 提示与 ``config_registry`` 里那份硬编码兜底拿到的是同一条要求。
+from agent_efficiency_rules import apply as apply_efficiency_requirements
 
 
 def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
@@ -200,11 +205,17 @@ def load_config(config_path: str, merge_base: bool = True) -> AgentConfig:
     refiner_prompt = _build_refiner_prompt(data)
 
     return AgentConfig(
-        planner_system_prompt=planner_prompt or data.get('planner_system_prompt', ''),
+        planner_system_prompt=apply_efficiency_requirements(
+            planner_prompt or data.get('planner_system_prompt', '')
+        ),
         planner_task_template=data.get('planner_task_template'),
-        executor_system_prompt=executor_prompt or data.get('executor_system_prompt', ''),
+        executor_system_prompt=apply_efficiency_requirements(
+            executor_prompt or data.get('executor_system_prompt', '')
+        ),
         executor_task_template=data.get('executor_task_template'),
-        refiner_system_prompt=refiner_prompt or data.get('refiner_system_prompt', ''),
+        refiner_system_prompt=apply_efficiency_requirements(
+            refiner_prompt or data.get('refiner_system_prompt', '')
+        ),
         domain_knowledge=data.get('domain_knowledge', ''),
         file_patterns=data.get('file_patterns', ['*']),
         max_retries=data.get('max_retries', 5),

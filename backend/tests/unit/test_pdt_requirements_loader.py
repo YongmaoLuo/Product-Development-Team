@@ -2,18 +2,19 @@
 
 被测模块
 --------
-``backend/pdt_requirements.py`` —— 部署根目录下三层要求文件的**唯一**读取入口：
-``PDT.md``（base）、``PDT.<stage>.md``（阶段）、``PDT.<scene>.md``（精确到单个
-scene）。本文件只覆盖加载层：解析顺序、stage 映射、8 KB 上限、mtime 缓存失效、
-以及 ``server`` 不可导入时的回落。渲染与注入不在本文件范围内。
+``backend/pdt_requirements.py`` —— 部署根目录下要求文件的**唯一**读取入口：
+``docs/development/agent-shared-rules.md``（repo 共享层）、``PDT.md``（base）、
+``PDT.<stage>.md``（阶段）、``PDT.<scene>.md``（精确到单个 scene）。本文件只覆盖
+加载层：解析顺序、stage 映射、8 KB 上限、mtime 缓存失效、以及 ``server`` 不可
+导入时的回落。渲染与注入不在本文件范围内。
 
 契约（2026-11-03 用户要求注入机制 —— arch 决策点 1 / test 决策点 1）
 -------------------------------------------------------------------
 
-* 顺序固定 base → stage → scene，三层各自独立可缺；
-* stage 由 scene 查 :data:`STAGE_BY_SCENE` 得到：16 个 scene 有阶段归属，
+* 顺序固定 repo 共享层 → base → stage → scene，四层各自独立可缺；
+* stage 由 scene 查 :data:`STAGE_BY_SCENE` 得到：17 个 scene 有阶段归属，
   ``summarizer`` **故意**不归属任何阶段；
-* 未知 scene 只吃 base（安全回落，不报错）；
+* 未知 scene 只吃 repo 共享层与 base（安全回落，不报错）；
 * 单文件超过 8 KB 截断到字符边界并记一条 WARNING，不抛异常；
 * 缓存键 ``(path, mtime_ns, size)``：键不变不重读盘，键一变立刻读到新内容；
 * 计划级（plan-level）文件本版不做，本文件也不期望它出现。
@@ -86,16 +87,28 @@ def test_mapping_table(root):
     """17 个已映射 scene 逐一断言 stage，映射表不多不少。"""
     assert STAGE_BY_SCENE == MAPPED_SCENES
 
+    # repo 共享层排在最前（最低优先级），然后才是 base → stage → scene。
+    shared_name = Path(pdt_requirements.REPO_SHARED_RELPATH).name
+
     for scene, stage in MAPPED_SCENES.items():
         assert STAGE_BY_SCENE[scene] == stage
         names = [p.name for p in candidate_files(scene)]
         # stage 文件与 scene 文件同名时（scene == stage）只出现一次。
-        expected = list(dict.fromkeys(["PDT.md", f"PDT.{stage}.md", f"PDT.{scene}.md"]))
+        expected = list(
+            dict.fromkeys(
+                [
+                    shared_name,
+                    "PDT.md",
+                    f"PDT.{stage}.md",
+                    f"PDT.{scene}.md",
+                ]
+            )
+        )
         assert names == expected, f"{scene} 的候选文件顺序不对"
 
 
 def test_summarizer_base_only(root):
-    """``summarizer`` 故意不归属任何阶段 → 只吃 base。"""
+    """``summarizer`` 故意不归属任何阶段 → 只吃 repo 共享层与 base。"""
     assert "summarizer" not in STAGE_BY_SCENE
 
     (root / "PDT.md").write_text("base", encoding="utf-8")
@@ -108,7 +121,7 @@ def test_summarizer_base_only(root):
 
 
 def test_unknown_scene_base_only(root):
-    """未知 scene → 只吃 base，不报错。"""
+    """未知 scene → 只吃 repo 共享层与 base，不报错。"""
     (root / "PDT.md").write_text("base", encoding="utf-8")
     (root / "PDT.no_such_scene.md").write_text("scene", encoding="utf-8")
 
@@ -124,7 +137,7 @@ def test_no_files_returns_empty(root):
 
 
 def test_layers_are_independently_optional(root):
-    """三层各自独立可缺：只存在其中一层时，那一层照样被返回。"""
+    """四层各自独立可缺：只存在其中一层时，那一层照样被返回。"""
     scene = "verification_plan_delta"
     base, stage, scene_file = (
         "PDT.md",

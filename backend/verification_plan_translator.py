@@ -74,6 +74,9 @@ from verification_plan_doc import ParsedPlan, PlanItem
 # (:func:`coding_tool.quota_exhaustion_signal`)。本模块只负责**不把它藏起来**。
 from capacity_wait import QuotaWaitExhausted
 from coding_tool import SceneProviderUnavailable
+# 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
+# ``agent_efficiency_rules`` 里定义一次。
+from agent_efficiency_rules import apply as apply_efficiency_requirements
 
 logger = logging.getLogger(__name__)
 
@@ -111,7 +114,7 @@ class TranslationError(Exception):
 
 #: 系统提示词。**不做任何字符串格式化** —— 里面写着 JSON 示例与服务占位符
 #: （``{{svc.api.url}}``），格式化会把它们的花括号吃掉。
-_SYSTEM_PROMPT = """你是一位验证执行工程师。你会拿到一份**已经人工审核过**的验证计划书里的验证点骨架，以及一份仓库事实。
+_SYSTEM_PROMPT = apply_efficiency_requirements("""你是一位验证执行工程师。你会拿到一份**已经人工审核过**的验证计划书里的验证点骨架，以及一份仓库事实。
 
 你只有一个任务：为每个验证点补上**执行细节**。验证点的集合、id、标题都已经由人定死 —— 你既不能增删验证点，也不能改它们的 id 或标题。
 
@@ -129,7 +132,7 @@ _SYSTEM_PROMPT = """你是一位验证执行工程师。你会拿到一份**已�
 **纯 JSON 输出，不要 markdown 代码块围栏。** 输出形状：
 
 {"verification_points": [{"id": "VP-001", "request": {}, "assertions": []}]}
-"""
+""")
 
 #: 用户提示词模板。只有两个占位符，模板自身不含花括号。
 _USER_PROMPT = """仓库事实（JSON）：

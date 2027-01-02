@@ -77,6 +77,10 @@ from coding_tool import (
 # verdict — a verdict is a statement about the deliverable, and a
 # provider with no room says nothing about the deliverable at all.
 from capacity_wait import QuotaWaitExhausted
+# 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
+# ``agent_efficiency_rules`` 里定义一次。验证子代理的每一份 system 提示
+# （``_TEMPLATES`` 的五个方法 + 卡住后的判决归纳器）都经它挂上这条要求。
+from agent_efficiency_rules import apply as apply_efficiency_requirements
 # 2026-12-25（VP attempt 续跑）：一次 attempt 的会话 id 记在计划的侧车
 # ``.pdt-sessions.json`` 里，被中断的 attempt 因此能在下一个进程里接着
 # 自己的上下文跑。跟先例同一个侧车、同一套「降级不报错」规矩
@@ -1346,7 +1350,10 @@ class MethodTemplateRegistry:
                 f"Unknown verification method: {method!r}. "
                 f"Supported methods: {supported}"
             )
-        return cls._TEMPLATES[method]
+        # 2027-01-02: 「效率要求」挂在**模板出口** —— 五个方法共用这一个
+        # 出口，所以没有任何一份 system 提示会漏掉它。组装点是幂等的，重复
+        # 调用不会叠加第二份。
+        return apply_efficiency_requirements(cls._TEMPLATES[method])
 
     @classmethod
     def supported_methods(cls) -> Tuple[str, ...]:
@@ -4569,7 +4576,7 @@ class VerificationSubAgent:
             f'explanation citing the pytest summary line>], "evidence": '
             f'[<last 3-5 FAILED test names if FAILED, else empty list>]}}'
         )
-        system_instruction = (
+        system_instruction = apply_efficiency_requirements(
             "You are a verdict summarizer. Read the pytest output in the "
             "user prompt and return ONLY the JSON object requested. Do "
             "NOT call any tools. Do NOT re-run any tests. Do NOT add "

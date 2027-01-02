@@ -174,19 +174,52 @@ class _ArgvRecorder:
     def where(self, system_contains=None, with_system=None):
         """The recorded spawns matching a system prompt.
 
-        ``with_system=False`` selects the calls that pass no system
-        instruction at all, which is how ``run_doc_self_review`` and
-        ``_run_tasks_self_review`` call the tool.
+        ``with_system=False`` selects the calls that carry **no
+        phase-specific** system instruction, which is how
+        ``run_doc_self_review`` and ``_run_tasks_self_review`` call the
+        tool.
+
+        2027-01-02: the repo shared layer (``docs/development/
+        agent-shared-rules.md``) is **always** present, so a call that
+        passes no system instruction of its own now passes exactly that
+        block and nothing else.  What these tests ask is "does this call
+        carry a system instruction of its own?" — not "does it carry any
+        system instruction at all?" — so the selector looks past the
+        shared block instead of counting its presence.
         """
         out = []
         for call in self.calls:
-            if with_system is False and call["system"] is not None:
+            if with_system is False and _has_own_system(call["system"]):
+                continue
+            if with_system is True and not _has_own_system(call["system"]):
                 continue
             if system_contains is not None:
                 if call["system"] is None or system_contains not in call["system"]:
                     continue
             out.append(call)
         return out
+
+
+#: The shared-layer block's closing tag — the block is *prepended* to the
+#: call's own system instruction, so anything after it is the call's own.
+_SHARED_BLOCK_END = "</pdt_user_requirements>"
+
+
+def _has_own_system(system) -> bool:
+    """True when the system prompt carries a system instruction of its own.
+
+    ``None`` → no.  A prompt that is exactly the shared-layer block → no
+    (that is what a call with no system instruction of its own looks like
+    now that the shared layer is always on).
+    """
+    if system is None:
+        return False
+    if not system.startswith("<pdt_user_requirements"):
+        return True
+    end = system.find(_SHARED_BLOCK_END)
+    if end == -1:
+        return True
+    return bool(system[end + len(_SHARED_BLOCK_END):].strip())
 
 
 @pytest.fixture
@@ -544,8 +577,10 @@ def _plan_dir_with_interview(tmp_path):
 def _install_prd(recorder):
     """Answer the generation and the self-review with different shapes.
 
-    The generation passes a system instruction and the self-review passes
-    none, which is what tells them apart at the argv.
+    The generation passes a system instruction of its own and the
+    self-review passes none, which is what tells them apart at the argv.
+    (2027-01-02: "none" means none **of its own** — the repo shared
+    layer is on every call now.)
     """
     prd_data = {
         "title": "测试项目",
@@ -554,7 +589,7 @@ def _install_prd(recorder):
     }
 
     def _reply(call):
-        if call["system"] is None:
+        if not _has_own_system(call["system"]):
             # The self-review's report: no rewrite, but a clean parse, so
             # the pass ends on its first attempt.
             return json.dumps(
@@ -583,7 +618,11 @@ def test_the_prd_self_review_reuses_the_generation_session(tmp_path, recorder):
         tool, plan_dir, self_review_enabled=True,
     ).generate()
 
-    generation = [c for c in rec.calls if c["system"] is not None]
+    # 2027-01-02: the repo shared layer is always present, so "has a
+    # system prompt" no longer distinguishes the generation call from a
+    # call with no system instruction of its own — what distinguishes them
+    # is whether the call carries a system instruction **of its own**.
+    generation = [c for c in rec.calls if _has_own_system(c["system"])]
     review = rec.where(with_system=False)
     assert generation, "the PRD generation should have dispatched"
     assert review, "the self-review should have dispatched"
@@ -643,11 +682,13 @@ def _install_doc_phase(recorder, doc_md):
     """Answer a doc phase's two calls: generation (system) then review (none).
 
     Same shape as :func:`_install_prd` -- the generation passes the
-    phase's system instruction and the self-review passes none, which is
-    what tells the two apart at the argv.
+    phase's system instruction and the self-review passes none **of its
+    own**, which is what tells the two apart at the argv.  (2027-01-02:
+    the repo shared layer is on every call now, so "none" means none of
+    its own.)
     """
     def _reply(call):
-        if call["system"] is None:
+        if not _has_own_system(call["system"]):
             return json.dumps(
                 {"findings": [], "fixed_content": doc_md},
                 ensure_ascii=False,
@@ -941,12 +982,25 @@ def _flag(cmd, flag):
     return cmd[cmd.index(flag) + 1] if flag in cmd else None
 
 
+def _has_own_system(system):
+    # The repo shared layer is always present, so a call with no system
+    # instruction of its own now carries exactly that block.
+    if system is None:
+        return False
+    if not system.startswith("<pdt_user_requirements"):
+        return True
+    end = system.find("</pdt_user_requirements>")
+    if end == -1:
+        return True
+    return bool(system[end + len("</pdt_user_requirements>"):].strip())
+
+
 def _pick(call):
     system = call["system"] or ""
     for rule in rules:
         if "system_contains" in rule and rule["system_contains"] in system:
             return rule["reply"]
-        if "system_is_none" in rule and call["system"] is None:
+        if "system_is_none" in rule and not _has_own_system(call["system"]):
             return rule["reply"]
         if "any" in rule:
             return rule["reply"]
@@ -1419,7 +1473,11 @@ def test_reuse_does_not_alter_the_first_call_it_touches(tmp_path, recorder,
         tool, plan_dir, self_review_enabled=True,
     ).generate()
 
-    generation = [c for c in rec.calls if c["system"] is not None]
+    # 2027-01-02: the repo shared layer is always present, so "has a
+    # system prompt" no longer distinguishes the generation call from a
+    # call with no system instruction of its own — what distinguishes them
+    # is whether the call carries a system instruction **of its own**.
+    generation = [c for c in rec.calls if _has_own_system(c["system"])]
     assert generation[0]["session_flag"] == "--session-id", (
         "the generation opens a session; it does not re-open the one it "
         "recorded last time -- a regeneration is a new conversation"
@@ -1536,7 +1594,7 @@ def _pick_rule(rules, call):
     for rule in rules:
         if "system_contains" in rule and rule["system_contains"] in system:
             return rule["reply"]
-        if "system_is_none" in rule and call["system"] is None:
+        if "system_is_none" in rule and not _has_own_system(call["system"]):
             return rule["reply"]
         if "any" in rule:
             return rule["reply"]
@@ -1641,7 +1699,10 @@ def test_the_upstream_docs_are_inlined_into_the_first_review_only(
         i for i, c in enumerate(rec.calls)
         if TASKS_SYSTEM_PROMPT[:40] in (c["system"] or "")
     ]
-    plain_idx = [i for i, c in enumerate(rec.calls) if c["system"] is None]
+    plain_idx = [
+        i for i, c in enumerate(rec.calls)
+        if not _has_own_system(c["system"])
+    ]
     assert len(synthesis_idx) == 1, (
         f"expected one tasks synthesis dispatch, got {len(synthesis_idx)}"
     )

@@ -11,6 +11,37 @@
 
 ### 新增
 
+- **每个 LLM 子 agent 的 system 提示现在都带着同一份「效率要求」，仓库还能在
+  它之上声明自己的规矩（`backend/agent_efficiency_rules.py`、
+  `backend/pdt_requirements.py`、`docs/development/agent-shared-rules.md`）。**
+  这些规矩原来是一份一份抄进各个子 agent 的 system 提示的：验证子代理
+  （`backend/verification_subagent.py`）、计划翻译器
+  （`backend/verification_plan_translator.py`）、拆分规划器
+  （`backend/verification_split_llm.py`）、PRD / 架构 / 测试设计三个生成器、
+  修复生成器、合并审计、预检评审、访谈器，以及 coding tool 的
+  planner / executor / refiner 三段提示。抄 N 份就会漂：改了一处，别的十几处
+  还写着另一套，而模型读到两套规矩时，行为就是两套。
+  **现在文案只有一份，组装也只有一个地方。**
+  `backend/agent_efficiency_rules.py` 装着唯一一份文案
+  （`EFFICIENCY_REQUIREMENTS`）与唯一一处组装点（`apply`）；十四个模块只调
+  组装点，自己不写文案 —— 一共 25 处调用点。这条要求追加在 system 提示的
+  **末尾**：模型最后读到的指令权重更高（与 `backend/llm_prompts.py` 里 JSON
+  输出契约放在末尾同一条理由），而且组装是幂等的 —— 已经带着这个标题的提示
+  原样返回，组装两遍不会让规矩出现两份。空提示仍然是空提示：这条要求没有地方
+  挂，组装点不会凭空造一个 system 提示来装它。
+  **仓库现在也能声明自己的规矩，而且它排在梯子的最下面。**
+  `backend/pdt_requirements.py` 多出第四层文件 —— **repo 共享层**：入库的
+  `docs/development/agent-shared-rules.md`，从部署根目录读出来，注入在
+  **system 提示的最前面** —— 与部署那三层同一个位置，只是在这一块里排在它们
+  前面。层级顺序现在是
+
+      框架默认 < repo 共享层 < 部署 PDT.md < PDT.<stage>.md < PDT.<scene>.md
+
+  共享层是**最低**优先级：它写的是所有子 agent 都适用的通则，而部署那三层
+  可以针对这台部署覆盖它。**文件缺失就是逐字节 no-op** —— 这一层直接不存在，
+  注入退回只有部署三层。那份声明与代码里的常量不会漂：
+  `backend/tests/unit/test_agent_efficiency_rules.py` 把两份文案钉在一起。
+
 - **报告自报复用率
   （`backend/verification_reuse_preflight.py`、
   `backend/verification_persistence.py`、`backend/verification_report_md.py`）。**
@@ -1164,6 +1195,15 @@
   计划详情页与只读端点照样看得到，库里没有决策行、没有消息、也没有答案可给。
 
 ### 判定语义变更
+- **验证子代理现在从更窄的一份阅读里作判定
+  （`backend/verification_subagent.py`、`backend/verification_split_llm.py`、
+  `backend/verification_plan_translator.py`）。**
+  验证子代理的五个方法模板、计划翻译器与拆分规划器的提示，现在也带着与其它
+  子 agent 同一份「效率要求」：只读当前判据需要的文件，只跑当前判据需要的
+  测试，先跑确定性检查而不是花 token 通读。这条要求落到了**判决所依据的证据**
+  是怎么被取出来的那一层，于是同一个判决现在可能建立在树上更窄的一片证据上。
+  **被判定的东西一个字没改**：判据、判决形状，以及那些决定 PASS/FAIL 的函数
+  都原样未动；这条要求自己也写着「精准优先于省」—— 判定仍然是判定器做的。
 - **硬超时不再把这次尝试的活儿扔掉（`backend/agent.py`、`backend/task_workspace.py`）。**
   每次尝试都在项目树的**私有副本**里干活，而副本在尝试结束时就被删掉。于是撞上执行器
   一小时硬墙钟超时的任务，那一小时的活儿全部作废：同一 task 的下一次 attempt 又从项目

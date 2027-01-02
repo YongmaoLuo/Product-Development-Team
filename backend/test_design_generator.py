@@ -26,6 +26,9 @@ from repo_fact_check import (
 )
 from self_review import run_doc_self_review, write_self_review_report
 from execution_logger import get_logger
+# 2027-01-02: 全仓统一的「效率要求」—— 单一组装点，文案只在
+# ``agent_efficiency_rules`` 里定义一次。
+from agent_efficiency_rules import apply as apply_efficiency_requirements
 
 
 log = logging.getLogger("test_design_generator")
@@ -40,7 +43,7 @@ TEST_FACT_DOC_TYPE = "test"
 SKIP_REASON_NO_REPO_ROOT = "no_repo_root"
 
 
-TEST_DESIGN_SYSTEM_PROMPT = """你是一位资深测试架构师。根据已批准的架构设计文档，生成测试设计文档。
+TEST_DESIGN_SYSTEM_PROMPT = apply_efficiency_requirements("""你是一位资深测试架构师。根据已批准的架构设计文档，生成测试设计文档。
 
 重要：直接输出 Markdown 文档内容，不要输出任何对话、解释、确认或提问。只输出文档本身。
 
@@ -103,7 +106,7 @@ TEST_DESIGN_SYSTEM_PROMPT = """你是一位资深测试架构师。根据已批�
 
 ## 验收标准
 （各测试类型的通过标准和度量指标）
-"""
+""")
 
 
 class TestDesignGenerator:
