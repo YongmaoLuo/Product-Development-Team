@@ -12,6 +12,27 @@ and this project adheres to
 
 ### Added
 
+- **The failure triage asks the model only for the failures tier A
+  cannot name (P1-3).**
+  The tier that reads it is `backend/verification/failure_triage.py`; the
+  judge is `backend/verification/triage_agent.py`.
+  Tier A gained a batch of **pure rules** over the recorded failure text —
+  the provider's own quota/billing wording (402 / `insufficient_quota` /
+  `exceeded your current quota`), a timeout that names itself
+  (`deadline exceeded`, `ETIMEDOUT`, `timed out after 3600s`), the
+  machine's own words (`No space left on device`, the shell's
+  `<tool>: command not found` for a **binary**), a check that collected
+  nothing, and the framework's own "outside the agreed scope" wording.
+  The judge asks the model only when no decisive rule fires. The decisive
+  rules are a table of their own on purpose: the general text table
+  matches **words** (`timeout`, `429`, `invalid json`) and a test's own
+  output is full of them — a case named `test_timeout`, a test asserting on
+  `invalid json`. A decisive rule has to be **anchored to a line the
+  environment wrote**, so a test's wording is never read as the failure's
+  nature. `criterion_defect` deliberately still goes to the model: the
+  replacement criterion that keeps the loop moving is something only the
+  model can propose.
+
 - **One shared `pkill` / `killall` guard, wired into every agent surface that
   can run Bash (`backend/coding_tool_hooks/shell_guard.py`,
   `backend/shell_guard.py`).**

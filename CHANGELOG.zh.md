@@ -11,6 +11,21 @@
 
 ### 新增
 
+- **失败分诊只把 tier A 判不出来的失败交给模型（P1-3）。**
+  读它的那一层是 `backend/verification/failure_triage.py`，判官是
+  `backend/verification/triage_agent.py`。
+  tier A 多了一批**纯规则**（只读已记录的失败文本）：provider 自己的配额 / 计费
+  文案（402 / `insufficient_quota` / `exceeded your current quota`）、**自己报出
+  名字**的超时（`deadline exceeded`、`ETIMEDOUT`、`timed out after 3600s`）、
+  机器自己的话（`No space left on device`、外壳的 `<tool>: command not found`
+  且那个 tool **不是路径**）、什么都没收集到的检查，以及框架自己的「越界」文案。
+  规则判不出来时，判官才去问模型。这批「决定性规则」**另立一张表**是有道理的：
+  通用文本表判的是**词**（`timeout` / `429` / `invalid json`），而一段**测试输出**
+  里到处都是这些词 —— 一个叫 `test_timeout` 的用例、一条断言 `invalid json` 的
+  测试。决定性规则必须**锚在环境自己写的那一行上**，测试自己的话永远不会被读成
+  这次失败的性质。`criterion_defect` **故意**仍然交给模型：那份让回路继续走下去
+  的替换判据，只有模型提得出来。
+
 - **一份共享的 `pkill` / `killall` 守卫，装到每一个能跑 Bash 的 agent 面上
   （`backend/coding_tool_hooks/shell_guard.py`、`backend/shell_guard.py`）。**
   `pkill` 与 `killall` 是**按模式 / 按名字**选进程的：它们不问这个进程是谁起的，
