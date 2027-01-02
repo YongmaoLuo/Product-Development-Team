@@ -364,6 +364,22 @@
 
 ### 修复
 
+- **被 wall cap 杀掉的 VP attempt 续自己那段对话
+  （`backend/verification_subagent.py`）。**
+  一个 dispatch 被 wall cap（5400s 挂钟，从外面 SIGKILL）杀掉的验证点，在现场计划里留下
+  这样的轨迹：attempt 0 `pinned` 到一个全新会话，cap 把它杀掉，attempt 1 又 `pinned` 到
+  **另一个**全新会话 —— 同一个验证点，付了两次钱。那个计划里，该后段 176 个 VP 会话中有
+  48 个是同一个验证点的重复执行：占该段 VP 执行 token 的 33.2%。
+  原因在会话记录上。attempt **结束**时记录会被清掉 —— 重试存在的理由是"上一份答案不能
+  用"，而接上那段对话等于把不能用的话又读了一遍。可被 cap 杀掉的 dispatch **压根没产出
+  答案**，这个理由在这里不成立：它和"服务被杀"（`asyncio.CancelledError`）是同一类，
+  而那一类一直是留着记录的。
+  **被 cap 杀掉现在算中断。** 记录留着，下一个 attempt 续同一段对话（同一个 session id，
+  `stage="resumed"`），这次杀掉也写进 attempt 日志，有自己的事件名
+  （`attempt_interrupted_by_cap`），和一直都在的 `attempt_exception` 并排。
+  **重试本身没有变** —— 预算、自愈、判决合成全都照旧；变的只有下一个 attempt 用哪个会话。
+  普通的传输失败仍然清掉记录、仍然开一段新对话，和从前一模一样。
+
 - **启动时的终态审计把计划的历史读一遍，而不是每个 task 读一遍
   （`backend/agent.py`、`backend/retry_ledger.py`、
   `backend/execution_logger.py`、`backend/notifications/cards.py`）。**

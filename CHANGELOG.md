@@ -505,6 +505,32 @@ and this project adheres to
 
 ### Fixed
 
+- **A VP attempt killed by the wall cap continues its own conversation
+  (`backend/verification_subagent.py`).**
+  A verification point whose dispatch was killed by the wall cap (5400s
+  of wall clock, SIGKILLed from the outside) left this trail in one
+  production plan: attempt 0 was `pinned` to a fresh session, the cap
+  killed it, and attempt 1 was `pinned` to **another** fresh session —
+  the same verification point, paid for twice. In that plan, 48 of the
+  segment's 176 VP conversations re-ran the same verification point:
+  33.2% of that segment's VP execution tokens.
+  The cause was the session record. It is cleared when an attempt
+  **ends**, because a retry exists to replace an answer that is no good,
+  and continuing that conversation would re-read the answer that is no
+  good. A dispatch the cap killed never produced an answer, so that
+  reason does not apply — it is the same class of event as the service
+  being killed (`asyncio.CancelledError`), which has always left the
+  record behind.
+  **A cap kill is now an interruption.** The record survives, the next
+  attempt resumes the same conversation (the same session id,
+  `stage="resumed"`), and the kill is written to the attempt log under
+  its own event (`attempt_interrupted_by_cap`) next to the
+  `attempt_exception` that was always written.
+  **The retry itself is unchanged** — same budget, same self-heal, same
+  verdict synthesis; only the session the next attempt uses is
+  different. An ordinary transport failure still clears the record and
+  still starts a fresh conversation, exactly as before.
+
 - **The startup terminal-state audit reads the plan's history once instead of
   once per task (`backend/agent.py`, `backend/retry_ledger.py`,
   `backend/execution_logger.py`, `backend/notifications/cards.py`).**
